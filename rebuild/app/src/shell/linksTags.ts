@@ -1,6 +1,7 @@
 // Pure helpers for the Outgoing links and Tags views (tested without the DOM).
 
 import { splitFrontmatter } from "../editor/frontmatter";
+import { isNotePath } from "../links/external";
 import { kept } from "../memo";
 import { compareNames } from "../paths";
 
@@ -22,16 +23,25 @@ function withoutInlineCode(line: string): string {
   return parts.join("");
 }
 
-/** The [[link]] targets in a note, in order, skipping fenced and inline code. */
-export function wikilinkTargets(text: string): string[] {
+/** A [markdown](link) or image: its destination, in <> or bare, with a title or none. */
+const MD_LINK = /!?\[(?:\\.|[^\]\\\n])*\]\(\s*(?:<([^>\n]*)>|((?:\\.|[^\\)\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+
+/** The [[link]] targets in a note, in order, skipping fenced and inline code; with `markdown`, those of [links](to notes.md) after each line's. */
+export function wikilinkTargets(text: string, markdown = false): string[] {
   const out: string[] = [];
   const fences = new Fences();
   for (const raw of text.split("\n")) {
     // Same trailing-CR drop as tagsInText: the fence pattern's `.` does not match CR.
     const line = raw.replace(/\r$/, "");
-    if (fences.step(line) || !line.includes("[[")) continue;
-    for (const m of withoutInlineCode(line).matchAll(WIKILINK)) {
+    if (fences.step(line) || !(line.includes("[[") || (markdown && line.includes("](")))) continue;
+    const plain = withoutInlineCode(line);
+    for (const m of plain.matchAll(WIKILINK)) {
       const target = m[1].replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
+      if (target) out.push(target);
+    }
+    if (markdown) for (const m of plain.matchAll(MD_LINK)) {
+      const dest = m[1] ?? m[2];
+      const target = isNotePath(dest) ? dest.split("#")[0].trim() : "";
       if (target) out.push(target);
     }
   }

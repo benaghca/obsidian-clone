@@ -23,6 +23,14 @@ export function linkSpans(text: string, isThisNote: (target: string) => boolean)
 const isWordChar = (ch: string | undefined) => !!ch && /[\p{L}\p{N}_]/u.test(ch);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** Mentions of any of a note's names (its title and aliases), in order; of two that overlap, the longer. */
+export function nameSpans(text: string, names: string[]): Span[] {
+  const found = names.flatMap((name) => mentionSpans(text, name)).sort((a, b) => b.to - b.from - (a.to - a.from));
+  const spans: Span[] = [];
+  for (const s of found) if (!spans.some((t) => s.from < t.to && s.to > t.from)) spans.push(s);
+  return spans.sort((a, b) => a.from - b.from);
+}
+
 /**
  * Plain-text mentions of a note title: whole words, any case, not already
  * inside a [[link]], a [markdown](link) or a #tag.

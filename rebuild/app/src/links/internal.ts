@@ -78,7 +78,7 @@ export function formatLink(target: string, from: string | null, notes: NoteLike[
 }
 
 /** A link target without its #heading, with Markdown escapes and percent encoding decoded. */
-function bareTarget(target: string): string {
+export function bareTarget(target: string): string {
   const t = markdownURL(target.split("#")[0].trim());
   try {
     return /%[0-9a-f]{2}/i.test(t) ? decodeURIComponent(t) : t;

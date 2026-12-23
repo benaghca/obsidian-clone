@@ -1,7 +1,7 @@
 // Whitelisted formula values/functions. There is no dispatch through a JS
 // object's properties or prototype; Context is the only bridge to note data.
 import { isUnder, trimSlashes } from "../paths";
-import { addDuration, datePart, durationMilliseconds, formatFormulaDate, FormulaDate, FormulaDuration, parseDate, parseDuration, today } from "./dates";
+import { addDuration, DATE_PARTS, type DatePart, datePart, durationMilliseconds, formatFormulaDate, FormulaDate, FormulaDuration, parseDate, parseDuration, today } from "./dates";
 export { FormulaDate, FormulaDuration } from "./dates";
 
 export class FormulaError extends Error {
@@ -60,6 +60,7 @@ export function checked(v: Value | undefined): Value {
 export function finite(n: number): number { if (!Number.isFinite(n)) throw Error("Numeric result is not finite"); return Object.is(n, -0) ? 0 : n; }
 function text(v: Value): string { if (typeof checked(v) !== "string") throw Error("Expected text"); return v as string; }
 function number(v: Value): number { if (typeof checked(v) !== "number") throw Error("Expected a number"); return v as number; }
+function whole(v: Value): number { if (!Number.isInteger(number(v))) throw Error("Expected a whole number"); return v as number; }
 function date(v: Value): FormulaDate | null { return v instanceof FormulaDate || typeof v === "string" || typeof v === "number" ? parseDate(v) : null; }
 function duration(v: Value): FormulaDuration | null { return v instanceof FormulaDuration || typeof v === "string" ? parseDuration(v) : null; }
 
@@ -131,10 +132,12 @@ export function arithmetic(op: string, a: Value, b: Value, rt = runtime()): Valu
 }
 
 type Arity = readonly [number, number];
-const globals = new Map<string, Arity>([["date", [1, 1]], ["now", [0, 0]], ["today", [0, 0]], ["duration", [1, 1]], ["if", [3, 3]], ["list", [0, 500]], ["number", [1, 1]], ["link", [1, 2]], ["min", [0, 500]], ["max", [0, 500]], ["contains", [2, 2]]]);
-const methods = new Map<string, Arity>([["contains", [1, 1]], ["startsWith", [1, 1]], ["endsWith", [1, 1]], ["lower", [0, 0]], ["upper", [0, 0]], ["trim", [0, 0]], ["join", [0, 1]], ["isEmpty", [0, 0]], ["format", [1, 1]], ["round", [0, 1]], ["toFixed", [0, 1]], ["hasTag", [1, 1]], ["hasLink", [1, 1]], ["inFolder", [1, 1]], ["hasProperty", [1, 1]], ["asLink", [0, 1]]]);
+const globals = new Map<string, Arity>([["date", [1, 1]], ["now", [0, 0]], ["today", [0, 0]], ["duration", [1, 1]], ["if", [2, 3]], ["list", [0, 500]], ["number", [1, 1]], ["link", [1, 2]], ["min", [0, 500]], ["max", [0, 500]], ["contains", [2, 2]]]);
+const methods = new Map<string, Arity>([["contains", [1, 1]], ["startsWith", [1, 1]], ["endsWith", [1, 1]], ["lower", [0, 0]], ["upper", [0, 0]], ["trim", [0, 0]], ["join", [0, 1]], ["isEmpty", [0, 0]], ["format", [1, 1]], ["round", [0, 1]], ["toFixed", [0, 1]], ["hasTag", [1, 500]], ["hasLink", [1, 1]], ["inFolder", [1, 1]], ["hasProperty", [1, 1]], ["asLink", [0, 1]],
+  ["title", [0, 0]], ["replace", [2, 2]], ["slice", [1, 2]], ["split", [1, 2]], ["repeat", [1, 1]], ["reverse", [0, 0]], ["containsAll", [0, 500]], ["containsAny", [0, 500]],
+  ["abs", [0, 0]], ["ceil", [0, 0]], ["floor", [0, 0]], ["sort", [0, 0]], ["unique", [0, 0]], ["flat", [0, 0]], ["filter", [1, 1]], ["map", [1, 1]], ["reduce", [2, 2]], ["date", [0, 0]], ["time", [0, 0]], ["isTruthy", [0, 0]], ["toString", [0, 0]]]);
 export const fileProperties: ReadonlySet<string> = new Set(["name", "basename", "path", "folder", "ext", "mtime", "ctime", "tags", "size", "links", "backlinks", "embeds", "properties"]);
-export const valueProperties: ReadonlySet<string> = new Set(["length", "year", "month", "day"]);
+export const valueProperties: ReadonlySet<string> = new Set(["length", ...DATE_PARTS]);
 export function validateCall(name: string, count: number, method = false) {
   const arity = (method ? methods : globals).get(name);
   if (!arity) throw Error(`Unsupported ${method ? "method" : "function"}: ${name}`);
@@ -144,9 +147,9 @@ export function member(v: Value, name: string): Value {
   checked(v);
   if (v === null) return null;
   if (name === "length" && (typeof v === "string" || Array.isArray(v))) return v.length;
-  if (["year", "month", "day"].includes(name)) {
+  if ((DATE_PARTS as readonly string[]).includes(name)) {
     const d = v instanceof FormulaDate || typeof v === "string" ? date(v) : null;
-    if (d) return datePart(d, name as "year" | "month" | "day");
+    if (d) return datePart(d, name as DatePart);
   }
   throw Error(`Property ${name} is not available on this value`);
 }
@@ -154,12 +157,12 @@ export function globalFunction(name: string, args: Value[], context: Context, rt
   validateCall(name, args.length); args.forEach(checked);
   const v = args[0];
   switch (name) {
-    case "if": return truthy(v) ? args[1] : args[2]; // The AST evaluates this lazily.
+    case "if": return (truthy(v) ? args[1] : args[2]) ?? null; // The AST evaluates this lazily.
     case "now": return new FormulaDate(nowOf(rt));
     case "today": return today(nowOf(rt));
     case "date": { if (v === null) return null; const out = date(v); if (!out) throw Error("Expected an ISO date or timestamp"); return out; }
     case "duration": { if (v === null) return null; const out = typeof v === "number" ? parseDuration(v) : duration(v); if (!out) throw Error("Invalid duration"); return out; }
-    case "list": return args;
+    case "list": return args.length === 1 && Array.isArray(v) ? v : args; // A list stays itself.
     case "number": {
       if (v === null || typeof v === "string" && !v.trim()) return null;
       if (v instanceof FormulaDuration) return durationMilliseconds(v);
@@ -192,11 +195,15 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
     if (Array.isArray(value)) { for (const item of value) { rt.step(); if (equalValues(item, args[0], rt, 0, false)) return true; } return false; }
     throw Error("contains requires text or a list");
   }
+  if (name === "containsAll") return args.every(arg => methodFunction(value, "contains", [arg], context, rt));
+  if (name === "containsAny") return args.some(arg => methodFunction(value, "contains", [arg], context, rt));
+  if (name === "isTruthy") return truthy(value);
+  if (name === "toString") return displayValue(value, rt);
   if (value === null) return null;
   if (value instanceof FormulaFile) {
     const c = value.context;
     switch (name) {
-      case "hasTag": return c.hasTag(text(args[0]));
+      case "hasTag": return args.some(arg => c.hasTag(text(arg)));
       case "hasLink": return c.hasLink(args[0] instanceof FormulaLink ? args[0].path : args[0] instanceof FormulaFile ? text(args[0].context.get("file.path")) : text(args[0]));
       case "inFolder": { const folder = trimSlashes(text(args[0])); return !folder || isUnder(text(c.get("file.folder") ?? ""), folder); }
       case "hasProperty": { const key = text(args[0]).replace(/^note\./, ""); return c.hasProperty ? c.hasProperty(key) : checked(c.get(`note.${key}`)) !== null || checked(c.get(key)) !== null; }
@@ -204,7 +211,31 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
       default: throw Error(`Method ${name} is not available on files`);
     }
   }
+  if (Array.isArray(value)) {
+    switch (name) {
+      case "slice": return value.slice(whole(args[0]), args.length > 1 ? whole(args[1]) : undefined);
+      case "reverse": return [...value].reverse();
+      case "flat": return checked(value.flat() as Value[]);
+      // Empty and unlike values have no order: they keep their places.
+      case "sort": return [...value].sort((a, b) => { rt.step(); return compareValues(a, b) ?? 0; });
+      case "unique": return value.filter((item, i) => !value.slice(0, i).some(other => equalValues(item, other, rt, 0, false)));
+    }
+  }
   switch (name) {
+    // Every word's first letter, the rest as they are lower case.
+    case "title": return checked(text(value).toLowerCase().replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toUpperCase()));
+    case "replace": return checked(text(value).split(text(args[0])).join(text(args[1])));
+    case "slice": return text(value).slice(whole(args[0]), args.length > 1 ? whole(args[1]) : undefined);
+    case "split": return checked(text(value).split(text(args[0]), args.length > 1 ? whole(args[1]) : undefined));
+    case "reverse": return [...text(value)].reverse().join("");
+    case "repeat": {
+      const times = whole(args[0]);
+      if (times < 0 || text(value).length * times > 100_000) throw Error("Formula value is too large");
+      return text(value).repeat(times);
+    }
+    case "abs": return Math.abs(number(value));
+    case "ceil": return finite(Math.ceil(number(value)));
+    case "floor": return finite(Math.floor(number(value)));
     case "startsWith": return text(value).startsWith(text(args[0]));
     case "endsWith": return text(value).endsWith(text(args[0]));
     case "lower": return checked(text(value).toLowerCase());
@@ -214,6 +245,11 @@ export function methodFunction(value: Value, name: string, args: Value[], contex
       if (!Array.isArray(value)) throw Error("join requires a list");
       const separator = args.length ? text(args[0]) : ", ";
       return joinValues(value, separator, rt, 1);
+    }
+    case "date": case "time": {
+      const d = value instanceof FormulaDate || typeof value === "string" ? date(value) : null;
+      if (!d) throw Error(`${name} requires a date`);
+      return name === "date" ? today(d.time) : formatFormulaDate(d, "HH:mm:ss");
     }
     case "format": { const d = value instanceof FormulaDate || typeof value === "string" ? date(value) : null; if (!d) throw Error("format requires a date"); return formatFormulaDate(d, text(args[0])); }
     case "round": case "toFixed": {

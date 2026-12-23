@@ -10,7 +10,7 @@
 import { api, type NoteProperties } from "../api";
 import { fixedType, type PropertyType, readFrontmatter, STORED_TYPES } from "../editor/frontmatter";
 import type { PropertyHost } from "../editor/host";
-import { compareNames } from "../paths";
+import { compareNames, noteName } from "../paths";
 import { settings } from "../settings/store";
 import { kept, perWorkspace } from "../memo";
 import type { Workspace } from "../workspace";
@@ -67,6 +67,22 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     return reading;
   }
 
+  /** Every alias in the vault that a link can show, with its note. */
+  async function aliases(): Promise<{ path: string; name: string; alias: string }[]> {
+    const out: { path: string; name: string; alias: string }[] = [];
+    for (const [path, note] of await notes()) {
+      for (const prop of note.props) {
+        if (prop.type !== "aliases" && prop.key !== "aliases") continue;
+        const values = Array.isArray(prop.value) ? prop.value : typeof prop.value === "string" ? [prop.value] : [];
+        for (const alias of values) {
+          const text = alias.trim();
+          if (text && !/[\n|\]]/.test(text)) out.push({ path, name: noteName(path), alias: text });
+        }
+      }
+    }
+    return out;
+  }
+
   /** Property names in the vault with how many notes have each, and its type (chosen, else the most common). */
   async function names(): Promise<PropertyName[]> {
     const found = new Map<string, { count: number; types: Map<PropertyType, number> }>();
@@ -108,7 +124,7 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     values,
   };
 
-  return { notes, names, values, host };
+  return { notes, aliases, names, values, host };
 });
 
 

@@ -46,7 +46,7 @@ describe("methods and value properties", () => {
     ["text contains", "title.contains('Mixed')", true], ["text startsWith", "'abc'.startsWith('a')", true], ["text endsWith", "'abc'.endsWith('z')", false],
     ["text lower", "'ÄBC'.lower()", "äbc"], ["text upper", "'straße'.upper()", "STRASSE"], ["text trim", "title.trim()", "Mixed Case"],
     ["text length", "'😀a'.length", 3], ["empty length", "''.length", 0], ["null length", "null.length", null],
-    ["list contains", "list(1,2).contains(2)", true], ["list deep contains", "list(list(1,2)).contains(list(1,2))", true], ["list missing item", "list(1).contains(2)", false], ["list membership stays typed", "list(null).contains('')", false], ["empty member differs from null", "list('').contains(null)", false],
+    ["list contains", "list(1,2).contains(2)", true], ["list deep contains", "list(list(1,2), 3).contains(list(1,2))", true], ["list missing item", "list(1).contains(2)", false], ["list membership stays typed", "list(null).contains('')", false], ["empty member differs from null", "list('').contains(null)", false],
     ["list length", "list(1,2,3).length", 3], ["list join", "list('a','b',null).join('|')", "a|b|"], ["list join default", "list(1,2).join()", "1, 2"],
     ["list join empty", "list().join()", ""], ["list isEmpty", "list().isEmpty()", true], ["list filled", "list(1).isEmpty()", false], ["null isEmpty", "null.isEmpty()", true], ["text isEmpty", "''.isEmpty()", true],
     ["date year", "date('2024-02-29').year", 2024], ["date month", "date('2024-02-29').month", 2], ["date day", "date('2024-02-29').day", 29],
@@ -90,10 +90,28 @@ describe("file functions", () => {
 });
 
 describe("every call validates arity and types", () => {
-  it.each(["date()", "date(1,2)", "now(1)", "today(1)", "duration()", "duration(1,2)", "if(1,2)", "number()", "number(1,2)", "link()", "link('x','y','z')", "contains(1)", "contains(1,2,3)", "'x'.contains()", "'x'.contains('x','y')", "'x'.startsWith()", "'x'.endsWith()", "'x'.lower(1)", "'x'.upper(1)", "'x'.trim(1)", "list().join(1,2)", "list().isEmpty(1)", "date(null).format()", "1.round(1,2)", "1.toFixed(1,2)", "file.hasTag()", "file.hasLink()", "file.inFolder()", "file.hasProperty()", "file.asLink('x','y')"])("rejects arity: %s", source => expect(() => expression(source)).toThrow(FormulaError));
+  it.each(["date()", "date(1,2)", "now(1)", "today(1)", "duration()", "duration(1,2)", "if(1)", "number()", "number(1,2)", "link()", "link('x','y','z')", "contains(1)", "contains(1,2,3)", "'x'.contains()", "'x'.contains('x','y')", "'x'.startsWith()", "'x'.endsWith()", "'x'.lower(1)", "'x'.upper(1)", "'x'.trim(1)", "list().join(1,2)", "list().isEmpty(1)", "date(null).format()", "1.round(1,2)", "1.toFixed(1,2)", "file.hasTag()", "file.hasLink()", "file.inFolder()", "file.hasProperty()", "file.asLink('x','y')"])("rejects arity: %s", source => expect(() => expression(source)).toThrow(FormulaError));
   it.each(["date('2023-02-29')", "date('tomorrow')", "date(true)", "duration('oops')", "duration(true)", "number('abc')", "number('Infinity')", "number(list(1))", "number(duration('1month'))", "link(12)", "link('x', 1)", "min('1')", "max(list(1,'2'))", "1.contains(2)", "1.startsWith('a')", "'a'.startsWith(1)", "1.endsWith('a')", "1.lower()", "1.upper()", "1.trim()", "'a'.join()", "list(1).join(1)", "1.format('YYYY')", "1.round(1.2)", "1.round(-101)", "1.toFixed(-1)", "1.toFixed(101)", "file.hasTag(1)", "file.hasLink(1)", "file.inFolder(1)", "file.hasProperty(1)", "file.asLink(1)", "file.trim()"])("returns a typed error: %s", source => {
     const value = compileFormula(source)(ctx);
     expect(isFormulaError(value)).toBe(true);
     expect((value as FormulaError).message.length).toBeGreaterThan(0);
   });
+});
+
+// S1208 TD: functions Obsidian documents that Grove called unsupported.
+describe("more of Obsidian's functions", () => {
+  it.each<[string, Value]>([
+    ["if(false, 1)", null], ["if(true, 1)", 1], ["list(list(1,2)).length", 2], ["file.hasTag('nope', 'work')", true],
+    ["'hello big world'.title()", "Hello Big World"], ["'a-b-a'.replace('a', 'x')", "x-b-x"], ["'hello'.slice(1, 3)", "el"],
+    ["'a,b,c'.split(',')", ["a", "b", "c"]], ["'ab'.repeat(3)", "ababab"], ["'abc'.reverse()", "cba"],
+    ["'abc'.containsAll('a', 'c')", true], ["'abc'.containsAny('x', 'z')", false],
+    ["(-2.5).abs()", 2.5], ["(2.1).ceil()", 3], ["(2.9).floor()", 2],
+    ["list(3,1,2).sort()", [1, 2, 3]], ["list(1,1,2).unique()", [1, 2]], ["list(1,list(2,3)).flat()", [1, 2, 3]],
+    ["list(1,2,3).slice(1)", [2, 3]], ["list(1,2).reverse()", [2, 1]],
+    ["list(1,2,3).filter(value > 1)", [2, 3]], ["list(5,6).map(value * 2 + index)", [10, 13]], ["list(1,2,3).reduce(acc + value, 0)", 6],
+    ["''.isTruthy()", false], ["(12).toString()", "12"],
+    ["date('2024-01-31T12:34:56').time()", "12:34:56"], ["date('2024-01-31T12:34:56').hour", 12], ["date('2024-01-31T12:34:56').minute", 34],
+    ["date('2024-01-31T12:34:56').date().format('YYYY-MM-DD HH:mm')", "2024-01-31 00:00"],
+  ])("%s", (source, value) => expect(run(source)).toEqual(value));
+  it("refuses a repeat that would fill memory", () => expect(isFormulaError(compileFormula("'abc'.repeat(1000000)")(ctx))).toBe(true));
 });

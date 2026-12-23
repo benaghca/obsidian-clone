@@ -171,6 +171,27 @@ class Parser {
     return node;
   }
 }
+/** The list methods whose argument is worked out for each item, with `value`, `index` and (reduce) `acc`. */
+const EACH = new Set(["filter", "map", "reduce"]);
+function each(node: Extract<Node, { type: "method" }>, c: Context, rt: Runtime): Value {
+  const list = checked(evaluate(node.base, c, rt));
+  if (list === null) return null;
+  if (!Array.isArray(list)) throw Error(`${node.name} requires a list`);
+  let acc = node.name === "reduce" ? evaluate(node.args[1], c, rt) : null;
+  const out: Value[] = [];
+  list.forEach((value, index) => {
+    const item: Context = {
+      get: key => key === "value" ? value : key === "index" ? index : key === "acc" && node.name === "reduce" ? acc : c.get(key),
+      hasTag: tag => c.hasTag(tag), hasLink: link => c.hasLink(link), this: c.this,
+      hasProperty: c.hasProperty && (key => c.hasProperty!(key)),
+    };
+    const result = evaluate(node.args[0], item, rt);
+    if (node.name === "reduce") acc = result;
+    else if (node.name === "map") out.push(result);
+    else if (truthy(result)) out.push(value);
+  });
+  return node.name === "reduce" ? acc : checked(out);
+}
 function evaluate(node: Node, c: Context, rt: Runtime): Value {
   rt.step();
   switch (node.type) {
@@ -178,9 +199,9 @@ function evaluate(node: Node, c: Context, rt: Runtime): Value {
     case "read": return checked((node.scope === "row" ? c : c.this)?.get(node.key));
     case "file": { const context = node.scope === "row" ? c : c.this; return context ? new FormulaFile(context) : null; }
     case "member": return member(evaluate(node.base, c, rt), node.key);
-    case "method": return methodFunction(evaluate(node.base, c, rt), node.name, node.args.map(n => evaluate(n, c, rt)), c, rt);
+    case "method": if (EACH.has(node.name)) return each(node, c, rt); return methodFunction(evaluate(node.base, c, rt), node.name, node.args.map(n => evaluate(n, c, rt)), c, rt);
     case "call": {
-      if (node.name === "if") return evaluate(node.args[truthy(evaluate(node.args[0], c, rt)) ? 1 : 2], c, rt);
+      if (node.name === "if") { const branch = node.args[truthy(evaluate(node.args[0], c, rt)) ? 1 : 2]; return branch ? evaluate(branch, c, rt) : null; }
       return globalFunction(node.name, node.args.map(n => evaluate(n, c, rt)), c, rt);
     }
     case "unary": {

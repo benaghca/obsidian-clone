@@ -71,6 +71,17 @@ export function unfoldEverything(view: EditorView): boolean {
   return effects.length > 0;
 }
 
+/** Open every fold for a while (an export prints the whole note); the function returned folds them again. */
+export function unfoldForNow(view: EditorView): () => void {
+  const { doc } = view.state;
+  const effects: StateEffect<unknown>[] = [];
+  foldedRanges(view.state).between(0, doc.length, (from, to) => void effects.push(foldEffect.of({ from, to })));
+  unfoldEverything(view);
+  return () => {
+    if (effects.length && view.state.doc.eq(doc)) view.dispatch({ effects });
+  };
+}
+
 const chevron = () => h("div", { class: "cm-fold-indicator collapse-indicator", "aria-hidden": "true" }, icon("chevron-down"));
 
 class FoldedMarker extends WidgetType {

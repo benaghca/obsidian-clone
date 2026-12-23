@@ -62,6 +62,8 @@ export function parseViewEntry(entry: string): { type: ViewType; file: string | 
 export interface CaretPlace {
   anchor: number;
   head: number;
+  /** How far the note was scrolled: what was being read can be far from the caret. */
+  top?: number;
 }
 
 /** Carets parallel to `back` and `forward`. Not saved: a restored session keeps the note, not the old caret. */

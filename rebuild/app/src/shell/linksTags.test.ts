@@ -107,3 +107,9 @@ test("frontmatterTags and tagsInText skip a leading UTF-8 BOM", () => {
   expect(frontmatterTags("x\uFEFF---\ntags: [a]\n---\n#b")).toEqual({ tags: [], end: 0 });
   expect(tagsInText("x\uFEFF---\ntags: [a]\n---\n#b")).toEqual(["b"]);
 });
+
+test("Markdown links to notes count as links when asked for; web links, code and other files' text don't (S1208 TD)", () => {
+  const text = "[a](Notes/One.md) [[Two]] ![b](<My note.md#Part>)\n[web](https://example.com/x.md) `[no](Code.md)`\n```\n[no](Fence.md)\n```";
+  expect(wikilinkTargets(text, true)).toEqual(["Two", "Notes/One.md", "My note.md"]);
+  expect(wikilinkTargets(text)).toEqual(["Two"]);
+});

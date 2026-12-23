@@ -48,7 +48,8 @@
 }
 :is(.cm-callout, .cm-table-widget, .image-embed):hover > .embed-actions,
 :is(.media-embed.is-audio, .media-embed.is-video, .pdf-embed):hover > .embed-actions,
-.cm-codeblock-begin:hover .copy-code-button {
+.cm-codeblock-begin:hover .copy-code-button,
+.copy-code-button:is(.is-shown, :focus-visible) {
   opacity: 1;
 }
 /* Hidden controls in rendered blocks, collapsed bodies and empty embed titles. */

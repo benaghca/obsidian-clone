@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { hitColumns } from "./sideView";
-import { linkSpans, mentionSpans, snippetParts } from "./mentions";
+import { linkSpans, mentionSpans, nameSpans, snippetParts } from "./mentions";
 
 const isWelcome = (t: string) => t.toLowerCase() === "welcome";
 const cut = (text: string, spans: { from: number; to: number }[]) => spans.map((s) => text.slice(s.from, s.to));
@@ -178,4 +178,9 @@ test("a long span starting inside the first excerpt is cut too, and never inside
   expect(parts.filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
   expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text)).toBe(false);
   expect(parts.at(-1)?.text).toBe("…");
+});
+
+test("a note's aliases are its names too: in order, and of two that overlap the longer (S1208 TD)", () => {
+  const line = "AI is machine learning, and machine too; not [[AI]].";
+  expect(cut(line, nameSpans(line, ["machine", "AI", "machine learning"]))).toEqual(["AI", "machine learning", "machine"]);
 });

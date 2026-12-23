@@ -15,6 +15,7 @@ import { kept } from "../memo";
 export interface UnlinkedMention {
   /** The note mentioned. */
   path: string;
+  /** The note's name, or the alias of it that was found. */
   name: string;
   /** 1-based line, and the mention's columns in it. */
   line: number;

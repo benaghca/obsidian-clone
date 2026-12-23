@@ -278,7 +278,7 @@ export class NoteEditors {
     this.events.shown(group, path);
     if (path && pane.scroller) {
       const top = memoryOf(tab, path)?.scrollTop;
-      if (top !== null) pane.scroller.scrollTop = top ?? this.scrollTops.get(path) ?? 0;
+      if (top !== null) this.scrollTo(group, top ?? this.scrollTops.get(path) ?? 0);
     }
     return true;
   }
@@ -458,6 +458,18 @@ export class NoteEditors {
    */
   reconfigure() {
     for (const pane of this.panes.values()) if (pane.path) this.applyConfig(pane.view);
+  }
+
+  /** How far a group's note is scrolled, and back there. */
+  scrollTop(group: Group): number | undefined {
+    return this.pane(group).scroller?.scrollTop;
+  }
+  scrollTo(group: Group, top: number) {
+    const { scroller, view } = this.pane(group);
+    if (!scroller) return;
+    scroller.scrollTop = top;
+    // A note just swapped in is not measured yet, and its first layout can clamp the scroll: again once it is, before it is drawn.
+    view.requestMeasure({ read: () => scroller.scrollTop, write: (at) => { if (at < top) scroller.scrollTop = top; } });
   }
 
   /** The start of the first line in view in a group's editor, or null at the very top. */

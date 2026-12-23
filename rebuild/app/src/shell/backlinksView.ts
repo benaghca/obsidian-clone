@@ -11,6 +11,7 @@
 
 import { api, type Backlink, type SearchHit } from "../api";
 import { updateNoteText } from "../fileOps";
+import { splitFrontmatter } from "../editor/frontmatter";
 import { kept } from "../memo";
 import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
@@ -18,8 +19,9 @@ import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } 
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
-import { linkSpans, mentionSpans, type Span } from "./mentions";
+import { linkSpans, nameSpans, type Span } from "./mentions";
 import { showMenu } from "./menu";
+import { propertyIndex } from "./propertyIndex";
 import { afterPaint, bindResultKeys, collapseResultsButton, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup, section, type SideView } from "./sideView";
 
 interface Mention {
@@ -266,11 +268,12 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       unlinked.count.textContent = "";
       return;
     }
-    // The name as the file explorer shows it: a canvas's without ".canvas", a base's without ".base".
-    const title = explorerName(path);
+    let names: string[] = [];
     let hits: SearchHit[] = [];
+    let notes: Awaited<ReturnType<ReturnType<typeof propertyIndex>["notes"]>> = new Map();
     try {
-      hits = await pageRead(() => api.search(title, SEARCH_LIMIT));
+      [names, notes] = await pageRead(() => Promise.all([namesOf(path), propertyIndex(ws).notes()]));
+      hits = (await pageRead(() => Promise.all(names.map((name) => api.search(name, SEARCH_LIMIT))))).flat();
     } catch (err) {
       // A vault switch held the page or moved the backend: show nothing it answered.
       if (err instanceof VaultMoved) {
@@ -281,16 +284,32 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
     const mentions: Mention[] = [];
+    const seen = new Set<string>();
+    // A note's lines in order, whichever name found them.
+    if (names.length > 1) hits.sort((a, b) => a.line - b.line);
     for (const hit of hits) {
+      const at = `${hit.path}:${hit.line}`;
+      if (seen.has(at)) continue; // found by another of its names
+      seen.add(at);
+      // Properties are values, not text: a link put there could break their YAML.
+      const props = notes.get(hit.path);
+      if (props && hit.line <= props.lines.length + 2) continue;
       if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) continue;
       // One row per mention, so Link wraps that occurrence and leaves the others.
-      for (const span of mentionSpans(hit.text, title)) {
+      for (const span of nameSpans(hit.text, names)) {
         mentions.push({ from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] });
       }
     }
     const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
     unlinked.count.textContent = n ? n.toLocaleString() : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
+  }
+
+  /** What notes call a file: its name as the file explorer shows it (a canvas's without ".canvas"), and a note's aliases. */
+  async function namesOf(path: string): Promise<string[]> {
+    const aliases = isNoteFile(path) ? await propertyIndex(ws).aliases() : [];
+    const names = [explorerName(path), ...aliases.filter((a) => a.path === path).map((a) => a.alias)];
+    return names.filter((name, i) => names.findIndex((n) => n.toLowerCase() === name.toLowerCase()) === i);
   }
 
   /** The line, with this mention highlighted, and a Link button that wraps it in a link to `target`. */
@@ -316,7 +335,9 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (!span || pathOf() !== target) return;
     const doc = ws.editors.doc(m.from);
     let note: string;
+    let names: string[];
     try {
+      names = await pageRead(() => namesOf(target));
       // From this page's vault only: the edit below is written back to it.
       note = doc ? doc.toString() : await pageRead(() => api.readNote(m.from, pageVault() || undefined));
     } catch (err) {
@@ -325,8 +346,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     }
     const lines = note.split("\n");
     const line = lines[m.line - 1];
-    if (line === undefined) return;
-    const still = mentionSpans(line, explorerName(target)).some((s) => s.from === span.from && s.to === span.to);
+    if (line === undefined || m.line <= (splitFrontmatter(lines)?.close ?? -1) + 1) return;
+    const still = nameSpans(line, names).some((s) => s.from === span.from && s.to === span.to);
     if (!still) return;
     const word = line.slice(span.from, span.to);
     lines[m.line - 1] = line.slice(0, span.from) + ws.linkTo(target, m.from, word) + line.slice(span.to);

@@ -34,6 +34,8 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   const text = (i: number) => lines[i].replace(/\r?\n$/, "");
   const content = (i: number) => text(i).trim() && !text(i).trimStart().startsWith("#");
   const indent = (i: number) => /^ */.exec(text(i))![0].length;
+  // A list may sit at its key's own indentation (`views:` over `- type: table`).
+  const listItem = (i: number, level: number) => indent(i) === level && /^ *-(?:\s|$)/.test(text(i));
   let views = lines.findIndex((_, i) => /^(?:views|"views"|'views')\s*:/.test(text(i)));
   if (views < 0 || /:\s*\[\]\s*(?:#.*)?$/.test(text(views))) {
     if (value === undefined) return source;
@@ -43,7 +45,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
     return prefix + `views:${eol}  - type: table${eol}` + (key==="name"?"":`    name: View${eol}`) + block(4) + suffix;
   }
   let end = views + 1;
-  while (end < lines.length && (!content(end) || indent(end) > 0)) end++;
+  while (end < lines.length && (!content(end) || indent(end) > 0 || listItem(end, 0))) end++;
   const starts: number[] = [];
   let itemIndent = -1;
   for (let i = views + 1; i < end; i++) if (content(i) && /^ *-\s/.test(text(i))) {
@@ -61,7 +63,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   }
   if (at >= 0) {
     let stop = at + 1, last = stop;
-    while (stop < end && (!content(stop) || indent(stop) > level)) { if (content(stop)) last = stop + 1; stop++; }
+    while (stop < end && (!content(stop) || indent(stop) > level || listItem(stop, level))) { if (content(stop)) last = stop + 1; stop++; }
     let replacement = block(level);
     if (inline && !replacement) replacement = " ".repeat(itemIndent) + "-" + eol;
     else if (inline) replacement = " ".repeat(itemIndent) + "- " + replacement.slice(level);
@@ -135,7 +137,7 @@ export function addView(source: string, name: string): string {
   if (at < 0) return source + (source && !source.endsWith("\n") ? eol : "") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2);
   if (/:\s*\[\]\s*(?:#.*)?$/.test(lines[at].trimEnd())) return lines.slice(0,at).join("") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
   let end = at + 1;
-  while (end < lines.length && (/^ +\S/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
+  while (end < lines.length && (/^(?: +\S|-\s)/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
   const indent = /^ */.exec(lines.slice(at+1,end).find(line => /^ *-\s/.test(line)) ?? "  ")![0].length;
   while (end > at + 1 && (!lines[end-1].trim() || lines[end-1].trimStart().startsWith("#"))) end--;
   const prefix = lines.slice(0,end).join("");
