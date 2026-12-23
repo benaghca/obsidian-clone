@@ -254,14 +254,22 @@
 }
 .cm-editor .cm-tooltip.cm-link-suggest {
   width: max-content;
-  max-width: min(480px, calc(100vw - 16px));
+  max-width: min(480px, calc(100vw - 16px), var(--link-menu-room, 480px));
   overflow: hidden;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul {
+  min-width: min(250px, calc(var(--link-menu-room, 250px) - 2px)); /* less the menu's own border */
   max-height: 300px;
   padding: 6.5px 4px;
   margin: 0;
   font-family: var(--font-interface);
+}
+/* The TeX list is not the link menu: it keeps its own size whatever the pane. */
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest {
+  max-width: min(480px, calc(100vw - 16px));
+}
+.cm-editor .cm-tooltip.cm-link-suggest.cm-math-suggest > ul {
+  min-width: 250px;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li {
   padding: 6px 12px;
@@ -274,6 +282,19 @@
   box-sizing: border-box;
   min-height: 31.5px;
   line-height: 19.5px;
+}
+/* The menu is no wider than its pane: in a narrow split a long name wraps onto a second line, as in Obsidian, instead
+   of being cut at the menu's edge. A heading or alias row keeps its one-line height and ends the name in an ellipsis. */
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li .cm-completionLabel {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cm-editor .cm-tooltip.cm-link-suggest > ul > li:is(.mod-link-heading, .mod-link-alias) .cm-completionLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cm-editor .cm-tooltip.cm-link-suggest > ul > li.mod-link-heading {
   height: 31.5px;
@@ -336,12 +357,19 @@
   color: var(--text-muted);
 }
 .cm-link-suggest-footer {
-  padding: 8px 12px;
+  /* 12px at any real width; in a pane so small that the room is a few dozen pixels the padding gives way to the text */
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;
   color: var(--text-muted);
-  white-space: nowrap;
+}
+/* Each hint stays whole; in a narrow pane they wrap onto lines of their own, and one wider than the menu wraps inside. */
+.cm-link-suggest-footer > span {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .cm-link-suggest-footer b {
   font-weight: 600;
@@ -538,6 +566,9 @@
 sup.cm-footnote-ref {
   line-height: 0;
 }
+.cm-footnote-keep {
+  white-space: nowrap;
+}
 sup.cm-footnote-ref a.cm-footnote {
   color: var(--text-accent);
   cursor: pointer;
@@ -641,17 +672,19 @@ sup.cm-footnote-ref a.cm-footnote {
 }
 /* CodeMirror's autocomplete list is at least 250px. The empty heading row is not. */
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) {
-  min-width: 94px;
+  min-width: min(94px, var(--link-menu-room, 94px));
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(> ul > li.is-empty) > ul {
   min-width: 0;
   width: max-content;
+  max-width: 100%;
 }
 .cm-editor .cm-tooltip.cm-link-suggest:has(.mod-link-heading, .mod-link-block)::after {
   content: "↵ to accept";
   display: block;
   box-sizing: border-box;
-  padding: 8px 12px;
+  padding: 8px min(12px, calc(var(--link-menu-room, 96px) / 8));
+  overflow-wrap: anywhere;
   border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-smaller);
   line-height: 15.6px;

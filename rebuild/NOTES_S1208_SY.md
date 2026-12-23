@@ -43,7 +43,7 @@ Most serious first.
 
 **Fix**
 - When a typed key (`input.type`, not a cell edit) makes a table around a caret that wasn't in a table before, or joins the caret's line to one, the table shows its source. It stays that way while the caret is in it.
-- The table keys (Enter, Tab, Shift-Tab, Shift-Enter) now act only on drawn tables. While a table shows its source, Enter after a row starts the next line as written.
+- The table keys (Enter, Tab, Shift-Tab, Shift-Enter) now act only on drawn tables. While a table shows its source, Enter after a row starts the next line as written. In a callout, quote or list only Enter and Shift-Enter do: Tab and Shift-Tab still move between its cells (review r1 on).
 - This also applies to a table opened with "Edit this block" (checked in the real app, d52).
 - Keys in a drawn cell are unchanged: the cell editor handles its own Tab and Enter.
 
@@ -146,8 +146,8 @@ The findings and these notes are not counted.
 
 ## Known gaps
 
-- **Enter while a table shows its source.** Enter after a row while the table shows its source (typed, or "Edit this block") now starts a plain line. Before, it added a padded row, as in a drawn cell. Tab there is plain indenting too.
-- **Typing in a row inside a callout.** If typing makes a table inside a callout, that table also counts as typed source, so the table keys don't act on it until the caret leaves. Before, they formatted the quoted table oddly.
+- **Enter while a table shows its source.** Enter after a row while the table shows its source (typed, or "Edit this block") now starts a plain line. Before, it added a padded row, as in a drawn cell. In a top-level table, Tab there is plain indenting too.
+- **Typing in a row inside a callout.** If typing makes a table inside a callout, that table also counts as typed source until the caret leaves. Enter then skips table navigation and starts a plain quoted line, while Tab and Shift+Tab from inside one of its cells still move between cells (`inTable` passes them to `moveInSource`). Before, the keys formatted the quoted table oddly.
 - **Hover preview with Ctrl.** The input driver can't hold Ctrl while moving the pointer, so the hover preview in Live Preview wasn't tried. Reading view's hover preview works.
 - **The click position inside a callout table cell.** The caret goes to the start of the cell's text, not to the clicked character. That is how a click in a drawn cell first lands, before the cell editor takes over.
 
@@ -271,3 +271,17 @@ Both findings had one cause in `moveInSource` (`tables.ts`): it went by the cell
 **Real app** (WebKitGTK, real keys): selected from the title line into the header with Shift+Down, then Enter and X. Only the selection was replaced, `keep` was untouched, and undo restored the note.
 
 **Not changed or tested:** a selection that runs into a top-level table from outside it. From reading the code, its Enter and Tab still go to the cell editor.
+
+## Integration with main 67f3a800
+
+Review r6 passed 65ab833b with one doc nit, fixed above: what Enter, Tab and Shift+Tab do in a typed callout table.
+
+**Merge**
+- `package.json` was the only conflict. It keeps main's test list, with `test-s1208-sy` added at the end. No test from either side is missing or listed twice.
+- `menus.ts` merged by itself and keeps both sides: main's base-file, rename and link menus (SV), and SY's rule that table actions are for top-level tables only.
+- Main's footnote drawing (SN) also reads `tableSource`, which SY now sets for typed tables. From reading the code, the two fit together.
+
+**Checks on the merged tree, through gheavy**
+- tsc is clean and all of vitest passes (2343 tests).
+- test-s1208-sy (557 checks), test-s1208-sw, test-table-links and `audit:offline` pass. So do main's test-s1208-sn and test-s1208-sz.
+- The full `npm test` and the real app were not run on the merged tree.

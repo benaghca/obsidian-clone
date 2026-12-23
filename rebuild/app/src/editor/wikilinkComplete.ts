@@ -194,10 +194,12 @@ function linkFooter(): HTMLElement {
   footer.className = "cm-link-suggest-footer";
   const parts: [string, string][] = [["#", "to link heading"], ["^", "to link blocks"], ["|", "to change display text"]];
   parts.forEach(([key, rest], i) => {
-    if (i) footer.append(document.createTextNode("   "));
+    if (i) footer.append(document.createTextNode(" "));
+    const hint = document.createElement("span");
     const mark = document.createElement("b");
     mark.textContent = `Type ${key}`;
-    footer.append(mark, document.createTextNode(` ${rest}`));
+    hint.append(mark, document.createTextNode(` ${rest}`));
+    footer.append(hint);
   });
   return footer;
 }
@@ -224,10 +226,26 @@ function currentNoteHeadings(state: EditorState): boolean {
  * pixels) with `applied` of shift already on it; `scale` is window pixels per CSS pixel (a zoomed Canvas), so the
  * base position under the shift comes out in the same unit it is measured in.
  */
-export function menuShift(rectLeft: number, rectWidth: number, applied: number, scale: number, anchor: number, windowWidth: number): number {
+export function menuShift(rectLeft: number, rectWidth: number, applied: number, scale: number, anchor: number, windowWidth: number, minLeft = 0): number {
   const base = rectLeft - applied * scale;
-  const left = Math.max(0, Math.min(anchor, windowWidth - rectWidth - 2));
+  const left = Math.max(minLeft, Math.min(anchor, windowWidth - rectWidth - 2));
   return (left - base) / scale;
+}
+
+/** The menu's room in CSS pixels: the pane's width, drawn `scale` times larger in a zoomed Canvas card, less a margin. */
+export function menuRoom(paneWidth: number, scale: number): number {
+  return Math.max(1, Math.floor(paneWidth / scale) - 8);
+}
+
+/** The width caps of the menus open on a pane (a table cell's editor and the note's share it), in the order they opened: the
+ *  pane carries the latest one's (it sizes a new menu's first frame), and when one menu ends the cap of another still open is
+ *  handed back. A measure of an older menu updates its own entry and tooltip, not the pane. */
+const roomOwners = new WeakMap<HTMLElement, Map<object, string>>();
+
+/** The pane the editor sits in (it clips what overflows): the menu is kept inside it, and as narrow as it needs. */
+function paneOf(view: EditorView): HTMLElement | null {
+  const pane = view.dom.closest<HTMLElement>(".workspace-leaf");
+  return pane && pane.getBoundingClientRect().width ? pane : null;
 }
 
 /**
@@ -242,13 +260,25 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   private primed = "";
   private listening = false;
   private current: HTMLElement | null = null;
+  private roomPane: HTMLElement | null = null;
   private readonly applied = new WeakMap<HTMLElement, number>();
   private readonly hooked = new WeakSet<object>();
   private readonly watch = new MutationObserver(() => { const tip = this.tip(); if (tip) this.fit(tip.dom); });
   private readonly moved = () => { if (this.tip()) this.request(); };
   // A pan or zoom of a Canvas moves the world with a `transform` on an ancestor: no scroll, no resize, and the tooltip's
   // own style is untouched. While a menu is open the anchor is recomputed when an ancestor's style changes.
-  private readonly ancestry = new MutationObserver(() => this.moved());
+  // A write of a menu's width cap on the pane is not a move: with two menus on one pane each would remeasure for the other's
+  // write and the shared cap could alternate for ever. The style without the cap is compared, per element.
+  private readonly styles = new WeakMap<HTMLElement, string>();
+  private readonly ancestry = new MutationObserver((records) => {
+    const stripped = (el: HTMLElement) => el.style.cssText.replace(/--link-menu-room:[^;]*;?\s*/g, "");
+    let moved = false;
+    for (const record of records) {
+      const el = record.target as HTMLElement, now = stripped(el);
+      if (this.styles.get(el) !== now) { this.styles.set(el, now); moved = true; }
+    }
+    if (moved) this.moved();
+  });
   constructor(readonly view: EditorView) {}
   destroy() { this.release(); }
   /** The menu's tooltip, by the same lookup the cell's key gate uses: this editor's own, not a class match in the DOM. */
@@ -266,10 +296,19 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     window[act]("scroll", this.moved, true);
     window[act]("resize", this.moved);
     this.ancestry.disconnect();
-    if (on) for (let el = this.view.dom.parentElement; el && el !== document.documentElement; el = el.parentElement) this.ancestry.observe(el, { attributes: true, attributeFilter: ["style"] });
+    if (on) for (let el = this.view.dom.parentElement; el && el !== document.documentElement; el = el.parentElement) { this.styles.set(el, el.style.cssText.replace(/--link-menu-room:[^;]*;?\s*/g, "")); this.ancestry.observe(el, { attributes: true, attributeFilter: ["style"] }); }
   }
   /** The menu closed (or was replaced): its listeners and its watch go with it. */
   private release() {
+    // The pane's width cap belongs to the link menu: with the menu gone, other completion lists are not held to it.
+    if (this.roomPane) {
+      const caps = roomOwners.get(this.roomPane);
+      caps?.delete(this);
+      const rest = caps && [...caps.values()].pop();
+      if (rest) this.roomPane.style.setProperty("--link-menu-room", rest);
+      else this.roomPane.style.removeProperty("--link-menu-room");
+    }
+    this.roomPane = null;
     this.listen(false);
     this.watch.disconnect();
     this.current = null;
@@ -285,7 +324,25 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
     if (!coords) return null;
     const rect = tip.getBoundingClientRect();
     const scale = tip.offsetWidth ? rect.width / tip.offsetWidth : 1;
-    return menuShift(rect.left, rect.width, this.applied.get(tip) ?? 0, scale || 1, coords.left, document.documentElement.clientWidth);
+    const pane = paneOf(view)?.getBoundingClientRect();
+    return menuShift(rect.left, rect.width, this.applied.get(tip) ?? 0, scale || 1, coords.left, Math.min(document.documentElement.clientWidth, pane?.right ?? Infinity), pane?.left ?? 0);
+  }
+  /** The pane's width, for the menu's `max-width` (editor.css): in a narrow split the menu fits, and its hint wraps. */
+  private measureRoom(): { pane: HTMLElement; value: string } | null {
+    const pane = paneOf(this.view), dom = this.view.dom;
+    if (!pane) return null;
+    const scale = dom.offsetWidth ? dom.getBoundingClientRect().width / dom.offsetWidth : 1;
+    return { pane, value: `${menuRoom(pane.getBoundingClientRect().width, scale || 1)}px` };
+  }
+  /** `opening`: this menu is (re)appearing, so it becomes the pane's latest. A menu with no entry yet is opening too. */
+  private writeRoom(room: { pane: HTMLElement; value: string } | null, opening = false) {
+    if (!room) return;
+    this.roomPane = room.pane;
+    const caps = roomOwners.get(room.pane) ?? new Map<object, string>();
+    if (opening || !caps.has(this)) caps.delete(this);
+    caps.set(this, room.value);
+    roomOwners.set(room.pane, caps);
+    if ([...caps.keys()].pop() === this && room.pane.style.getPropertyValue("--link-menu-room") !== room.value) room.pane.style.setProperty("--link-menu-room", room.value);
   }
   private apply(tip: HTMLElement, shift: number) {
     // Rounded, so that measuring the box it just moved gives the same number back (the watch would not settle).
@@ -307,11 +364,15 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       const tip = this.tip();
       const open = bracketQuery(view.state);
       if (!tip || open == null) return null;
-      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip.dom), retried };
+      return { tip, subpath: /[#^]/.test(open), dx: this.shift(tip.dom), room: this.measureRoom(), retried };
     };
     const write = (data: ReturnType<typeof read>) => {
       if (!data) { this.release(); return; }
       const { dom, view: tv } = data.tip;
+      this.writeRoom(data.room);
+      // The pane's cap sized the menu's first frame; from here the menu carries its own, so two menus on one pane (at different
+      // scales) each keep the size they measured and not the last writer's.
+      if (data.room && dom.style.getPropertyValue("--link-menu-room") !== data.room.value) dom.style.setProperty("--link-menu-room", data.room.value);
       if (this.current !== dom) {
         // A new tooltip: watched and hooked, the old one forgotten.
         this.watch.disconnect();
@@ -354,6 +415,11 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
       });
     }
     if (query == null) { this.release(); return; }
+    // Measured when a menu appears: a bracket query begins (no query before this update: `== null`, an empty query is a
+    // query), or its list comes back after Escape or an empty list released the cap (no pane held, options again; a bare `[[`
+    // has options too, which `options` above leaves out for the first-row selection), so the new tooltip's first frame has
+    // this editor's cap and not another menu's. While it stays open, request() re-measures in the measure phase.
+    if (bracketQuery(update.startState) == null || (!this.roomPane && currentCompletions(update.state).length)) this.writeRoom(this.measureRoom(), true);
     this.request();
   }
 });
