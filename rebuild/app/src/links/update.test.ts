@@ -197,13 +197,15 @@ test("a 64-note folder move in one pass writes exactly what one pass per moved f
 // Hashes of what the per-pair code wrote (rebuild/integration 9f78826) for
 // each move and link format. The Wikilinks setting does not change a
 // rewrite (a link keeps its own syntax), so both settings must match.
+// The six moves of "Moved" were 1972 links until S1208 TC: 36 links to "Moved/Other%20(x)/…", with
+// their parentheses as they are, were left on the old folder. Nothing else in those texts changed.
 const BEFORE_P1 = `
-Moved|Renamed|shortest|1972|9867615c58f7f1580e4e875248db4e2271eac411f2961d61e2afe14573fe1f04
-Moved|Renamed|relative|1972|f4f534723de5e888cb1985e121c516c51f83cccfaa31e2364f068872971ff34c
-Moved|Renamed|absolute|1972|67c33dc1e6881b5f569bade1e4e94e5dbf8f7ca5707f18687c01ad44ab1e2f30
-Moved|Elsewhere/Moved|shortest|1972|2f64b8b944cc8eaee00149acea0730a14682d59ccb75abbb537c6eff786aacf1
-Moved|Elsewhere/Moved|relative|1972|5c1e02bc69d69a14d3433e6271c5ef6394dd6c2bfa369401812025e612085bf3
-Moved|Elsewhere/Moved|absolute|1972|8960affbfd605c43498fa4f893159ffb278706f27e1fec2933c2d728bf779903
+Moved|Renamed|shortest|2008|e293c69d33fa7b911accbad0335b716c9be23621f4906fc4ab062d1bc50e360b
+Moved|Renamed|relative|2008|5105cedcb750edfc0b5c630868ce2d351bd164fe23b40d23094a01d7ab5da5d9
+Moved|Renamed|absolute|2008|7720f4e23a617e040d3b8ce480083c18a87eaf26b7f4b609c23bd3706d7660fa
+Moved|Elsewhere/Moved|shortest|2008|faaf7c1eaca99204019f352d775c2cf78002c838620d7c20095c69311210be46
+Moved|Elsewhere/Moved|relative|2008|71f063b9d4942ebde0606413cde78a2e9f3c7038ee11195cfc235136298e8455
+Moved|Elsewhere/Moved|absolute|2008|3ac87a90706cf0c2d254ba3d2b759e78364070bc14b8a91355dbc115bf23fd8e
 Moved/Sub|Sub|shortest|1321|fbd220b5439f9f50fd45504e36ce7d5b82be2aa2df8391b5121006f2af56fa1e
 Moved/Sub|Sub|relative|1321|34379a65456fa6560e5d6bf654565467138087574e23278bfd56a9078255ed00
 Moved/Sub|Sub|absolute|1321|80ecda9b9cc4e70da42e1c8bdf7adfcada75097b050c192d1f77850c0396b686

@@ -505,7 +505,7 @@ test("a clean sibling adopts a saved element before its own edit", async () => {
 test("a peer rename updates the real tab and a lost DONE still delivers the edit", async () => {
   vi.useFakeTimers();
   const tab = noteTab("Old.md");
-  const closed = [{ saved: { path: "Old.md" }, group: null, index: 0 }];
+  const closed = [{ saved: { path: "Old.md", back: [], forward: [] }, group: null, index: 0 }];
   const host = {
     layout: { tabs: () => [tab] },
     closed,

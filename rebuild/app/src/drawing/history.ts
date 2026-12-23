@@ -9,8 +9,8 @@
 // element and records the step. `cancel` (Escape) puts everything back.
 
 import {
-  addElement, cloneRecord, findElement, previewElement, putRecord, recordAt, restoreRecords, updateElement,
-  type DrawingElement, type Json, type JsonObject, type Scene, type Stamp,
+  addElement, addFiles, cloneRecord, findElement, previewElement, putFiles, putRecord, recordAt, restoreRecords, updateElement,
+  type AddedFiles, type DrawingElement, type Json, type JsonObject, type Scene, type Stamp,
 } from "./scene";
 
 type Patch = Record<string, Json | undefined>;
@@ -22,6 +22,8 @@ export interface Step {
   lengthAfter: number;
   selectionBefore: string[];
   selectionAfter: string[];
+  /** Image files the step brought in (a pasted picture). */
+  files?: AddedFiles;
 }
 
 const LIMIT = 200;
@@ -35,6 +37,7 @@ export class Transaction {
   private readonly pending = new Map<string, Patch>();
   private readonly dirtyBefore: boolean;
   private done = false;
+  private files: AddedFiles | null = null;
 
   constructor(private readonly history: DrawingHistory, readonly scene: Scene, selection: readonly string[], private readonly stamp: Stamp) {
     this.lengthBefore = lengthOf(scene);
@@ -101,6 +104,9 @@ export class Transaction {
     return el;
   }
 
+  /** Bring in the image files added elements use, those the drawing doesn't have yet. Once per transaction. */
+  addFiles(files: Record<string, JsonObject>) { this.files ??= addFiles(this.scene, files); }
+
   /** Ids this transaction changed or added. */
   ids(): string[] { return [...this.slots.keys()]; }
 
@@ -127,8 +133,12 @@ export class Transaction {
     }
     let changed = length !== this.lengthBefore;
     if (!changed) for (const [slot, raw] of this.before) if (JSON.stringify(raw) !== JSON.stringify(after.get(slot))) { changed = true; break; }
-    if (!changed) { this.scene.dirty = this.dirtyBefore; return false; }
-    this.history.push({ before: this.before, after, lengthBefore: this.lengthBefore, lengthAfter: length, selectionBefore: this.selectionBefore, selectionAfter: [...selection] });
+    if (!changed) {
+      if (this.files) putFiles(this.scene, this.files, false);
+      this.scene.dirty = this.dirtyBefore;
+      return false;
+    }
+    this.history.push({ before: this.before, after, lengthBefore: this.lengthBefore, lengthAfter: length, selectionBefore: this.selectionBefore, selectionAfter: [...selection], ...(this.files && { files: this.files }) });
     return true;
   }
 
@@ -137,6 +147,7 @@ export class Transaction {
     if (this.done) return;
     this.done = true;
     restoreRecords(this.scene, this.before, this.lengthBefore);
+    if (this.files) putFiles(this.scene, this.files, false);
     this.scene.dirty = this.dirtyBefore;
   }
 }
@@ -171,6 +182,7 @@ export class DrawingHistory {
     const step = this.undoStack.pop();
     if (!step) return null;
     restoreRecords(scene, step.before, step.lengthBefore);
+    if (step.files) putFiles(scene, step.files, false);
     this.redoStack.push(step);
     this.depth--;
     scene.dirty = this.depth !== 0;
@@ -181,6 +193,7 @@ export class DrawingHistory {
     const step = this.redoStack.pop();
     if (!step) return null;
     restoreRecords(scene, step.after, step.lengthAfter);
+    if (step.files) putFiles(scene, step.files, true);
     this.undoStack.push(step);
     this.depth++;
     scene.dirty = true;

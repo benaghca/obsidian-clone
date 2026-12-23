@@ -147,7 +147,8 @@ await withBrowser(async ({ send, run, press, chord, key, click }) => {
   await click(row('SV/pic.png'), 'right');
   await until(() => run(() => !!document.querySelector('.menu')));
   const picMenu = await menuTitles();
-  check(picMenu.includes('Rename...') && !picMenu.includes('Make a copy'), `the explorer's menu for an image offers Rename (${JSON.stringify(picMenu)})`);
+  // Open and Make a copy came with S1208 SX (a picture opens in a tab and copies byte for byte).
+  check(['Open in new tab', 'Open in new window', 'Make a copy', 'Rename...', 'Delete'].every((t) => picMenu.includes(t)), `the explorer's menu for an image offers Open, Make a copy and Rename (${JSON.stringify(picMenu)})`);
   const gallery = () => run(async () => (await import('/src/api.ts')).api.readNote('SV/Gallery.md'));
   const picFiles = () => run(() => ws.vault.files.map((f) => f.path).filter((p) => p.startsWith('SV/pic')));
   if (await clickItem('Rename...')) {

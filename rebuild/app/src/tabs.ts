@@ -114,6 +114,15 @@ export function stepHistory(tab: Tab, dir: -1 | 1, leaving?: CaretPlace): { entr
   return { entry, place };
 }
 
+/** Take away the next step Back (`dir` -1) or Forward (1), with its caret: its file is gone. */
+export function dropStep(tab: Tab, dir: -1 | 1) {
+  const lists = caretLists(tab);
+  const [steps, places] = dir < 0 ? [tab.back, lists.back] : [tab.forward, lists.forward];
+  // Carets line up with the end of the stack (see `stepHistory`).
+  places.pop();
+  steps.pop();
+}
+
 let links = 0;
 
 /** The other tabs linked with `tab`. */
@@ -126,6 +135,14 @@ export function linkTabs(tab: Tab, to: Tab, all: readonly Tab[]) {
   tab.link = to.link;
 }
 
+/** Tabs put back by a restart keep their saved links: new links are numbered after them, and one whose other tab is gone goes. */
+export function adoptLinks(all: readonly Tab[]) {
+  for (const tab of all) {
+    links = Math.max(links, tab.link ?? 0);
+    if (!linkedWith(tab, all).length) tab.link = undefined;
+  }
+}
+
 /** "Unlink tab": and a link left with one tab goes. */
 export function unlinkTab(tab: Tab, all: readonly Tab[]) {
   const rest = linkedWith(tab, all);
@@ -136,12 +153,21 @@ export function unlinkTab(tab: Tab, all: readonly Tab[]) {
 /** The tabs linked with `tab` that don't show the note it shows (views stay as they are). */
 export const behindLink = (tab: Tab, all: readonly Tab[]) => (tab.path ? linkedWith(tab, all).filter((t) => !t.type && t.path !== tab.path) : []);
 
+/** A history entry after a move: its note's, or its view's file's, new path. */
+export function entryFollowsMove(e: string, swap: (path: string) => string): string {
+  const view = parseViewEntry(e);
+  return !view ? swap(e) : view.file ? viewEntry({ type: view.type, viewFile: swap(view.file) }) : e;
+}
+
+/** The file a history entry can't do without: a note's path, or a file view's file (a local graph or backlinks pane stays without its note). */
+export const entryFile = (e: string): string | null => {
+  const view = parseViewEntry(e);
+  return !view ? e : FILE_VIEWS.has(view.type) ? view.file : null;
+};
+
 /** A file or folder moved (`swap` maps old paths to new): the tab's note, view, history and memory follow. */
 export function tabFollowsMove(tab: Tab, swap: (path: string) => string) {
-  const swapEntry = (e: string) => {
-    const view = parseViewEntry(e);
-    return !view ? swap(e) : view.file ? viewEntry({ type: view.type, viewFile: swap(view.file) }) : e;
-  };
+  const swapEntry = (e: string) => entryFollowsMove(e, swap);
   if (tab.path) tab.path = swap(tab.path);
   if (tab.viewFile) tab.viewFile = swap(tab.viewFile);
   tab.back = tab.back.map(swapEntry);
@@ -156,7 +182,8 @@ export function tabForgets(tab: Tab, under: (path: string) => boolean) {
     const next: string[] = [];
     const nextPlaces: (CaretPlace | undefined)[] = [];
     entries.forEach((entry, i) => {
-      if (under(entry)) return;
+      const file = entryFile(entry);
+      if (file && under(file)) return;
       next.push(entry);
       nextPlaces.push(places?.[i]);
     });
@@ -179,7 +206,7 @@ export function tabForgets(tab: Tab, under: (path: string) => boolean) {
   }
 }
 
-const FILE_VIEWS = new Set<ViewType>(["image", "canvas", "base", "drawing", "audio", "video", "pdf"]);
+export const FILE_VIEWS: ReadonlySet<unknown> = new Set<ViewType>(["image", "canvas", "base", "drawing", "audio", "video", "pdf"]);
 
 /** The icon a view's tab shows (a note's tab has none). */
 export const viewIcon = (tab: Tab) => (tab.type === "base" ? "table" : tab.type === "canvas" ? "layout-dashboard" : tab.type === "drawing" ? "pencil" : tab.type === "image" ? "image" : tab.type === "audio" || tab.type === "video" ? "play" : tab.type === "pdf" ? "file-text" : tab.type === "backlinks" ? "link" : tab.type ? "git-fork" : null);

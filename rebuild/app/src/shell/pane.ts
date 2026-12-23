@@ -19,7 +19,7 @@ import { sourceVault } from "../vaultRoot";
 import { trackWork } from "../editGate";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
-import { MEDIA_PLAY_FAIL, mediaFailText } from "../media";
+import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
 import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
@@ -660,6 +660,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       if (shownMedia && shownMedia.path === path && shownMedia.kind === kind) return;
       stopMedia();
       if (!path || !kind) return;
+      if (!canPlayMedia()) { mediaView.append(h("p", { class: "media-fail" }, NO_PLAYER)); return; }
       const el = document.createElement(kind);
       el.controls = true;
       el.preload = "metadata";

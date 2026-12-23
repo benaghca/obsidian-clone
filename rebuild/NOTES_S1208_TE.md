@@ -216,7 +216,7 @@ Size against b0678776, under `rebuild/app`: source +1140/-105 (Rust unit tests i
 ### 1. A reused file id on Windows
 On FAT a file id is a place in a folder. A new file can take it over once the old one is deleted, with the same size and times, and FAT has no `ChangeTime` to tell the two apart.
 - **NTFS and ReFS:** as before. The volume, the id and `ChangeTime` are compared on the file opened to be read. When a file was made is no longer recorded; it settled nothing.
-- **Any other drive:** the file is kept open from the drop until it is read, and read through that. If another file has taken its path, what is read is still the file that was dropped, never the new one. A file written in place is refused as changed.
+- **Any other drive:** the file is kept open from the drop until it is read, and read through that. If another file has taken its path, what is read is still the file that was dropped, never the new one. A file written in place is refused as changed when its size or modified time says so; FAT gives nothing else to go by.
 - **Bounded:** at most 4096 files are held open at once; past that a file is refused with a reason. Each is closed once read, when its window closes, or 5 minutes after its drop was last read from. That needs no later drop, so a USB drive can be ejected again.
 - A drive that gives no file id at all is still refused.
 
@@ -239,3 +239,18 @@ All on the final code:
 - **Not run:** a real FAT, NTFS or OneDrive drive on Windows, the real app again after this change, and the rest of `npm test`.
 
 Size against b0678776, under `rebuild/app`: source +1344/-105 (Rust unit tests included), page tests and mock +709/-8, generated permissions +22.
+
+## Merge of main cf9a999f (TB, TC, SX) and review r5 nits
+
+- **`package.json`:** main's test list, with `test-s1208-te.mjs` at the end.
+- **`shell/menus.ts`:** main's items for pictures, audio, video and PDFs, and TE's wait until the app is up. "Make a copy" of a media file waits too.
+- `clipboard.ts`, `editorHost.ts`, `fileOps.ts`, `mock/backend.ts`, `saveBoundary.test.ts` and `vault.ts` merged by themselves. Both sides' changes were read and do not touch each other. Main adds no other place that creates files from a menu.
+- **Nit 1:** the replacement test in `outside.rs` now says it opens files again by path, so on Windows it does not depend on the temporary folder's drive.
+- **Nit 2:** the closed-window paste test fails with a message if the paste ends first, instead of waiting forever.
+- The r4 section above no longer says every write in place is noticed on FAT.
+
+On the merged code, through `gheavy`:
+- `tsc` clean, vitest 2407 passed in 154 files, `cargo test` 447 passed, 8 ignored.
+- `test-s1208-te` 91 checks, `-si` 72, `-sp` 85, `-sx` 39, `-tb` 92, `-tc` 63, `test-paste` 94, all passing. `audit:offline` clean.
+- The Windows type check has no errors, and the ten `outside.rs` tests pass under Wine.
+- Not run: the rest of `npm test`, and the real app.

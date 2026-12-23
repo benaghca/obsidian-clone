@@ -125,7 +125,14 @@ export function canvasBodies(nodes: CanvasNode[], work: CanvasWork, viewport: ()
     } else shown.add(node);
   }
   function present(ids: Iterable<string> | null) {
+    const before = pinned;
     pinned = new Set(ids ?? []);
+    // A slide's cards scroll (presentSession.ts); one that leaves goes back to its top.
+    for (const id of new Set([...before, ...pinned])) {
+      const card = cards.get(id), on = pinned.has(id);
+      card?.el.classList.toggle("is-presented", on);
+      if (card?.body && !on) card.body.element.scrollTop = 0;
+    }
     const view = viewport();
     if (!view || !pinned.size) return;
     for (const id of pinned) {

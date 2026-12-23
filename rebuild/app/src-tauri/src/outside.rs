@@ -497,7 +497,12 @@ mod tests {
         let dir = tmp_dir("outside-replaced");
         let ([a, b, c], [a_text, b_text, c_text]) = three(&dir.path);
         let late = dir.path.join("late.png");
-        let files = OutsideFiles::default();
+        // Opened again by path, whatever drive the temporary folder of a Windows machine is on.
+        let files = OutsideFiles {
+            #[cfg(windows)]
+            lasting: Some(|_| true),
+            ..Default::default()
+        };
         let given = files.give("main", &[a, b.clone(), c.clone(), late.clone()]);
         assert!(files.read("main", given.grant, &a_text).is_ok());
         // Another file at the same path, of the same size and date.
@@ -558,8 +563,10 @@ mod tests {
         // A paste whose window closes before the clipboard's owner answers.
         let offered = files.pressed("note-2");
         std::thread::scope(|scope| {
-            scope.spawn(|| files.paste("note-2"));
+            let paste = scope.spawn(|| files.paste("note-2"));
             while files.lock().windows["note-2"].named.is_empty() {
+                // It ends by itself, at the latest when the clipboard's owner is given up on.
+                assert!(!paste.is_finished(), "the paste ended before its window could be closed");
                 std::thread::sleep(Duration::from_millis(1));
             }
             files.forget("note-2");

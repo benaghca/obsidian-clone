@@ -11,7 +11,9 @@
   background: var(--background-primary);
 }
 .drawing-view:focus { outline: none; }
-.drawing-world { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+.drawing-world { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+/* Only while it moves (view.ts): a layer is drawn once and scaled, which blurs a drawing zoomed in. */
+.drawing-world.is-moving { will-change: transform; }
 .drawing-world svg { display: block; }
 /* The tab's drawing sits in scene coordinates, so edits outside its first box still show. */
 .drawing-world > svg { position: absolute; overflow: visible; }

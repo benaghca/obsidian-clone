@@ -12,7 +12,7 @@ import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
-import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, retargetHandoff, writeOverBase, writeVaultNote } from "./vaultWrite";
+import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, queuedBytes, reservedPaths, retargetHandoff, submitBytes, writeOverBase, writeVaultNote } from "./vaultWrite";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
@@ -546,6 +546,7 @@ function loadedCopy(ws: Workspace, path: string, ext: string): string | undefine
 
 /** Obsidian's "Make a copy": number the name beside the file, keeping its extension and exact contents. */
 export async function copyNote(ws: Workspace, path: string): Promise<string> {
+  if (!isNoteFile(path) && !viewFileExt(path)) return copyBytes(ws, path);
   const source = sourceVault();
   await Promise.all([ws.saveNow(path), saveCanvases((p) => p === path), saveDrawings((p) => p === path)]);
   const ext = viewFileExt(path) || ".md";
@@ -572,6 +573,29 @@ export async function copyNote(ws: Workspace, path: string): Promise<string> {
   const entry = await createNote(ws, dest, content, source);
   await ws.open(entry.path);
   return entry.path;
+}
+
+/**
+ * "Make a copy" of a picture, audio, video or PDF (S1208 SX): the same bytes under the next free
+ * numbered name ("diagram-0 1.png", as in Obsidian), then opened. The bytes are read only while their
+ * vault is the backend's; the write is handed off as an attachment's is if the vault changes meanwhile.
+ */
+async function copyBytes(ws: Workspace, path: string): Promise<string> {
+  const source = sourceVault();
+  if (backendRoot() !== source || writesSealed()) throw new Error(`the vault is changing; ${path} was not copied`);
+  const bytes = new Uint8Array(await api.readFileBytes(path));
+  if (backendRoot() !== source) throw new Error(`the vault changed; ${path} was not copied`);
+  const ext = /\.[^./]+$/.exec(path)?.[0] ?? "";
+  const listed = ws.vault.files.map((file) => file.path);
+  const reserved = new Set(reservedPaths(source, listed).map((p) => p.toLowerCase()));
+  const dest = freeName(ws, path.slice(0, path.length - ext.length), ext, true, reserved);
+  const written = submitBytes(source, dest, bytes, "write");
+  // Queued for a vault that is no longer open: it lands there, and there is nothing to show here.
+  if (queuedBytes(source, dest) !== undefined) return dest;
+  await written;
+  await ws.vault.refreshFiles();
+  await ws.open(dest);
+  return dest;
 }
 
 /**

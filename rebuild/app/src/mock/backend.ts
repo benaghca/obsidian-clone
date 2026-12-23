@@ -16,7 +16,7 @@ import { sampleVault, syntheticVault } from "./sampleVault";
 
 const WIKILINK = /\[\[([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]/g;
 /** [text](target) and ![alt](target); the target as written (without a title). */
-const MDLINK = /(?<!\[)\[[^\]\n]*\]\((?:<([^>\n]*)>|((?:\\.|[^\\)\s])*))[^)\n]*\)/g;
+const MDLINK = /(?<!\[)\[[^\]\n]*\]\((?:<([^>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])*))[^)\n]*\)/g;
 
 /** Binary files written by `write_file_bytes`, so a later read returns the same bytes. */
 const BYTE_MARK = "\u0000grove-bytes:";
