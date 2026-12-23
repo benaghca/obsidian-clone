@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { formatLink, linkResolver, linkTargets, newNoteTarget, relativePath, resolveLink, rewriteLinks } from "./internal";
+import { formatLink, linkResolver, linkTargets, markdownDest, newNoteTarget, relativePath, resolveLink, rewriteLinks } from "./internal";
 
 const notes = [
   { name: "Ideas", path: "Ideas.md" },
@@ -327,4 +327,21 @@ test("a missing link's new note is the path lookup then finds", () => {
   expect(newNoteTarget("Crew/../../Out", from)).toBeNull();
   // No note name: a folder, the note's own folder, ".md".
   for (const t of ["./", ".", "..", "../", "%2E%2F", "Crew/", "./.md", ".md", ""]) expect(newNoteTarget(t, from), t).toBeNull();
+});
+
+test("a rename follows Markdown links in angle brackets, with parentheses in the name, and with a title (S1208 TC)", () => {
+  const list = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
+  const after = list("Home.md", "Work/Big plan (v2).md");
+  const text = [
+    "[a](<Work/Plan (v1).md>) [b](<Plan (v1).md#Part one>) [c](Work/Plan%20(v1).md) [d](Plan%20%28v1%29.md 'A (title)')",
+    '![e](<Work/Plan (v1).md> "T") [web](<https://x.y/Plan (v1).md>) [f](<Other.md>) (see [c](Plan%20(v1).md))',
+  ].join("\n");
+  const r = rewriteLinks(text, "Home.md", "Work/Plan (v1).md", "Work/Big plan (v2).md", list("Home.md", "Work/Plan (v1).md"), after, { format: "shortest", wikilinks: true });
+  expect(r.text).toBe([
+    "[a](<Big plan (v2).md>) [b](<Big plan (v2).md#Part one>) [c](Big%20plan%20%28v2%29.md) [d](Big%20plan%20%28v2%29.md 'A (title)')",
+    '![e](<Big plan (v2).md> "T") [web](<https://x.y/Plan (v1).md>) [f](<Other.md>) (see [c](Big%20plan%20%28v2%29.md))',
+  ].join("\n"));
+  expect(r.count).toBe(6);
+  for (const target of ["Big plan (v2).md", "Big%20plan%20%28v2%29.md"]) expect(resolveLink(target, "Home.md", after)).toBe("Work/Big plan (v2).md");
+  expect([markdownDest("<My note.md#A b>"), markdownDest("Plan\\(1\\).md")]).toEqual(["My note.md#A b", "Plan(1).md"]);
 });

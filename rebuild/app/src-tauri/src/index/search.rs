@@ -945,6 +945,7 @@ fn text_cover<'a>(q: &'a Query) -> Option<Vec<&'a str>> {
             text,
             field: Field::Any | Field::Content,
             sensitive: None,
+            ..
         } if !text.is_empty() => Some(vec![text.as_str()]),
         Query::And { parts } => {
             for part in parts {
@@ -1040,7 +1041,7 @@ fn has_extra_spans(q: &Query) -> bool {
         Query::Line { part } | Query::Section { part } | Query::Block { part } => has_extra_spans(part),
         Query::Task { part, .. } => part.as_deref().is_some_and(has_extra_spans),
         Query::Prop { value, .. } => value.as_deref().is_some_and(has_extra_spans),
-        Query::Term { sensitive, field, text } => {
+        Query::Term { sensitive, field, text, .. } => {
             sensitive.is_some()
                 && !text.is_empty()
                 && matches!(field, Field::Any | Field::Content)
@@ -1164,6 +1165,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 text,
                 field,
                 sensitive,
+                ..
             } => match field {
                 Field::File => basename(&self.folded_path(*sensitive)).contains(text),
                 Field::Path => self.folded_path(*sensitive).contains(text),
@@ -1301,6 +1303,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 text,
                 field,
                 sensitive,
+                ..
             } => {
                 let key = (self.scope, node_key(q));
                 if let Some(&hit) = self.term_memo.get(&key) {
@@ -2190,6 +2193,7 @@ fn push_sensitive_spans(
                 text: needle,
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
+                ..
             } => push_finds(if *flag { text } else { lower }, needle, if *flag { raw } else { folded }),
             _ => {}
         }
@@ -2340,6 +2344,7 @@ fn extra_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<(usize, usi
                 text: needle,
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
+                ..
             } => push_finds(if *flag { text } else { lower }, needle, spans),
             // Regex counts come from `regex_spans`, which uses the same window as the match.
             Query::Regex { .. } => {}
@@ -2374,7 +2379,7 @@ fn prop_holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
         Query::And { parts } => parts.iter().all(|p| prop_holds(p, raw, lower, plan)),
         Query::Or { parts } => parts.iter().any(|p| prop_holds(p, raw, lower, plan)),
         Query::Not { part } => !prop_holds(part, raw, lower, plan),
-        Query::Term { text, .. } => {
+        Query::Term { text, quoted: false, .. } => {
             compared(text, lower).unwrap_or_else(|| holds(q, raw, lower, plan))
         }
         _ => holds(q, raw, lower, plan),
@@ -2653,6 +2658,7 @@ code alpha
             text: "beta".into(),
             field: Field::Any,
             sensitive: None,
+            quoted: false,
         };
         let mut q = term;
         for i in 0..4 {
@@ -2741,6 +2747,24 @@ code alpha
         assert_eq!(regex_status("[", "i"), RegexStatus::Invalid);
         let shown = cross.search_lines(r"content:/start\s+end/", false, &["N.md".into()], 10);
         assert_eq!(shown["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    /// The search view reads a pattern itself to say it is not valid (searchQuery.ts `brokenRegex`). Same lists as
+    /// searchSyntax.test.ts, S1208 TC review r2.
+    #[test]
+    fn the_patterns_searchsyntax_test_calls_broken_are() {
+        for source in [
+            "(?i)alpha", "(?i:alpha)", "(?P<name>a)", "a**", "a{2}{3}", "^*a", r"\b+a", "()*", "a|", "[](]", "[^](]", "[[(]", "[(*]",
+            r"\[\(\)", "(?x) a # (",
+        ] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Ready, "{source}");
+        }
+        for source in ["[", "[a", "[^]", "[]", "(", "(a", "a)", "((a)", "*a", "a|*", "(+a)", "(?:?a)", "(a[)]"] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Invalid, "{source}");
+        }
+        assert_eq!(regex_status("[a[(]b)]", "u"), RegexStatus::Ready);
+        assert_eq!(regex_status("[a[b]", "u"), RegexStatus::Invalid);
+        assert_eq!(Index::from_notes(&[("N.md", "ALPHA\n")]).search_notes("/(?i)alpha/", true).len(), 1);
     }
 
     #[test]

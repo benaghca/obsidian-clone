@@ -261,8 +261,19 @@
 .is-frameless.is-right-sidebar-collapsed .mod-root .mod-top-right-space > .workspace-tab-header-container {
   padding-right: calc(4px + var(--titlebar-buttons-width));
 }
+/* The row ends before the buttons (padding would scroll along with the icons, and put
+   minimize over one of them), and its icons close up so all eight fit a 300px dock. */
 .is-frameless .mod-right-split > .workspace-tab-header-container {
-  padding-right: var(--titlebar-buttons-width);
+  --row-width: calc(var(--dock-width) - var(--titlebar-buttons-width));
+  min-width: var(--row-width);
+  max-width: var(--row-width);
+  margin-right: var(--titlebar-buttons-width);
+  padding-right: 0;
+  gap: 0;
+}
+.is-frameless .mod-right-split > .workspace-tab-header-container .workspace-tab-header {
+  flex: 0 1 28px;
+  min-width: 24px;
 }
 .titlebar-button {
   --icon-size: var(--icon-s);

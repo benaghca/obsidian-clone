@@ -196,7 +196,8 @@ export function createSearchView(ws: Workspace, menus: () => Menus): SearchView 
     if (!input.value.trim()) return;
     if (!active) { stale = true; return; }
     // Not under a press: the row it is on would be gone before the click.
-    liveTimer = window.setTimeout(() => (results.matches(":active") ? refresh() : run(true)), LIVE_DELAY);
+    // Nor once hidden meanwhile: refresh() then leaves it for when the view is shown.
+    liveTimer = window.setTimeout(() => (!active || results.matches(":active") ? refresh() : run(true)), LIVE_DELAY);
   }
   ws.on((change) => {
     if (change === "links") refresh();
@@ -219,13 +220,22 @@ export function createSearchView(ws: Workspace, menus: () => Menus): SearchView 
   }
   const pathOf = (el: Element) => el.querySelector<HTMLElement>("[data-preview-path]")?.dataset.previewPath;
   const groupOf = (path: string) => [...results.querySelectorAll<HTMLElement>(".search-result")].find((el) => pathOf(el) === path);
-  /** The marked result, to mark its row in the next list: a file, or a match by its line. */
+  /**
+   * The marked result, to mark its row in the next list: a file, a match by its line, or a "Show N more" row (of a
+   * file's matches, or of the files). When that row has nothing left to show, the last one before it is marked.
+   */
   function markOf() {
-    const el = results.querySelector<HTMLElement>(".search-result.has-focus, .search-result-file-match.is-selected");
-    const path = el && (el.dataset.previewPath ?? pathOf(el)), line = el?.dataset.line;
+    const el = results.querySelector<HTMLElement>(".search-result.has-focus, .search-result-file-match.is-selected, .search-result-more.is-selected");
+    const within = el?.closest(".search-result"), path = within && pathOf(within), line = el?.dataset.line;
+    const more = el?.matches(".search-result-more");
     return () => {
-      const group = path && groupOf(path);
-      if (group) markResult(results, line ? group.querySelector(`[data-line="${line}"]`) ?? group : group);
+      const group = path ? groupOf(path) : more ? results : null;
+      if (!group) return;
+      const last = (sel: string) => [...group.querySelectorAll(sel)].at(-1);
+      const row = more
+        ? group.querySelector(":scope > * > .search-result-more:not([hidden])") ?? last(path ? ".search-result-file-match" : ".search-result")
+        : line && group.querySelector(`[data-line="${line}"]`);
+      markResult(results, row || (path ? group : null));
     };
   }
 
@@ -326,7 +336,9 @@ export function createSearchView(ws: Workspace, menus: () => Menus): SearchView 
     copied = { ...request, notes: found };
     // As Obsidian: each name match counts once more in the total, though not in its file's own count.
     const total = found.reduce((sum, n) => sum + n.count + nameCount(n.path, q, caseSensitive), 0);
-    countLabel.textContent = `${total.toLocaleString()} result${total === 1 ? "" : "s"}`;
+    // A query on names or paths alone (file:, path:) finds files and no matches in them: "0 results" over a list read as wrong.
+    const [n, unit] = total || !found.length ? [total, "result"] : [found.length, "file"];
+    countLabel.textContent = `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
     if (!found.length) {
       drawn = { query, matchCase: caseSensitive, key: () => "", list };
       results.replaceChildren(h("div", { class: "pane-empty" }, notice ?? "No matches found."));

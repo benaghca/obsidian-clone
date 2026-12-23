@@ -45,12 +45,15 @@ pub(super) enum Query {
     Not {
         part: Box<Query>,
     },
-    /// A word or phrase, folded unless `sensitive`, looked for in `field`.
+    /// A word or phrase, folded unless `sensitive`, looked for in `field`. `quoted` is set only where it
+    /// tells text from a comparison: `[status:">2"]` looks for the text, `[status:>2]` compares.
     Term {
         text: String,
         field: Field,
         #[serde(skip_serializing_if = "Option::is_none")]
         sensitive: Option<bool>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        quoted: bool,
     },
     /// Every term of `part` on one line.
     Line {
@@ -321,17 +324,13 @@ impl<'a> Parser<'a> {
                 // `path:/Projects/` has no metacharacter and no flags, so it stays a path word.
                 let legacy = matches!(op, Op::Field(Field::Path)) && flags.is_empty() && !has_meta(&source);
                 if legacy {
-                    let word = self.word().to_owned();
-                    let folded = self.fold(&word, sensitive);
-                    self.term(&folded, Field::Any, sensitive)
+                    self.word_term(Field::Any, sensitive)
                 } else {
                     self.at = end;
                     Some(self.regex_term(source, flags, Field::Any, sensitive))
                 }
             } else {
-                let word = self.word().to_owned();
-                let folded = self.fold(&word, sensitive);
-                self.term(&folded, Field::Any, sensitive)
+                self.word_term(Field::Any, sensitive)
             };
             return match op {
                 Op::Task(kind) => Unary::Query(Query::Task { kind, part: inner.map(Box::new) }),
@@ -354,9 +353,13 @@ impl<'a> Parser<'a> {
             self.at = end;
             return Unary::Query(self.regex_term(source, flags, field, sensitive));
         }
-        let word = self.word().to_owned();
-        let folded = self.fold(&word, sensitive);
-        self.term(&folded, field, sensitive).map_or(Unary::None, Unary::Query)
+        self.word_term(field, sensitive).map_or(Unary::None, Unary::Query)
+    }
+
+    fn word_term(&mut self, field: Field, sensitive: bool) -> Option<Query> {
+        let quoted = self.peek() == Some('"');
+        let word = self.word();
+        self.term(&self.fold(word, sensitive), field, sensitive, quoted)
     }
 
     fn property(&mut self, sensitive: bool) -> Option<Query> {
@@ -390,7 +393,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn term(&self, text: &str, field: Field, sensitive: bool) -> Option<Query> {
+    fn term(&self, text: &str, field: Field, sensitive: bool, quoted: bool) -> Option<Query> {
         let t = js_trim(text);
         if t.is_empty() {
             return None;
@@ -404,7 +407,8 @@ impl<'a> Parser<'a> {
             Field::Any | Field::Content | Field::File => t.to_owned(),
         };
         let stored = (field != Field::Tag && sensitive != self.match_case).then_some(sensitive);
-        Some(Query::Term { text, field, sensitive: stored })
+        let quoted = quoted && text.starts_with(['<', '>']);
+        Some(Query::Term { text, field, sensitive: stored, quoted })
     }
 
     fn regex_term(&self, source: String, mut flags: String, field: Field, sensitive: bool) -> Query {
@@ -417,8 +421,8 @@ impl<'a> Parser<'a> {
     /// `file:(a OR b)`: the operator's field given to every term inside.
     fn scoped(&self, q: Query, field: Field, sensitive: bool) -> Option<Query> {
         match q {
-            Query::Term { text, sensitive: term_sensitive, .. } => {
-                self.term(&text, field, term_sensitive.unwrap_or(sensitive))
+            Query::Term { text, sensitive: term_sensitive, quoted, .. } => {
+                self.term(&text, field, term_sensitive.unwrap_or(sensitive), quoted)
             }
             Query::Regex { source, flags, .. } => Some(Query::Regex { source, flags, field }),
             Query::Not { part } => Some(Query::Not { part: Box::new(self.scoped(*part, field, sensitive)?) }),

@@ -13,7 +13,7 @@
 // the footnote numbers and previews inside a callout or table change.
 
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
+import { type EditorState, Prec, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, type WidgetType } from "@codemirror/view";
 import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
@@ -22,10 +22,11 @@ import { QueryWidget, queryBlockSource } from "./queryBlock";
 import { MathBlockWidget } from "./math";
 import { mathTex } from "./mathSyntax";
 import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField, fragmentPaintActive, rememberFragment, setFootnotePaint } from "./footnoteView";
+import { finding } from "./findMarks";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
 import { embedChain, paintWith, readingMode } from "./render";
-import { tableSource, TableWidget } from "./tables";
+import { splitRow, tableSource, TableWidget } from "./tables";
 
 interface Block {
   from: number;
@@ -189,12 +190,13 @@ const blocksField = StateField.define<Blocks>({
   provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
 });
 
-// The field follows the editor's focus (a pane you're not typing in shows its blocks drawn).
+// The field follows the editor's focus, or its find panel's (a pane you're not typing in shows its blocks drawn).
 const focusSync = ViewPlugin.define((view) => ({
   update(u) {
-    if (u.state.field(blocksField).focused !== view.hasFocus) {
+    const focused = () => view.hasFocus || finding(view);
+    if (u.state.field(blocksField).focused !== focused()) {
       queueMicrotask(() => {
-        if (view.state.field(blocksField, false)?.focused === !view.hasFocus) view.dispatch({ effects: focusEffect.of(view.hasFocus) });
+        if (view.state.field(blocksField, false)?.focused === !focused()) view.dispatch({ effects: focusEffect.of(focused()) });
       });
     }
   },
@@ -223,6 +225,25 @@ const enter = (dir: 1 | -1) => (view: EditorView) => {
   return true;
 };
 
+// Backspace at the start of a line right under a drawn table (S1208 SX). Deleting the line break made the
+// line the table's last row ("| milk | 1 |After the table…"): its text went into a cell past the table's
+// columns, which no one sees, and the caret was left under the table. Obsidian 1.15.1 does not join the
+// line either; here the caret goes to the end of the table's last cell instead, as ArrowUp goes into it.
+const backspaceUnderTable = (view: EditorView) => {
+  const { state } = view;
+  const head = state.selection.main;
+  const line = state.doc.lineAt(head.head);
+  if (state.selection.ranges.length > 1 || !head.empty || head.head !== line.from || !line.text.trim()) return false;
+  const block = blockAhead(state, head.head, -1);
+  // A table whose source is showing (being edited as text) joins as text does.
+  if (!block || !(block.widget instanceof TableWidget) || block.to !== line.from - 1 || state.field(tableSource, false) === block.from) return false;
+  const row = state.doc.lineAt(block.to);
+  // The last cell drawn, by the table's own reading of its pipes: a row may have more cells than there are columns.
+  const cells = splitRow(row.text).slice(0, splitRow(state.doc.lineAt(block.from).text).length);
+  view.dispatch({ selection: { anchor: row.from + (cells.at(-1)?.to ?? row.length) }, scrollIntoView: true, userEvent: "select" });
+  return true;
+};
+
 // Rendered text draws its blocks too (a table in a callout, a callout in an embedded note).
 paintWith((state) => duringFragmentPaint(() => scan(state, 0, state.doc.length).map((b) => b.deco.range(b.from, b.to))));
 
@@ -244,4 +265,5 @@ export const blocks = [
     { key: "ArrowDown", run: enter(1) },
     { key: "ArrowUp", run: enter(-1) },
   ]),
+  Prec.high(keymap.of([{ key: "Backspace", run: backspaceUnderTable }])),
 ];

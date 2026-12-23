@@ -149,6 +149,20 @@
         "body"
       ]
     },
+    "literal": {
+      "Text.md": [
+        "---",
+        "status: \">2\"",
+        "---",
+        "body"
+      ],
+      "Three.md": [
+        "---",
+        "status: 3",
+        "---",
+        "body"
+      ]
+    },
     "props": {
       "Empty.md": [
         "---",
@@ -1171,6 +1185,79 @@
         }
       },
       "note": "readProperties keeps the # on the value. tag: search strips it; [tags:#a] does not."
+    },
+    {
+      "name": "a quoted comparison is text",
+      "vault": "literal",
+      "input": "[status:\">2\"]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "Quotes ask for the text itself."
+    },
+    {
+      "name": "the same without quotes compares",
+      "vault": "literal",
+      "input": "[status:>2]",
+      "expected": {
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "\">2\" is a string, not a number over 2."
+    },
+    {
+      "name": "either, quoted or compared",
+      "vault": "literal",
+      "input": "[status:(\">2\" OR >2)]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        },
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "not a quoted comparison",
+      "vault": "literal",
+      "input": "[status:-\">2\"]",
+      "expected": {
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "a quoted comparison with its own case",
+      "vault": "literal",
+      "input": "[status:match-case:\">2\"]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        }
+      }
     },
     {
       "name": "a number over a limit",

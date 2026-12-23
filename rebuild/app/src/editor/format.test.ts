@@ -1,6 +1,6 @@
 import { insertNewlineContinueMarkupCommand, markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { indentUnit } from "@codemirror/language";
-import { deleteCharBackward, history, undo } from "@codemirror/commands";
+import { deleteCharBackward, history, redo, undo } from "@codemirror/commands";
 import { EditorSelection, EditorState, type Extension, type StateCommand } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it, test } from "vitest";
@@ -20,6 +20,8 @@ import {
   toggleCheckbox,
   toggleHighlight,
   toggleWrap,
+  wrapParts,
+  wrappedMarks,
 } from "./format";
 import { linkAt } from "./linkAt";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
@@ -221,10 +223,12 @@ test("Enter closes a new code fence and keeps its language, indent and caret", (
 
 
 test("bold, italic and comment at an interior caret toggle the word and preserve its caret", () => {
+  // In a note's own language, which parses %%comments%% (SX review r1: a span is read from the parse).
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
   for (const marker of ["**", "*", "%%"]) {
-    expect(run(toggleWrap(marker), "a wo|rd b")).toBe(`a ${marker}wo|rd${marker} b`);
-    expect(run(toggleWrap(marker), `a ${marker}wo|rd${marker} b`)).toBe("a wo|rd b");
-    expect(run(toggleWrap(marker), "a | b")).toBe(`a ${marker}|${marker} b`);
+    expect(note(toggleWrap(marker), "a wo|rd b")).toBe(`a ${marker}wo|rd${marker} b`);
+    expect(note(toggleWrap(marker), `a ${marker}wo|rd${marker} b`)).toBe("a wo|rd b");
+    expect(note(toggleWrap(marker), "a | b")).toBe(`a ${marker}|${marker} b`);
   }
 });
 
@@ -262,4 +266,346 @@ test("the same format key at the end of a span it opened steps past its closing 
   expect(note(toggleWrap("*"), "*soft **bold**|*")).toBe("*soft **bold***|");
   // Bold's marker is not read as two italic markers.
   expect(note(toggleWrap("*"), "**bold|** x")).toBe("**bold*|*** x");
+});
+
+// S1208 SX: a selection with a space at either end (" [[Sourdough]]", a mouse drag past a word) was wrapped
+// as it was, "a** [[Sourdough]]** link", which is no bold at all; and a selection over two list items got one
+// pair across both, which no Markdown reads as bold. Obsidian 1.15.1 wraps the text of each line, past its
+// list, quote, task or heading markup, with the spaces outside, and takes the same markers inside off.
+test("a format key wraps each selected line's text, spaces and block markup outside, the same markers inside taken off", () => {
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+  expect(note(toggleWrap("**"), "a« [[Sourdough]]» link")).toBe("a **«[[Sourdough]]»** link");
+  expect(note(toggleWrap("*"), "a «[[Sourdough]] »link")).toBe("a *«[[Sourdough]]»* link");
+  expect(note(toggleWrap("**"), "say «  hi  » now")).toBe("say   **«hi»**   now");
+  // The same key again takes it off, the spaces staying where they are.
+  expect(note(toggleWrap("**"), "a **«[[Sourdough]]»** link")).toBe("a «[[Sourdough]]» link");
+  // Two list items: each item's text, as Obsidian writes it; the bold inside the first comes off.
+  const items = "«- first with **bold** and *soft*\n- second with a [[Link]] link»";
+  expect(note(toggleWrap("**"), items)).toBe("- **«first with bold and *soft***\n- **second with a [[Link]] link»**");
+  expect(note(toggleWrap("**"), "- **«first with bold and *soft***\n- **second with a [[Link]] link»**")).toBe(
+    "- «first with bold and *soft*\n- second with a [[Link]] link»",
+  );
+  // Quotes, tasks, headings and blank lines between paragraphs.
+  expect(note(toggleWrap("*"), "«> one\n> two»")).toBe("> *«one*\n> *two»*");
+  expect(note(toggleWrap("**"), "«- [ ] task\n# Head»")).toBe("- [ ] **«task**\n# **Head»**");
+  expect(note(toggleWrap("~~"), "«one\n\ntwo»")).toBe("~~«one~~\n\n~~two»~~");
+  // Only the lines' text is selected: a selection starting inside a line keeps its start.
+  expect(note(toggleWrap("**"), "- fi«rst\n- sec»ond")).toBe("- fi**«rst**\n- **sec»**ond");
+  // A selection of only white space is wrapped as it is.
+  expect(note(toggleWrap("**"), "a« »b")).toBe("a**« »**b");
+  // Properties, code, tables and math blocks are left as they are; the lines around them are wrapped.
+  // (S1208 SX: the first version wrapped "```" and a table's rows, which broke both.)
+  // (Ctrl+A, then the key; written out here, as a table's pipes are this file's caret mark.)
+  const all = (doc: string) => {
+    let state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length), extensions: [markdownSyntax] });
+    toggleWrap("**")({ state, dispatch: (tr) => (state = tr.state) });
+    return state.doc.toString();
+  };
+  expect(all("Para one\n```js\nlet a = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n$$\nx = 1\n$$\n\n    code\n\nPara two")).toBe(
+    "**Para one**\n```js\nlet a = 1;\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n$$\nx = 1\n$$\n\n    code\n\n**Para two**",
+  );
+  expect(note(toggleWrap("**"), "«---\ntags:\n  - a\n---\nBody line\n- item»")).toBe("---\ntags:\n  - a\n---\n**«Body line**\n- **item»**");
+  // A selection wholly inside a block is wrapped as before.
+  expect(note(toggleWrap("**"), "```\nlet «a» = 1;\n```")).toBe("```\nlet **«a»** = 1;\n```");
+});
+
+// SX review r1. (1) Only marks the parser matched as one span count as the format being on: Ctrl+I on a
+// whole "- **bold**" item read its outer stars as an italic pair and took the bold off; Ctrl+B over
+// "- **one** and **two**" took one mark of each span. (2) A selection of nothing but properties, code,
+// a table or math was wrapped whole ("**---"); now it is left byte for byte. (3) A parse that stops short of
+// the selection changes nothing.
+test("review r1 (1): a format is on only where the parser matched both its marks as one span", () => {
+  const note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+  const both = (marker: string, before: string, after: string, back = before) => {
+    expect(note(toggleWrap(marker), before)).toBe(after);
+    expect(note(toggleWrap(marker), after)).toBe(back);
+  };
+  // (The selection comes back on the item's text, past its bullet.)
+  both("*", "«- **bold**»", "- *«**bold**»*", "- «**bold**»");
+  both("*", "«- **bold**\n- plain»", "- *«**bold***\n- *plain»*", "- «**bold**\n- plain»");
+  expect(note(toggleWrap("**"), "«- **one** and **two**»")).toBe("- **«one and two»**");
+  expect(note(toggleWrap("**"), "- **«one and two»**")).toBe("- «one and two»");
+  // In the app Shift+End stops before marks Live Preview hides ("- **bold" of "- **bold**"), and Shift+Home
+  // after them: the span the selection stops in is still the one formatted, and the key again takes it off.
+  both("*", "«- **bold»**", "- *«**bold**»*", "- «**bold**»");
+  expect(note(toggleWrap("**"), "«- **one** and **two»**")).toBe("- **«one and two»**");
+  both("*", "**«bold** tail»", "*«**bold** tail»*", "«**bold** tail»");
+  // Nested emphasis around links.
+  both("*", "«**[[Link]]**»", "*«**[[Link]]**»*");
+  both("**", "a «[[Link]] and *soft*» b", "a **«[[Link]] and *soft*»** b");
+  expect(note(toggleWrap("*"), "**«[[Link]]»**")).toBe("***«[[Link]]»***");
+  expect(note(toggleWrap("*"), "*«[[Link]] **bold**»*")).toBe("«[[Link]] **bold**»");
+});
+
+test("review r1 (2): a selection of only properties, code, tables or math is left byte for byte", () => {
+  // Ctrl+A in a note of only protected blocks, no paragraph, no final newline: nothing changes.
+  const select = (doc: string, from = 0, to = doc.length, marker = "**") => {
+    let state = EditorState.create({ doc, selection: EditorSelection.single(from, to), extensions: [markdownSyntax] });
+    toggleWrap(marker)({ state, dispatch: (tr) => (state = tr.state) });
+    return state.doc.toString();
+  };
+  for (const doc of ["---\ntags:\n  - a\n---\n\n```js\nlet a = 1;\n```", "| a | b |\n| - | - |\n| 1 | 2 |", "$$\nx = 1\n$$", "    code\n    more", "---\nstatus: x\n---"])
+    for (const marker of ["**", "*", "`", "%%"]) expect(select(doc, 0, doc.length, marker)).toBe(doc);
+  // A fence line, a table's pipes or a line's own markup selected alone: nothing changes either.
+  expect(select("```js\nx\n```", 0, 5)).toBe("```js\nx\n```");
+  expect(select("```js\nx\n```", 3, 5)).toBe("```js\nx\n```");
+  expect(select("| a | b |\n| - | - |\n| 1 | 2 |", 2, 7)).toBe("| a | b |\n| - | - |\n| 1 | 2 |");
+  expect(select("$$\nx\n$$", 0, 2)).toBe("$$\nx\n$$");
+  expect(select("- item", 0, 2)).toBe("- item");
+  expect(select("# Head", 0, 2)).toBe("# Head");
+  expect(select("---\ntags: a\n---\nBody", 4, 11)).toBe("---\ntags: a\n---\nBody");
+  // Inside one line's text, a block's content is still wrapped as it was.
+  expect(select("| a | b |\n| - | - |\n| 1 | 2 |", 2, 3)).toBe("| **a** | b |\n| - | - |\n| 1 | 2 |");
+  expect(select("$$\nx = 1\n$$", 7, 8)).toBe("$$\nx = **1**\n$$");
+  expect(select("    code here", 4, 8)).toBe("    **code** here");
+});
+
+test("review r1 (3): a parse that stops short of the selection changes nothing", () => {
+  // A parse that stops before the selection's end gives no parts: past it, "code" would read as a paragraph.
+  const doc = "Para\n```\ncode\n```\nEnd";
+  const state = EditorState.create({ doc, extensions: [markdownSyntax] });
+  const partial = markdownSyntax.language.parser.parse(doc.slice(0, 5));
+  expect(partial.length).toBeLessThan(doc.length);
+  expect(wrapParts(state, 0, doc.length, partial)).toBeNull();
+  expect(wrapParts(state, 0, doc.length, markdownSyntax.language.parser.parse(doc))).toEqual([{ from: 0, to: 4 }, { from: doc.indexOf("End"), to: doc.length }]);
+});
+
+// SX review r2. (1) An italic around a bold around a link: with only the link selected, Ctrl+I again took
+// nothing off ("****[[Link]]****"); the italic is found through the bold the link is exactly the content of.
+// (2) A word wrapped inside code or math, or a selection of white space, did not come off again: nothing
+// there is parsed as emphasis, so those markers are found by their text, never where the parser took them as marks.
+const r2note = (cmd: StateCommand, marked: string) => run(cmd, marked, "    ", markdownSyntax);
+const r2both = (marker: string, before: string, after: string) => {
+  expect(r2note(toggleWrap(marker), before)).toBe(after);
+  expect(r2note(toggleWrap(marker), after)).toBe(before);
+};
+
+test("review r2 (1): the key again takes a format off through the spans nested inside it", () => {
+  const note = r2note, both = r2both;
+  both("*", "**«[[Link]]»**", "***«[[Link]]»***");
+  both("**", "*«[[Link]]»*", "***«[[Link]]»***");
+  both("*", "**wo|rd**", "***wo|rd***");
+  both("*", "a ~~«[[Link]]»~~ b", "a ~~*«[[Link]]»*~~ b");
+  expect(note(toggleWrap("*"), "a *~~«[[Link]]»~~* b")).toBe("a ~~«[[Link]]»~~ b");
+});
+
+test("review r2 (2): in code, math or white space the key again takes off the markers it put there", () => {
+  for (const marker of ["**", "*", "`", "%%"]) {
+    const key = toggleWrap(marker);
+    for (const [start, on] of [
+      ["```\nlet «a» = 1;\n```", `\`\`\`\nlet ${marker}«a»${marker} = 1;\n\`\`\``],
+      ["    «code» here", `    ${marker}«code»${marker} here`],
+      ["$$\nx = «1»\n$$", `$$\nx = ${marker}«1»${marker}\n$$`],
+    ]) expect(steps(start, key, key)).toEqual([on, start]);
+    // Around white space in prose, also read from the text.
+    r2both(marker, "a« »b", `a${marker}« »${marker}b`);
+  }
+  // Bold, then italic, in code: each key again takes off its own.
+  const code = (marked: string) => `\`\`\`\nlet ${marked} = 1;\n\`\`\``;
+  expect(steps(code("«a»"), bold, italic, italic, bold)).toEqual([code("**«a»**"), code("***«a»***"), code("**«a»**"), code("«a»")]);
+  expect(steps(code("«a»"), bold, italic, bold, italic)).toEqual([code("**«a»**"), code("***«a»***"), code("*«a»*"), code("«a»")]);
+  // Not a pair: the marks of two bold spans around a selected space.
+  expect(r2note(toggleWrap("**"), "**a**« »**b**")).toBe("**a****« »****b**");
+});
+
+// SX review r3. (1) A star of the note's own beside the word ("x*rate" in code) made the runs unequal, so the
+// second Ctrl+B wrapped again: the markers the key wrote are remembered. (2) Inline code and inline math are
+// literal text like a code block: their markers were not looked for by text.
+/** Run commands one after another on one state, as in the editor; the marked text after each. */
+function steps(marked: string, ...cmds: StateCommand[]): string[] {
+  const clean = marked.replace(/[«»|]/g, ""), anchor = marked.search(/[«|]/);
+  let state = EditorState.create({
+    doc: clean,
+    selection: EditorSelection.single(anchor, marked.includes("»") ? marked.indexOf("»") - 1 : anchor),
+    extensions: [markdownSyntax, history(), wrappedMarks],
+  });
+  return cmds.map((cmd) => {
+    cmd({ state, dispatch: (tr) => (state = tr.state) });
+    const { from, to } = state.selection.main, doc = state.doc.toString();
+    return from === to ? `${doc.slice(0, from)}|${doc.slice(from)}` : `${doc.slice(0, from)}«${doc.slice(from, to)}»${doc.slice(to)}`;
+  });
+}
+const bold = toggleWrap("**"), italic = toggleWrap("*");
+
+test("review r3 (1): beside the note's own stars in code and math, the key again takes off just what it wrote", () => {
+  const code = (line: string) => `\`\`\`\n${line}\n\`\`\``;
+  for (const wrap of [code, (line: string) => `    ${line}`, (line: string) => `$$\n${line}\n$$`]) {
+    const start = wrap("let n = x*«rate»;"), on = wrap("let n = x***«rate»**;");
+    expect(steps(start, bold, bold, bold, bold)).toEqual([on, start, on, start]);
+    expect(steps(start, italic, italic)).toEqual([wrap("let n = x**«rate»*;"), start]);
+    // Both keys, taken off in the order they went on; the note's star stays.
+    expect(steps(start, bold, italic, bold, italic)).toEqual([on, wrap("let n = x****«rate»***;"), wrap("let n = x**«rate»*;"), start]);
+    const caret = wrap("let n = x*ra|te;");
+    expect(steps(caret, bold, bold)).toEqual([wrap("let n = x***ra|te**;"), caret]);
+  }
+  // The unequal runs of review r2 (2): on, off, and on again, never taking the note's own stars.
+  const uneven = code("**«a»*"), on = code("***«a»**");
+  expect(steps(uneven, italic, italic, italic)).toEqual([on, uneven, on]);
+  // Undo and redo keep it known which markers were written.
+  const start = code("x*«rate»;"), wrapped = code("x***«rate»**;");
+  expect(steps(start, bold, undo, redo, bold)).toEqual([wrapped, start, wrapped, start]);
+  expect(steps(start, bold, bold, undo, bold)).toEqual([wrapped, start, wrapped, start]);
+  // Once the text between them is edited, they are the note's own, and stay.
+  const type: StateCommand = ({ state, dispatch }) => {
+    const { from, to } = state.selection.main;
+    dispatch(state.update({ changes: { from, to, insert: "tax" }, selection: EditorSelection.single(from, from + 3), userEvent: "input.type" }));
+    return true;
+  };
+  expect(steps(start, bold, type, bold)[2]).toBe(code("x*****«tax»****;"));
+});
+
+test("review r3 (2): in inline code and inline math the key again takes off its markers, the delimiters staying", () => {
+  for (const [open, close] of [["`", "`"], ["``", "``"], ["$", "$"], ["\\(", "\\)"]])
+    for (const inside of ["«rate»", "ra|te", "2 «rate» x", "x*«rate»"])
+      for (const marker of ["**", "*", "%%"]) {
+        const start = `Use ${open}${inside}${close} here.`;
+        const [on, off] = steps(start, toggleWrap(marker), toggleWrap(marker));
+        expect(on).toBe(`Use ${open}${inside.replace(/«rate»|ra\|te/, (w) => marker + w + marker)}${close} here.`);
+        expect(off).toBe(start);
+      }
+  // Prose keeps to parsed pairs: two bold spans are not one, and bold around the code itself is still found.
+  expect(steps("«**one** and **two**»", bold)[0]).toBe("**«one and two»**");
+  expect(steps("«`rate`» x", bold, bold)).toEqual(["**«`rate`»** x", "«`rate`» x"]);
+});
+
+// SX review r4. A bold span over a soft line break was split into lines before it was looked for, so Ctrl+B
+// added stars to it.
+test("review r4 (2): one span over a soft line break comes off whole; items and separate spans do not pair", () => {
+  for (const [inner, outer, off] of [
+    ["**«first\nsecond»**", "«**first\nsecond**»", "«first\nsecond»"],
+    ["a **«first\nmid\nlast»** b", "a «**first\nmid\nlast**» b", "a «first\nmid\nlast» b"],
+    ["> **«first\n> second»**", "> «**first\n> second**»", "> «first\n> second»"],
+    ["- **«first\n  second»**", "- «**first\n  second**»", "- «first\n  second»"],
+    ["***«first\nsecond»***", "«***first\nsecond***»", "*«first\nsecond»*"],
+  ]) {
+    expect(steps(inner, bold)).toEqual([off]);
+    if (!outer.includes("***")) expect(steps(outer, bold)).toEqual([off]);
+  }
+  expect(steps("*«first\nsecond»*", italic)).toEqual(["«first\nsecond»"]);
+  // Shift+End stops before hidden closing marks.
+  expect(steps("«**first\nsecond»**", bold)).toEqual(["«first\nsecond»"]);
+  // Selected with more around it, the span's own marks go and each line gets a pair.
+  expect(steps("«x **first\nsecond** y»", bold, bold)).toEqual(["**«x first**\n**second y»**", "«x first\nsecond y»"]);
+  // Two spans, or two items, are still each its own.
+  expect(steps("«**one**\n**two**»", bold)).toEqual(["«one\ntwo»"]);
+  expect(steps("«**one** a\nb **two**»", bold)).toEqual(["**«one a**\n**b two»**"]);
+  expect(steps("- **«one\n- two»**", bold)).toEqual(["- ****«one**\n- **two»****"]);
+});
+
+// SX review r5. A larger selection that stopped at a hidden mark of a span over a soft line break left that
+// span's stars in.
+test("review r5 (2): a larger selection that stops at a hidden mark of a span over a soft line break takes its marks off", () => {
+  for (const [start, on, off] of [
+    ["«x **first\nsecond»**", "**«x first**\n**second»**", "«x first\nsecond»"],
+    ["**«first\nsecond** y»", "**«first**\n**second y»**", "«first\nsecond y»"],
+    ["«x **first\nmid\nlast»**", "**«x first**\n**mid**\n**last»**", "«x first\nmid\nlast»"],
+    ["> «x **first\n> second»**", "> **«x first**\n> **second»**", "> «x first\n> second»"],
+    ["- **«first\n  second** y»", "- **«first**\n  **second y»**", "- «first\n  second y»"],
+    ["«x ***first\nsecond»***", "**«x *first**\n**second*»**", "«x *first\nsecond*»"],
+  ]) expect(steps(start, bold, bold)).toEqual([on, off]);
+  expect(steps("«x *first\nsecond»*", italic, italic)).toEqual(["*«x first*\n*second»*", "«x first\nsecond»"]);
+  // A span that goes on past the selection keeps its marks.
+  expect(steps("**a «first\nsecond»** y", bold)[0]).toBe("**a **«first**\n**second»**** y");
+});
+
+// SX review r8. An empty pair written beside a slash in code was taken for a comment's stars, so the second press
+// added another instead of taking it out.
+test("review r8 (2): an empty pair the key wrote comes out again beside a slash; a comment's own stars stay", () => {
+  const wraps: ((t: string) => string)[] = [(t) => `Use \`${t}\` here.`, (t) => `\`\`\`js\n${t}\n\`\`\``, (t) => t];
+  for (const wrap of wraps) {
+    for (const marker of ["**", "*", "%%", "~~"])
+      for (const line of ["t = x /| y", "t = x |/ y", "x /|/ y", "t = x | y"]) {
+        const key = toggleWrap(marker), start = wrap(line), on = start.replace("|", `${marker}|${marker}`);
+        expect(steps(start, key, key, key)).toEqual([on, start, on]);
+        // Redo leaves the caret after the pair; back between its markers, the key still knows them.
+        const back: StateCommand = ({ state, dispatch }) => {
+          dispatch(state.update({ selection: EditorSelection.cursor(on.indexOf("|")) }));
+          return true;
+        };
+        expect(steps(start, key, undo, redo, back, key).slice(3)).toEqual([on, start]);
+      }
+    // Both keys, taken out in either order.
+    const start = wrap("t = x /| y");
+    expect(steps(start, bold, italic, italic, bold)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /**|** y"), start]);
+    expect(steps(start, bold, italic, bold, italic)).toEqual([wrap("t = x /**|** y"), wrap("t = x /***|*** y"), wrap("t = x /*|* y"), start]);
+  }
+  // Nothing remembered: whatever is there stays.
+  const code = (t: string) => `\`\`\`js\n${t}\n\`\`\``;
+  expect(steps(code("x /**|**/ y"), bold, bold)).toEqual([code("x /****|****/ y"), code("x /**|**/ y")]);
+  expect(steps(code("x /~~|~~ y"), toggleWrap("~~"), toggleWrap("~~"))).toEqual([code("x /~~~~|~~~~ y"), code("x /~~|~~ y")]);
+});
+
+// SX review r10. Reviews r4 to r9 each found an expression whose operators the key took for markers. In code and math
+// it now takes off only what it is remembered to have written; these are all of those expressions.
+const CODE: ((t: string) => string)[] = [
+  (t) => `Use \`${t}\` here.`, (t) => `Use $${t}$ here.`, (t) => `\`\`\`c\n${t}\n\`\`\``, (t) => `> \`\`\`\n> ${t}\n> \`\`\``,
+  (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+];
+test("review r10 (1): in code and math the key adds a pair, and takes off that pair only", () => {
+  for (const wrap of CODE)
+    for (const marker of ["*", "**", "~~", "%%"]) {
+      const key = toggleWrap(marker);
+      for (const line of [
+        // Plain pairs, which no longer come off either.
+        "W", "\"W\"", "let W = 1", "f( W )", "x + W + y", "word W word",
+        // Review r4 and r5: operands beside the signs, or past white space.
+        "xWy", "(x)W(y)", "2W y", "t = x W y", "\"s\" W \"k\"", "x W \\pi", "i++ W y",
+        // Review r6 and r7: comments, regexes, types, primes.
+        "x W /* units */ y", "x /* units */ W y", "x W // units", "/W/ y", "x /* units */ W /foo/.test(s)", "pi<double> W y", "x? W y", "f' W y",
+        // Review r8 to r10: negations, pointers, signed factors.
+        "t = x W !!enabled", "t = W y", "t = W -1;", "t = W -scale;", "t = W ++ i;", "t = W + scale;", "t = W && y",
+      ])
+        // The word, the caret in it, the signs with it, the same with spaces inside, and only white space.
+        for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»", "S« »S"]) {
+          const start = wrap(`a ${line.replace("W", () => picked.replaceAll("S", marker))}`);
+          const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+          expect(steps(start, key, key, key)).toEqual([on, start, on]);
+          expect(steps(start, key, undo, redo, key, undo)).toEqual([on, start, on, start, on]);
+        }
+    }
+});
+
+test("review r10 (2): in code and math \"==\" is an operator; only a highlight the command wrote comes off", () => {
+  const plain = toggleHighlight(null), red = toggleHighlight("red"), blue = toggleHighlight("blue");
+  for (const wrap of CODE) {
+    // The last two start with a colour's emoji of their own, which is never taken for the highlight's (review r11).
+    for (const line of ["a == «b»; c == d", "a == b|c; c == d", "a ==«b»== c", "a == | == c", "s = \"«🔴stop»\"", "s = \"«🔵stop»\""]) {
+      const start = wrap(line), on = (emoji: string) => start.replace(/«[^»]*»|b\|c|\|/, (w) => `==${emoji}${w}==`);
+      expect(steps(start, plain, plain, plain)).toEqual([on(""), start, on("")]);
+      expect(steps(start, red, blue, blue)).toEqual([on("🔴"), on("🔵"), start]);
+      expect(steps(start, plain, blue, blue)).toEqual([on(""), on("🔵"), start]);
+      // Undo and redo keep it known, and which colour it was given. (Redo may leave the caret after an empty pair.)
+      const back = (marked: string): StateCommand => ({ state, dispatch }) => {
+        const anchor = marked.search(/[«|]/);
+        dispatch(state.update({ selection: EditorSelection.single(anchor, marked.includes("»") ? marked.indexOf("»") - 1 : anchor) }));
+        return true;
+      };
+      expect(steps(start, plain, undo, redo, back(on("")), plain).slice(3)).toEqual([on(""), start]);
+      expect(steps(start, red, undo, redo, back(on("🔴")), red).slice(3)).toEqual([on("🔴"), start]);
+      expect(steps(start, red, blue, undo, back(on("🔴")), red).slice(3)).toEqual([on("🔴"), start]);
+      expect(steps(start, red, blue, undo, redo, back(on("🔵")), blue).slice(4)).toEqual([on("🔵"), start]);
+    }
+  }
+  // Prose: a highlight comes off as before, also around code, and code's own "==" is no part of one.
+  expect(steps("x ==«b»== y", plain)).toEqual(["x «b» y"]);
+  expect(steps("x ==`«b»`== y", plain)).toEqual(["x `«b»` y"]);
+  expect(steps("`a == b` «and» ==x==", plain, plain)).toEqual(["`a == b` ==«and»== ==x==", "`a == b` «and» ==x=="]);
+});
+
+test("review r10 (3): in prose existing markers still come off, the ones around code and math too", () => {
+  for (const marker of ["**", "*", "~~"]) {
+    for (const word of ["«rate»", "ra|te", "«`rate`»", "«$rate$»"])
+      for (const line of ["W", "a W b", "- W", "> a W b"])
+        expect(steps(line.replace("W", marker + word + marker), toggleWrap(marker))).toEqual([line.replace("W", word)]);
+    expect(steps(`a ${marker}\`«rate»\`${marker} b`, toggleWrap(marker))).toEqual(["a `«rate»` b"]);
+  }
+  expect(steps("a **|** b", bold)).toEqual(["a | b"]);
+  // A table's cell is prose as well (steps() reads "|" as the caret).
+  const cell = (text: string) => `| ${text} | b |\n| - | - |`;
+  let state = EditorState.create({ doc: cell("a **rate**"), selection: EditorSelection.single(6, 10), extensions: [markdownSyntax, wrappedMarks] });
+  bold({ state, dispatch: (tr) => (state = tr.state) });
+  expect(state.doc.toString()).toBe(cell("a rate"));
+  // The delimiters of inline code and math are parsed marks: their own keys take them off.
+  expect(steps("a `«rate»` b", toggleWrap("`"))).toEqual(["a «rate» b"]);
+  expect(steps("a $«rate»$ b", toggleWrap("$"))).toEqual(["a «rate» b"]);
 });

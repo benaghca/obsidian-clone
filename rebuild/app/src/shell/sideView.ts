@@ -222,9 +222,14 @@ export function markResult(root: ParentNode, el: Element | null) {
   el?.classList.add(isGroup(el) ? "has-focus" : "is-selected");
 }
 
-/** "Show N more" was pressed from the keyboard: the first row it brought is next. */
+/** The part of a stop that is one row: a file's title, not its matches. */
+const rowOf = (stop: HTMLElement) => (isGroup(stop) ? stop.querySelector<HTMLElement>(".search-result-file-title") ?? stop : stop);
+
+/** "Show N more" was pressed from the keyboard: the first row it brought is next, and in view. */
 export function passMark(root: ParentNode, more: Element, first: Node | undefined) {
-  if (first instanceof Element && isMarked(more)) markResult(root, first);
+  if (!(first instanceof HTMLElement) || !isMarked(more)) return;
+  markResult(root, first);
+  reveal(rowOf(first));
 }
 
 /**
@@ -243,7 +248,6 @@ export function bindResultKeys(root: HTMLElement) {
     const stops = resultStops(root);
     if (!stops.length) return;
     const current = stops.findIndex(isMarked);
-    const rowOf = (stop: HTMLElement) => (isGroup(stop) ? stop.querySelector<HTMLElement>(".search-result-file-title") ?? stop : stop);
     if (event.key === "Enter") {
       if (current < 0) return;
       event.preventDefault();

@@ -690,8 +690,9 @@ async function restoreLayout() {
   rightSidebar.select(layout.rightView);
   docks.setCollapsed("right", !layout.rightOpen, false);
   sidebar.setSortOrder(layout.fileSort);
-  sidebar.restore(layout.leftView, layout.search);
+  // Before the view: a search in a closed sidebar is read when it is opened.
   docks.setCollapsed("left", !layout.leftOpen, false);
+  sidebar.restore(layout.leftView, layout.search);
   // Nothing saved: Welcome.md if the vault has one, or else an empty tab, as Obsidian opens a vault
   // the first time (its first note in sorted order would be an arbitrary pick).
   if (!(await ws.restoreLayout(loadWorkspace(ws.vault.path)))) {

@@ -170,6 +170,13 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     })),
     top: document.querySelector('.search-results').scrollTop,
   }));
+  /** The stop the arrow keys are on, and whether it can be seen: the ring around it, and in the list's view. */
+  const marked = () => run(() => {
+    const all = [...document.querySelectorAll('.search-view :is(.search-result.has-focus > .search-result-file-title, .search-result-file-match.is-selected, .search-result-more.is-selected)')];
+    if (!all.length) return { count: 0, text: '' };
+    const r = all[0].getBoundingClientRect(), box = document.querySelector('.search-results').getBoundingClientRect();
+    return { count: all.length, text: all[0].textContent, ring: r.height > 0 && getComputedStyle(all[0]).boxShadow.includes('inset'), inView: r.top >= box.top - 1 && r.bottom <= box.bottom + 1 };
+  });
   const option = async (name) => {
     if (await run(() => document.querySelector('.search-settings').hidden)) await click('.search-view [aria-label="Search settings"]');
     await run((name) => { const row = [...document.querySelectorAll('.search-settings-row')].find((r) => r.textContent.includes(name)); row.querySelector('.checkbox-container').click(); }, name);
@@ -228,8 +235,13 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await sleep(100);
     const top = (await results()).top;
     const at = await run(() => { const box = document.querySelector('.search-results').getBoundingClientRect(); const row = [...document.querySelectorAll('.search-view .search-result-file-match')].find((m) => m.getBoundingClientRect().top > box.top + 100).getBoundingClientRect(); return { x: row.x + 40, y: row.y + row.height / 2 }; });
+    const shown = () => run(() => [...document.querySelectorAll('.search-view .backlink-context-toggle')].filter((c) => c.offsetParent && getComputedStyle(c).visibility === 'visible' && +getComputedStyle(c).opacity > 0).length);
+    await move({ x: 700, y: 990 });
+    await sleep(100);
+    const resting = await shown();
     await move(at);
     await sleep(100);
+    check(resting === 0 && await shown() === 1, `the row under the pointer, and no other, shows its context button (${resting} -> ${await shown()})`);
     const chevron = await run(({ x, y }) => { const row = document.elementFromPoint(x, y).closest('.search-result-file-match'); const r = row.querySelector('.backlink-context-toggle').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, at);
     await click(chevron);
     await sleep(400);
@@ -276,9 +288,39 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     // The keyboard reaches "Show N more", and goes on in what it brings.
     await ask('quillwort');
     for (let i = 0; i < 7; i++) await press('ArrowDown');
+    let stop = await marked();
+    check(stop.text === 'Show 295 more' && stop.ring && stop.count === 1, `the arrow keys show where they are on "Show 295 more" (${JSON.stringify(stop)})`);
+    await outside('TF/Search/Log.md', log(301));
+    await until(async () => (await marked()).text !== 'Show 295 more', 40);
+    stop = await marked();
+    check(stop.text === 'Show 296 more' && stop.ring && stop.count === 1, `and still do when the results are read again (${JSON.stringify(stop)})`);
     await press('Enter');
     await sleep(400);
-    check(await run(() => document.querySelector('.search-view .search-result-file-match.is-selected')?.textContent ?? '') .then((t) => t.startsWith('Entry 6:')), 'Enter on "Show 295 more" goes to the first match it brings');
+    check(await run(() => document.querySelector('.search-view .search-result-file-match.is-selected')?.textContent ?? '') .then((t) => t.startsWith('Entry 6:')), 'Enter on "Show 296 more" goes to the first match it brings');
+    // Nothing left behind that row: the last match before it.
+    await ask('quillwort');
+    for (let i = 0; i < 7; i++) await press('ArrowDown');
+    await outside('TF/Search/Log.md', log(4));
+    await until(async () => (await results()).files[0].rows === 4, 80);
+    stop = await marked();
+    check(stop.text.startsWith('Entry 4:') && stop.ring && stop.count === 1, `when that row goes, the last match takes its place (${JSON.stringify(stop)})`);
+    await outside('TF/Search/Log.md', log(300));
+    // The row for more files, under the first fifty.
+    const many = Array.from({ length: 60 }, (_, i) => `TF/Many/File ${String(i + 1).padStart(2, '0')}.md`);
+    await make(Object.fromEntries(many.map((path) => [path, 'one saltmarsh\n'])));
+    await ask('saltmarsh');
+    await until(async () => (await results()).files.length === 50);
+    await press('ArrowUp'); // from the field: the last stop
+    stop = await marked();
+    check(stop.text === 'Show 10 more' && stop.ring && stop.inView && stop.count === 1, `the same on the row for more files (${JSON.stringify(stop)})`);
+    await outside('TF/Many/File 01.md', 'two saltmarsh, saltmarsh\n');
+    await until(async () => (await results()).count === '61 results', 80);
+    stop = await marked();
+    check((await results()).count === '61 results' && stop.text === 'Show 10 more' && stop.ring && stop.count === 1, `also when a file changes (${(await results()).count}, ${JSON.stringify(stop)})`);
+    await press('Enter');
+    await until(async () => (await results()).files.length === 60);
+    stop = await marked();
+    check((await results()).files.length === 60 && stop.text.startsWith('File 51') && stop.inView, `and Enter goes to the first file it brings, in view (${JSON.stringify(stop)})`);
   });
 
   // ----- 4 -----
@@ -292,6 +334,9 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     check(await names('path:Compare [priority:>2]') === 'High', `[priority:>2] (${await names('path:Compare [priority:>2]')})`);
     check(await names('path:Compare [due:<2027-01-01]') === 'Low', '[due:<2027-01-01]');
     check(await names('path:Compare [priority:high]') === 'Word', 'a word is still looked for as text');
+    await make({ 'TF/Compare/Quoted.md': '---\npriority: ">2"\n---\nbody\n' });
+    check(await names('path:Compare [priority:">2"]') === 'Quoted', `[priority:">2"] looks for that text (${await names('path:Compare [priority:">2"]')})`);
+    check(await names('path:Compare [priority:>2]') === 'High', 'and [priority:>2] does not find it');
   });
 
   // ----- 7 (before the restart, which empties the mock vault) -----
@@ -386,10 +431,13 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await run(async () => { await ws.vault.refreshLinks(); ws.openView('graph'); });
     await sleep(1500);
     let g = await model();
+    const drawn = () => run(() => window.__graphProbe?.()?.links ?? null); // in the graph on screen
+    const lines = await drawn();
     check(g.nodes.includes('Plan.canvas:note') && g.nodes.includes('Table.base:note') && !g.nodes.some((n) => n.startsWith('Pic')), `canvases and bases are drawn without Attachments, a picture is not (${g.nodes})`);
     check(JSON.stringify(g.links) === JSON.stringify(['Alpha>Plan.canvas<', 'Plan.canvas>Beta', 'Plan.canvas>Nowhere at all']), `a canvas's cards and text link (${g.links})`);
     await outside('TF/Graph/Plan.canvas', JSON.stringify({ nodes: [text('t', 300, 0, 'To [[Beta]]')], edges: [] }));
     check(await until(async () => (g = await model()).links.join() === 'Alpha>Plan.canvas,Plan.canvas>Beta', 80), `and follow the board as it changes (${g.links})`);
+    check(await until(async () => await drawn() === lines - 1, 80), `so does the graph on screen (${lines} lines -> ${await drawn()})`);
   });
 
   // ----- 8 -----
@@ -459,11 +507,16 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await chord('['); // nothing: the sidebar is closed by its command below
     await run(async () => (await import('/src/commands.ts')).commands.run('app:toggle-left-sidebar'));
     await sleep(700);
+    const asked = await run(() => sessionStorage.getItem('grove.searchRequest'));
     await reload();
     check(await run(() => document.querySelector('.is-left-sidebar-collapsed') !== null), 'a left sidebar closed stays closed');
+    // The number of the last search asked for is kept over a reload (searchRead.ts).
+    const now = await run((sel) => ({ asked: sessionStorage.getItem('grove.searchRequest'), query: document.querySelector(sel).value, rows: document.querySelector('.search-results').childElementCount }), field);
+    check(asked && now.asked === asked && now.query === word && now.rows === 0, `and its search is not run while it is closed (${asked} / ${JSON.stringify(now)})`);
     await run(async () => (await import('/src/commands.ts')).commands.run('app:toggle-left-sidebar'));
     await sleep(400);
     check(await until(async () => (await results()).files.length > 0), 'opened, it shows the results');
+    check((await results()).count === before, `all of them (${(await results()).count} / ${before})`);
 
     // The place and zoom of a canvas and a drawing go with the tab, in the saved layout (the mock vault's files do not
     // outlive the page, so the tab is saved and loaded here).

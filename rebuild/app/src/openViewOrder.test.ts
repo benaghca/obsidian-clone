@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { Layout } from "./layout";
-import type { Tab } from "./tabs";
+import { pushBack, stepHistory, type Tab } from "./tabs";
 import { Workspace } from "./workspace";
 
 const gate = vi.hoisted(() => {
@@ -343,6 +343,7 @@ test("pdf, audio, and video open as views and do not load a note", async () => {
   const host = Object.assign(Object.create(Workspace.prototype), {
     opens: new WeakMap(),
     recent: [] as string[],
+    vault: { hasFile: () => true },
     layout: { groups: () => [group], activeGroup: group },
     editors: {
       load,
@@ -399,4 +400,89 @@ test("pdf, audio, and video open as views and do not load a note", async () => {
   expect(load).toHaveBeenCalledWith("Note.md");
   expect(tab.path).toBe("Note.md");
   expect(tab.type).toBeUndefined();
+});
+
+test("Back and Forward pass over a file taken away outside Grove, its caret with it, also while its view loads (S1208 TC)", async () => {
+  const docs = new Map([["Now.md", "now"], ["One.md", "one"], ["Two.md", "two"]]);
+  const files = new Set(["Board.canvas", "Late.canvas"]);
+  const { host, group, tabs } = noteHost(["Now.md"], "Now.md", docs);
+  const at: number[] = [];
+  Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+  host.editors.shows = () => true;
+  host.editors.viewOf = () => ({ state: { doc: { length: 9 }, selection: { main: { anchor: 5, head: 5 } } }, focus() {}, dispatch: (spec: { selection: { anchor: number } }) => at.push(spec.selection.anchor) });
+  const tab = tabs[0]!;
+  // One.md (caret 2), then a board, Two.md (caret 3), another board, then Now.md.
+  tab.path = "One.md"; pushBack(tab, { anchor: 2, head: 2 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Board.canvas"; pushBack(tab);
+  tab.path = "Two.md"; tab.type = undefined; tab.viewFile = undefined; pushBack(tab, { anchor: 3, head: 3 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Late.canvas"; pushBack(tab);
+  tab.path = "Now.md"; tab.type = undefined; tab.viewFile = undefined;
+  // Late.canvas goes while its code loads: the step before it is taken, with its own caret.
+  files.delete("Board.canvas");
+  const traveling = Workspace.prototype.travel.call(host as never, -1);
+  expect(tab.path).toBe("Now.md");
+  files.delete("Late.canvas");
+  await flush();
+  await traveling;
+  expect([group.active.path, group.active.type, at.at(-1)]).toEqual(["Two.md", undefined, 3]);
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect([group.active.path, at.at(-1), tab.back]).toEqual(["One.md", 2, []]);
+  await Workspace.prototype.travel.call(host as never, 1);
+  await Workspace.prototype.travel.call(host as never, 1);
+  expect([group.active.path, tab.forward]).toEqual(["Now.md", []]);
+});
+
+test("a file that goes while Back or Forward loads its view is passed over in the pane that was asked, not the focused one (S1208 TC review r2)", async () => {
+  for (const dir of [-1, 1] as const) {
+    gate.ready.clear();
+    const files = new Set(["Late.canvas"]);
+    const { host, group: a, tabs } = noteHost(["A now.md"], "A now.md", new Map(["A now", "A step", "B now", "B step"].map((n) => [`${n}.md`, n])));
+    Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+    const b = host.layout.split(a, "right", [leaf("B now.md", undefined, 9)]);
+    const list = dir < 0 ? "back" : "forward";
+    const tab = tabs[0]!, place = { anchor: 2, head: 4 };
+    const note = (path: string) => Object.assign(tab, { path, type: undefined, viewFile: undefined });
+    const board = () => Object.assign(tab, { path: null, type: "canvas", viewFile: "Late.canvas" });
+    if (dir < 0) { note("A step.md"); pushBack(tab, place); board(); pushBack(tab); }
+    else { note("A now.md"); pushBack(tab); board(); pushBack(tab); note("A step.md"); stepHistory(tab, -1, place); board(); stepHistory(tab, -1); }
+    note("A now.md");
+    expect(tab[list]).toEqual(["A step.md", "\0canvas\0Late.canvas"]);
+    const placed: unknown[] = [], focused: unknown[] = [];
+    host.editors.viewOf = ((g: unknown) => ({ state: { doc: { length: 9 } }, dispatch: (spec: { selection: unknown }) => placed.push([g, spec.selection]), focus: () => focused.push(g) })) as never;
+    b.active[list] = ["B step.md"];
+    host.layout.activeGroup = a;
+    const traveling = Workspace.prototype.travel.call(host as never, dir);
+    host.layout.activeGroup = b;
+    files.delete("Late.canvas");
+    await flush();
+    await traveling;
+    expect([a.active.path, a.active[list]]).toEqual(["A step.md", []]);
+    expect([b.active.path, b.active[list]]).toEqual(["B now.md", ["B step.md"]]);
+    expect(host.layout.activeGroup).toBe(b);
+    // The step's own caret is put back, and the keyboard stays where it went (review r3).
+    expect(placed).toEqual([[a, place]]);
+    expect(focused).toEqual([]);
+  }
+});
+
+test("Forward passes over a board that went after Back crossed it (S1208 TC review r2)", async () => {
+  gate.ready.add("canvas");
+  const files = new Set(["Board.canvas"]);
+  const { host, tabs } = noteHost(["Two.md"], "Two.md", new Map([["One.md", "one"], ["Two.md", "two"]]));
+  const tab = tabs[0]!;
+  let caret = 3;
+  Object.assign(host, { vault: { hasFile: (p: string) => files.has(p) }, emit: () => {} });
+  host.editors.shows = () => true;
+  host.editors.viewOf = () => ({ state: { doc: { length: 9 }, selection: { main: { anchor: caret, head: caret } } }, focus() {}, dispatch: (spec: { selection: { anchor: number } }) => (caret = spec.selection.anchor) });
+  tab.path = "One.md"; pushBack(tab, { anchor: 2, head: 2 });
+  tab.path = null; tab.type = "canvas"; tab.viewFile = "Board.canvas"; pushBack(tab);
+  tab.path = "Two.md"; tab.type = undefined; tab.viewFile = undefined;
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect(tab).toMatchObject({ type: "canvas", viewFile: "Board.canvas" });
+  await Workspace.prototype.travel.call(host as never, -1);
+  expect([tab.path, caret]).toEqual(["One.md", 2]);
+  expect(tab.forward).toHaveLength(2);
+  files.delete("Board.canvas");
+  await Workspace.prototype.travel.call(host as never, 1);
+  expect([tab.path, caret, tab.forward]).toEqual(["Two.md", 3, []]);
 });
