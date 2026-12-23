@@ -673,3 +673,26 @@ test("review r8 (2): an empty pair the key wrote comes out again beside a slash;
   expect(steps(code("x /**|**/ y"), bold, bold)).toEqual([code("x /****|****/ y"), code("x /**|**/ y")]);
   expect(steps(code("x /~~|~~ y"), toggleWrap("~~"))).toEqual([code("x /| y")]);
 });
+
+// SX review r9. A pointer's star and a multiplication went before a signed factor ("t = *rate* -1"): only a name, a
+// number or a bracket after them counted.
+test("review r9: a pointer's star and the sign after it stay before any factor, a signed one too", () => {
+  const wraps: ((t: string) => string)[] = [
+    (t) => `Use \`${t}\` here.`, (t) => `\`\`\`c\n${t}\n\`\`\``, (t) => `    ${t}`, (t) => `$$\n${t}\n$$`,
+  ];
+  for (const wrap of wraps)
+    for (const marker of ["*", "**"]) {
+      const key = toggleWrap(marker);
+      for (const factor of ["-1", "-scale", "- scale", "+1", "+scale", "--i", "++i", "-(a)", "-*q", ".5", "::scale", "~mask", "!on", "&y"])
+        for (const line of [`t = PICKED ${factor};`, `f(a, PICKED ${factor})`, `a + PICKED ${factor};`])
+          for (const picked of ["S«rate»S", "Sra|teS", "«SrateS»", "«S rate S»"]) {
+            const start = wrap(line.replace("PICKED", () => picked.replaceAll("S", marker)));
+            const on = start.replace(/«[^»]*»|ra\|te/, (w) => marker + w + marker);
+            expect(steps(start, key, key, key)).toEqual([on, start, on]);
+          }
+      // With a value on one side only, or before a sign that stands between two, a pair is still read from its text.
+      for (const word of ["«rate»", "ra|te"])
+        for (const line of ["W", "W -1", "let W = 1", "t = W;", "t = W + y;", "t = W / 2;", "t = W && y;", "t = W < y;", "x W -= 1"])
+          expect(steps(wrap(line.replace("W", marker + word + marker)), key)).toEqual([wrap(line.replace("W", word))]);
+    }
+});

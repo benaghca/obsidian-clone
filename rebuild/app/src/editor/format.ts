@@ -355,7 +355,8 @@ function betweenOperands(state: EditorState, literal: { from: number; to: number
   const left = shut ? !openQuote(prev) : comment || !/(^|(^|[^\\])[([{,;:=<&]|[=-]>|(^|[^+])\+|(^|[^-])-)$/.test(prev);
   const right = open ? openQuote(before + after.slice(0, after.indexOf(open))) !== open
     : !/^($|[)\]},;=>]|:(?![:\p{L}_"'])|\?(?![\p{L}\p{N}_])|[-+&!]=|\.(?![\p{L}\p{N}_]))/u.test(next);
-  const pointer = right && /[^;"']$/.test(prev) && /^[\p{L}\p{N}_("'[{\\*@$!~]/u.test(next);
+  // A sign that only stands between two values, with a space after it ("= *a* + b"), starts none. A minus may.
+  const pointer = right && /[^;"']$/.test(prev) && !/^[+|&/%<^?.:]+(\s|$)/.test(next);
   return (left && !!shut && before.endsWith(shut)) || pointer || (spaced ? left || right : left && right);
 }
 

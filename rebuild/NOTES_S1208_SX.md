@@ -481,3 +481,28 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - In the fence, the caret placed by a click: after the slash of `x / y`, and between the slashes of `// note`, with Ctrl+B.
 - Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
 - The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r9 fixes
+
+REVIEW_SX_r9.md found one remaining case of the operator problem. It is fixed, in `format.ts` only.
+
+### A pointer's star before a signed factor
+
+- **Cause.** The pointer check of r8 listed the characters a factor may start with, and left out signs. So `t = *rate* -1;` and `t = *rate* -scale;` lost both stars.
+- **Change.** The check is turned round: whatever counts as a value after the signs protects them, unless it is a binary operator with a space after it (`= *a* + b`, `/ 2`, `&& b`, `< b`). A minus protects them with or without a space, as C allows `* - scale`.
+- **Same cause.** `+1`, `--i`, `++i`, `.5` and `::scale` had the same hole, and are covered.
+- **Limits.** `t = *p* + y` (a unary plus with a space after it) is still read as a pair. A signed factor after a pair (`= **a** - 1`) is ambiguous, as in r5 to r8: the key takes the pair off while the editor remembers writing it, and wraps it after the note is closed and opened again.
+
+### Tests and results
+
+All through `gheavy`:
+- format.test "review r9": inline code, a C fence, indented code and block math, with `*` and `**`. Fourteen factors, signed and not, after `t =`, after a comma and after `a +`. The word, the caret in it, and both selections with the signs. The text is asserted after three presses. Controls: pairs with a value on one side only, and pairs before a binary operator.
+- It fails on 3ee1da58's `format.ts` (swapped in, then restored).
+- tsc 0 errors, format.test 39 of 39, full vitest 2331 of 2331, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+
+### Real-app re-check
+
+Private headless sway, real mouse and keys, the file read from disk after each autosave. ST's debug build was used read-only, with this worktree's Vite on 1480. The word was double-clicked, then the key pressed twice.
+- In a C fence: `t = *rate* -1;` and `t = *ratu* -scale;` with Ctrl+I, `t = **ratp** -scale;` with Ctrl+B. In inline code: `t = *rato* -1` with Ctrl+I.
+- Each first press added a pair and each second press took it off. The file ended byte-equal to where it started.
+- The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
