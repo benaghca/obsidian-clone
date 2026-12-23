@@ -573,6 +573,7 @@ test("review r10 (2): in code and math \"==\" is an operator; only a highlight t
       const start = wrap(line), on = (emoji: string) => start.replace(/«[^»]*»|b\|c|\|/, (w) => `==${emoji}${w}==`);
       expect(steps(start, plain, plain, plain)).toEqual([on(""), start, on("")]);
       expect(steps(start, red, blue, blue)).toEqual([on("🔴"), on("🔵"), start]);
+      expect(steps(start, plain, blue, blue)).toEqual([on(""), on("🔵"), start]);
       // Undo and redo keep it known, and which colour it was given. (Redo may leave the caret after an empty pair.)
       const back = (marked: string): StateCommand => ({ state, dispatch }) => {
         const anchor = marked.search(/[«|]/);

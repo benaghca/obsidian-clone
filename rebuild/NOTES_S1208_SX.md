@@ -571,3 +571,12 @@ Private headless sway, real mouse and keys, the file read from disk after each a
 - `status = "🔴stop";` in a js fence, `🔴stop` selected: Toggle highlight gave `"==🔴stop=="`, again `"🔴stop"`.
 - Then plain, Toggle blue highlight `"==🔵🔴stop=="`, Ctrl+Z `"==🔴stop=="`, Ctrl+Y `"==🔵🔴stop=="`, and Toggle blue highlight again `"🔴stop"`.
 - The file ended byte-equal to where it started. The scratch note was removed, the vault matches pristine, and the app, Vite and sway were stopped.
+
+## Review r12 fix
+
+REVIEW_SX_r12.md found the code right and one assertion missing: a plain highlight recoloured, then removed. The case was handled but not tested. No source change.
+
+- format.test "review r10 (2)" now also runs plain, blue, blue on every line in its six kinds of code and math: `==…==`, `==🔵…==`, then exactly the start.
+- Checked with a mutation: with `format.ts` changed so that a first colour given to a remembered plain highlight replaces the text's own emoji, the new line fails (1 of 36). `format.ts` was then restored and matches 132109e6.
+- All through `gheavy`: tsc 0 errors, full vitest 2328 of 2328, test-s1208-sx 39 of 39, test-s1208-sw 26 of 26.
+- The real app was not run again, since only a test changed.
