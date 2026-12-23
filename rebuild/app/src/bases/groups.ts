@@ -3,7 +3,7 @@ import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, Formu
 import { parseDate } from "./dates";
 import type { Row } from "./model";
 import { DASH, keyLevel, unchanged, writeFilters, writesKey } from "./write";
-import { blockLines, type Yaml } from "./yaml";
+import { blockLines, keyOf, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Workspace } from "../workspace";
@@ -206,7 +206,7 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
   const indent = (i: number) => /^ */.exec(text(i))![0].length;
   const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
   const block = (level: number) => value === undefined ? "" : (key + writeFilters("", value).slice(7)).split("\n").slice(0, -1).map(line => " ".repeat(level) + line).join(eol) + eol;
-  const views = lines.findIndex((_, i) => /^(?:views|"views"|'views')\s*:/.test(text(i).replace(/^\uFEFF/, "")));
+  const views = lines.findIndex(line => keyOf(line) === "views");
   if (views < 0 || /:\s*\[\]\s*(?:#.*)?$/.test(text(views))) {
     if (value === undefined) return source;
     if (viewIndex) throw Error("View does not exist");

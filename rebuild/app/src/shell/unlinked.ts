@@ -11,6 +11,7 @@
 import { splitFrontmatter } from "../editor/frontmatter";
 import type { NoteRef } from "../editor/host";
 import { kept } from "../memo";
+import { codeWork } from "./code";
 import { markdownLinks } from "./linksTags";
 
 export interface UnlinkedMention {
@@ -76,7 +77,8 @@ function indexNames(notes: NoteRef[], selfPath: string | null): Map<string, Name
 
 /**
  * Find mentions, pausing every `slice` lines so a caller can spread a long
- * note over several short tasks. Mentions are pushed to `out`.
+ * note over several short tasks. Mentions are pushed to `out`; those in code the scan does not know (a fence in a
+ * list, indented code, a span of two lines) are taken out again at the end.
  */
 export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string | null, out: UnlinkedMention[], slice = 250): Generator<void> {
   const names = indexNames(notes, selfPath);
@@ -143,4 +145,14 @@ export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string |
       }
     }
   }
+  if (!out.length) return;
+  const inCode = yield* codeWork(text);
+  const prose: UnlinkedMention[] = [];
+  let n = 1, start = 0;
+  for (const m of out) {
+    for (; n < m.line; n++) start += lines[n - 1].length + 1;
+    if (!inCode(start + m.from, start + m.to)) prose.push(m);
+  }
+  out.length = 0;
+  for (const m of prose) out.push(m);
 }

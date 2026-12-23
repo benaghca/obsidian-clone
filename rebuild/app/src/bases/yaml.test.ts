@@ -142,3 +142,41 @@ it("takes a comment on a view's dash for no key", () => {
   expect(out).toBe(source + "   name: New\n");
   expect(readYaml(out).views).toEqual([{ type: "table", name: "New" }]);
 });
+
+// S1208 TD review r5: a key ends at a colon with a space or nothing after it, for the writers as for the reader.
+it("leaves keys that begin with an edited key and a colon alone", () => {
+  const groupBy = { property: "note.rating", direction: "ASC" }, old = { property: "note.a", direction: "ASC" };
+  const source = [
+    "views:old: 1", "filters:old: 2", "properties:old: 3", "views:",
+    "-   name:legacy: Saved", "    groupBy:legacy: Kept", "    name :x: Too", "    name: Inbox", "    groupBy:", "      property: note.a", "      direction: ASC", "    type: table", "",
+  ].join("\n");
+  const top = { "views:old": 1, "filters:old": 2, "properties:old": 3 };
+  const view = { "name:legacy": "Saved", "groupBy:legacy": "Kept", "name :x": "Too", name: "Inbox", groupBy: old, type: "table" };
+  expect(readYaml(source)).toEqual({ ...top, views: [view] });
+  const cases: [string, string, object][] = [
+    [writeView(source, "name", "New"), source.replace("name: Inbox", "name: New"), { ...view, name: "New" }],
+    [writeViewSetting(source, "groupBy", groupBy), source.replace("note.a", "note.rating"), { ...view, groupBy }],
+  ];
+  for (const [out, want, now] of cases) {
+    expect(out).toBe(want);
+    expect(readYaml(out)).toEqual({ ...top, views: [now] });
+  }
+  // Without the key itself, it is added beside them.
+  const bare = "views:\n- name:legacy: Saved\n  groupBy:legacy: Kept\n";
+  expect(writeView(bare, "name", "New")).toBe(bare + "  name: New\n");
+  expect(writeViewSetting(bare, "groupBy", groupBy)).toBe(bare + "  groupBy:\n    property: note.rating\n    direction: ASC\n");
+  // At the top level too.
+  expect(readYaml(writeTop(source, "properties", { "note.a": { displayName: "A" } }))).toEqual({ ...top, properties: { "note.a": { displayName: "A" } }, views: [view] });
+  expect(readYaml(writeTop(source, "filters", "a == 1"))).toEqual({ ...top, filters: "a == 1", views: [view] });
+  expect(readYaml(addView(source, "Two"))).toEqual({ ...top, views: [view, { type: "table", name: "Two" }] });
+});
+
+it("finds a key however it is quoted, and the views under a byte order mark", () => {
+  const source = `\uFEFFviews:\n- "name" : One\n  'type': table\n`;
+  expect(writeView(source, "name", "New")).toBe("\uFEFFviews:\n- name: New\n  'type': table\n");
+  expect(readYaml(addView(source, "Two")).views).toHaveLength(2);
+  for (const out of [addView("\uFEFFviews: []\n", "Two"), writeView("\uFEFFviews: []\n", "limit", 5)]) {
+    expect(out.lastIndexOf("\uFEFF")).toBe(0);
+    expect(readYaml(out).views).toBeTruthy();
+  }
+});

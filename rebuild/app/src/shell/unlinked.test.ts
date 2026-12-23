@@ -25,6 +25,9 @@ describe("unlinkedMentions", () => {
     expect(found("[plan [v2]](Plan_(draft)-Ideas.md) and ideas")).toEqual(["1:ideas>Ideas"]);
     expect(found(String.raw`[plan [v2]](Plan_(draft)-Ideas.md "A \"draft\"") and ideas`)).toEqual(["1:ideas>Ideas"]);
   });
+  it("leaves out all the code the notes' parser finds (S1208 TD review r5)", () => {
+    expect(found("- a\n\n    ```\n    ideas\n    ```\n    Ideas\n\n> ~~~\n> ideas\n> ~~~\n\n    ideas\n\n``a ` ideas`` and `two\nideas` project")).toEqual(["6:Ideas>Ideas", "15:project>Project"]);
+  });
   it("finds other notes' names as whole words, any case, longest name first", () => {
     expect(found("Some ideas about the project ROADMAP and the Project.")).toEqual([
       "1:ideas>Ideas",

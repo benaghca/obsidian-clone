@@ -17,6 +17,7 @@ import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
+import { codeIn, codeInSliced, type InCode } from "./code";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
 import { linkSpans, nameSpans, type Span } from "./mentions";
@@ -60,6 +61,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   const opened = new Set<string>();
   const closed = new Set<string>();
   let noteCache = new Map<string, string>();
+  /** Where the notes of `noteCache` are code, once asked. */
+  let codeCache = new Map<string, InCode>();
   let unlinkedOpen = false;
   let moreContext = false;
   let sort: SortOrder = "alphabetical";
@@ -284,7 +287,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       console.error("Could not search for unlinked mentions", err);
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
-    const mentions: Mention[] = [];
+    const found: { m: Mention; span: Span }[] = [];
     const seen = new Set<string>();
     // A note's lines in order, whichever name found them.
     if (names.length > 1) hits.sort((a, b) => a.line - b.line);
@@ -298,12 +301,48 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) continue;
       // One row per mention, so Link wraps that occurrence and leaves the others.
       for (const span of nameSpans(hit.text, names)) {
-        mentions.push({ from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] });
+        found.push({ m: { from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] }, span });
       }
     }
+    let mentions: Mention[];
+    try {
+      mentions = await outsideCode(found, () => seq === unlinkedSeq);
+    } catch (err) {
+      if (err instanceof VaultMoved && seq === unlinkedSeq) refreshWhenOwned();
+      else if (!(err instanceof VaultMoved)) console.error("Could not read unlinked mentions", err);
+      return;
+    }
+    if (seq !== unlinkedSeq || pathOf() !== path) return;
     const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
     unlinked.count.textContent = n ? n.toLocaleString() : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
+  }
+
+  /** The mentions that are not code, which only a note's whole text tells. */
+  async function outsideCode(found: { m: Mention; span: Span }[], wanted: () => boolean): Promise<Mention[]> {
+    const texts = noteCache, codes = codeCache;
+    const missing = [...new Set(found.map(({ m }) => m.from))].filter((p) => !texts.has(p));
+    if (missing.length) {
+      const read = await pageRead(() => Promise.all(missing.map(async (p) => [p, await noteText(ws, p)] as const)));
+      for (const [p, text] of read) texts.set(p, text);
+    }
+    const starts = new Map<string, number[]>();
+    const out: Mention[] = [];
+    for (const { m, span } of found) {
+      const text = texts.get(m.from)!;
+      let inCode = codes.get(m.from);
+      if (!inCode) codes.set(m.from, (inCode = await codeInSliced(text)));
+      if (!wanted()) return [];
+      const at = kept(starts, m.from, () => {
+        const lines = [0];
+        for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines.push(i + 1);
+        return lines;
+      })[m.line - 1];
+      // A line the search found that has changed since is not known to be code: Link looks again.
+      if (at !== undefined && text.startsWith(m.text, at) && inCode(at + span.from, at + span.to)) continue;
+      out.push(m);
+    }
+    return out;
   }
 
   /** What notes call a file: its name as the file explorer shows it (a canvas's without ".canvas"), and a note's aliases. */
@@ -356,6 +395,12 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (!still) return;
     const word = line.slice(span.from, span.to);
     const at = lines.slice(0, m.line - 1).reduce((sum, l) => sum + l.length + 1, span.from);
+    // Code is no text to link in; the line may have become some since its row was drawn.
+    if (codeIn(note)(at, at + word.length)) {
+      noteCache.delete(m.from);
+      codeCache.delete(m.from);
+      return scheduleUnlinked(0);
+    }
     const insert = linkAt(note, at, ws.linkTo(target, m.from, word));
     if (doc) {
       const { from } = doc.line(m.line);
@@ -417,6 +462,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const mine = ++linkedSeq;
     const path = pathOf();
     noteCache = new Map();
+    codeCache = new Map();
     // Another note's list starts over at once; the same note's stays until the new read is in.
     if (path !== linkedPath) {
       linkedPath = path;

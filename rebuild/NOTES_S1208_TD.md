@@ -99,3 +99,26 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2417 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass, and so do `test-table-links`, `test-bases`, `-edit`, `-groups`, `-results` and `-menus` and 14 of the 15 `posttest` steps. The other, `test-bases-card-links`, failed once ("List embedded: a notice when the found note cannot be loaded", a 3-second wait after a click) and passed whole when run again alone; it passed in the final runs before this one too. The cause was not looked into. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +44/−33 (net +11).
+
+## Review r5 fixes
+
+1. **Keys that begin with another key and a colon.** `keyOf` in `bases/yaml.ts` reads the key a line writes by `readYaml`'s own rules, and all the writers use it: `writesKey` for a view's keys, and the searches for `views`, `filters` and `properties` in `write.ts` and `groups.ts`. `name:legacy: Saved` is the key `name:legacy`, and renaming or grouping leaves it alone.
+2. **Link in code.** `shell/code.ts` finds a note's code (fenced, in a list or quote too, indented, inline) by reading the whole of it with the notes' own parser. The Backlinks pane reads the notes its mentions are in and draws no row for one in code. Link checks the note's current text again just before it writes; if the mention is code by then, nothing is written and the rows are worked out again.
+3. **PDF test (nit).** In the first print, the missing sections must be the last ones without a gap, and at most two more with the heading rule than without it (13 and 11 now).
+
+**Fixed along with them:** the Outgoing pane's scanner knew plain fences and one-backtick code only, so its Link could write into a fence in a list, indented code or a code span over two lines. It now takes out what `shell/code.ts` finds, in the rows and in Link's check. `writeView` and `addView` did not see a `views:` that comes right after a byte order mark, and wrote a second one.
+
+**Changed behaviour:** opening "Unlinked mentions" in Backlinks now reads each note the search found (at most 500 lines for each name), once per refresh. Notes are parsed a few milliseconds at a time. The cost in a large vault was not measured.
+
+**Tests:** a view with `name:legacy:`, `groupBy:legacy:` and `name :x:` beside the real keys, renamed and grouped with every other byte as it was, and read back; the same at the top level, and without the real key; quoted keys and a byte order mark. `code.test.ts` for each kind of code, Windows line ends and a fence in the properties. In the browser: a closed and an open note with the name in a fence, a fence in a list, inline code and text, where only the text has a row and only it changes; a note with the name in code alone, which has none; a closed and an open note whose line becomes code after its row is drawn, where Link changes nothing.
+
+**Old code against the new tests:** with the five source files of 8115eb7f, 3 unit tests and 3 browser checks fail, for both should-fix items.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2422 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 46 of 48 other steps: the `posttest` list, the table-link and bases tests, and the tests in the `test` list that use the Backlinks pane or unlinked mentions. The two that failed:
+
+- `test-r27a` (status bar), which fails the same way on 67f3a800, as noted above.
+- `test-bases-card-links`, at the check that also failed once for r4 ("List embedded: a notice when the found note cannot be loaded"). **It is a race in the test, older than this round.** Run six times each, it failed once on this code (at another check, on a link that was not there for a moment) and once on 67f3a800, at that very check. There the link had no place on the page when the test asked for it, so the click landed on the corner of the page; most likely the embedded base was being drawn again. The other ten runs passed whole. Not fixed.
+
+The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +136/−13 (net +123).

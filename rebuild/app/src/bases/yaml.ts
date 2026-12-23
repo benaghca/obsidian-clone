@@ -57,6 +57,14 @@ function blockAt(body: string, indent: number) {
 }
 /** A line without its comment. */
 const uncommented = (raw: string) => { const comment = boundary(raw, "#"); return (comment < 0 ? raw : raw.slice(0, comment)).trimEnd(); };
+/** The key a line writes from its first column, read as `readYaml` reads it (`name:old: x` writes `name:old`); null if none. */
+export function keyOf(line: string): string | null {
+  try {
+    const text = uncommented(line.replace(/^\uFEFF/, "")), colon = /^\s/.test(text) ? -1 : boundary(text, ":");
+    const key = colon < 1 ? null : scalar(text.slice(0, colon));
+    return typeof key === "string" ? key : null;
+  } catch { return null; }
+}
 /**
  * Which of a file's lines are the text of a block scalar, where `#` starts no comment and a blank line may count:
  * the blank lines at its end are the value's only under `|+` and `>+`.

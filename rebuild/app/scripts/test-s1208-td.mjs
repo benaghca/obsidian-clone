@@ -168,6 +168,9 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(!kept.first.alone.length && !kept.whole.alone.length, `a printed heading is on the page of the text under it (${JSON.stringify(kept)})`);
   // The same pages, but a heading that moves on with its text takes room: the rule's last sections go past the cut sooner.
   check(kept.first.pages === loose.first.pages, `Chromium cuts both first PDFs at the same page (${kept.first.pages} and ${loose.first.pages})`);
+  // The cut leaves out the last sections alone, and of those at most two more with the rule than without (13 and 11).
+  const tail = lost => lost.every((n, i) => n === parts.length - lost.length + 1 + i);
+  check(tail(kept.first.lost) && tail(loose.first.lost) && kept.first.lost.length <= loose.first.lost.length + 2, `and loses nothing before it, nor over two sections more than the control (${kept.first.lost.length} and ${loose.first.lost.length})`);
   const more = kept.whole.lost.filter(i => !loose.whole.lost.includes(i));
   check(!more.length && loose.whole.lost.length === 0, `the PDF has every section the control has, all ${parts.length} (${JSON.stringify(more)} lost)`);
 
@@ -269,6 +272,37 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await pressLink('Outside quokka');
   const linksKept = `${inLinks}\n\nOutside ${linked} ${inLinks}\n`;
   check(await wait(async () => await saved('TD/In links.md') === linksKept, 4000), `Link beside those links leaves them as they are (${JSON.stringify(await saved('TD/In links.md'))})`);
+
+  // Code has no mentions to link, in a closed note and an open one: only the text beside it changes.
+  const codeNote = who => ['---', 'label: "```"', '---', '```js', `const ${who} = "Quokka";`, '```', '', `${who} prose quokka and \`${who} span quokka\`.`, '', '- item', '', '  ```', `  ${who} listed quokka`, '  ```', ''].join('\n');
+  await add({ 'TD/Shut code.md': codeNote('shut'), 'TD/Open code.md': codeNote('open'), 'TD/Only code.md': '```\nonly quokka\n```\n', 'TD/Late shut.md': 'Top\nlate shut quokka\n', 'TD/Late open.md': 'Top\nlate open quokka\n' });
+  await run(async () => { for (const p of ['TD/Open code.md', 'TD/Late open.md']) await ws.open(p, { where: 'tab' }); ws.activate(window.aliasTab); });
+  check(await hasRow('shut prose') && await hasRow('open prose') && await hasRow('late shut') && await hasRow('late open'), 'text beside code has mentions');
+  await sleep(1000);
+  const codeRows = (await mentions()).filter(t => /shut|open|only/.test(t) && !t.includes('late'));
+  check(codeRows.length === 2 && codeRows.every(t => t.includes('prose')), `and code has none, fenced, in a list or inline (${JSON.stringify(codeRows)})`);
+  for (const [who, path] of [['shut', 'TD/Shut code.md'], ['open', 'TD/Open code.md']]) {
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(`${who} prose`);
+    const want = codeNote(who).replace('prose quokka', `prose ${linked}`);
+    check(isOpen === (who === 'open') && await wait(async () => await saved(path) === want, 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes the text and not the code (${JSON.stringify(await saved(path))})`);
+    await sleep(1000);
+  }
+  // A row drawn before its line became code.
+  for (const [who, path] of [['late open', 'TD/Late open.md'], ['late shut', 'TD/Late shut.md']]) {
+    check(await hasRow(who), `${who}: the row is there`);
+    await sleep(1000);
+    const fenced = `\`\`\`\n${who} quokka\n`;
+    await run(async (path, text) => {
+      if (ws.editors.doc(path)) return void ws.editors.change(path, { changes: { from: 0, to: 3, insert: '```' } });
+      const { api } = await import('/src/api.ts');
+      await api.writeNote(path, text);
+    }, path, fenced);
+    await pressLink(who);
+    check(await wait(async () => !(await mentions()).some(t => t.includes(who)), 4000), `${who}: Link on it takes the row away`);
+    await sleep(1500);
+    check(await saved(path) === fenced, `${who}: and leaves the code alone (${JSON.stringify(await saved(path))})`);
+  }
   const cells = () => run(() => [...ws.view.dom.querySelectorAll('table tr:last-child td')].map(e => e.textContent.trim()));
   await run(() => ws.open('TD/Shut table.md'));
   check(await wait(async () => (await cells()).join('/') === 'shut quokka/keep', 2000), `and the cell beside it stays (${JSON.stringify(await cells())})`);
