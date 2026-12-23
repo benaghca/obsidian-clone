@@ -4,7 +4,7 @@ import type { EditorView, ViewUpdate } from "@codemirror/view";
 import type { MarkdownParser } from "@lezer/markdown";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { editingEmbed, MediaWidget, NoteEmbedWidget, PdfWidget, pdfGate, waitingOf } from "./embeds";
-import { checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
+import { blockIdStart, checkedTaskText, definedLabels, LivePreview, wordClick } from "./livePreview";
 import { readingMode } from "./render";
 import { markdownSyntax, Tag, WikiLink } from "./syntax";
 
@@ -33,6 +33,22 @@ test("a line typed under a checked task is not struck through", () => {
 test("each task strikes its own line", () => {
   expect(struck("- [x] Done\n- [x] Also done")).toEqual(["Done", "Also done"]);
   expect(struck("1. [x] Numbered")).toEqual(["Numbered"]);
+});
+
+test("a block id ends its line, after a space or alone", () => {
+  expect(blockIdStart("text ^id-1")).toBe(4);
+  expect(blockIdStart("text  \t^id-1  ")).toBe(4);
+  expect(blockIdStart("^id-1")).toBe(0);
+  expect(blockIdStart("  ^id-1")).toBe(0);
+  for (const line of ["", "text", "text^id", "a ^id more", "a ^id^two", "a ^"]) expect(blockIdStart(line)).toBe(-1);
+});
+
+test("a long run of spaces is read once when looking for a block id", () => {
+  // Read again from each space, this line took many seconds (S1208 SZ r2).
+  const line = `a${" ".repeat(200_000)}b`;
+  const start = performance.now();
+  expect(blockIdStart(line)).toBe(-1);
+  expect(performance.now() - start).toBeLessThan(1000);
 });
 
 // A stand-in for the editor view: just what Live Preview reads, with
