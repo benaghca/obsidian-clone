@@ -2158,3 +2158,31 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - A misquoted scratch script once ran `npx vitest` in the home folder, outside gheavy. npx refreshed its cached vitest from the npm registry (`~/.npm/_npx/69c381f8ad94b576`, left as is). Nothing in this tree uses it.
 - The review's nit stands: no menu hover timing check, and no dotted property in the real-app script.
 - Screenshots the runs rewrote were restored.
+
+## Integration review int5 fix (Codex, fc703f17: FAIL)
+
+**Blocker, a focused cell overwrote a change made before its first read.** The cell showed Dec 2, 15 was typed and kept focused, and Dec 20 was saved elsewhere before the first read. `setCell` took the 20th as the value the edit was made over, and wrote the 15th over it.
+
+**What changed (`bases/cells.ts`):**
+- The first try too compares the property with what the cell showed, once the cell's earlier writes have ended. Another value there is a conflict: the edit is kept as a failed save, holds the switch and is named. The value asked for already being there still succeeds.
+- A cell can still show a value from before this window's own writes (queued, or not drawn again yet). Each window remembers what its cells left and the values those writes replaced, so that isn't taken for a conflict. It follows a move and ends with a deletion.
+- On a conflict the table reads the note again. The first browser run found it still showing the 2nd, so typing the 15th again only conflicted again.
+- That redraw clears the table's own message line, so the conflict is told in the app's notice.
+
+**Tests:**
+- `cells.test.ts` (3 new): the review's case through the real switch (refused, named, no open or reload, the 20th kept; set again over the 20th, the switch goes); an edit over a change made before its first read; a cell showing a value from before this window's own writes.
+- `test-s1208-ry.mjs` (3 new), with real typing: the review's case; 16 then 17 in one cell with no conflict; 18 saved from a cell gone back to at once, the 17th put back elsewhere, 19 refused.
+- On fc703f17's source the 3 unit tests and the review's case in the browser fail (the 20th overwritten). The "16 then 17" check passes there, as it should: it guards against false conflicts. The last check was added later and not run on that source.
+- Four mutants each fail: no comparison with what was shown, no memory of own writes, the cell not learning what its write left (only in the last browser check, added for it), no reread on a conflict. The earlier rounds' mutants were not rerun.
+
+**Limits:**
+- A failed edit is still in page memory only, so a crash loses it.
+- The memory of own writes is per window: another window's write is a change made elsewhere.
+- The other window is simulated by its messages. No run switched vaults with two real windows.
+
+**Full run:** tsc, `vitest run` (155 files, 2595 tests), `test-s1208-ry.mjs` (71 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.G2zN61`) pass. The chain and the real app ran before the last browser check was added; the app's source is the same.
+- Of the 153 test and posttest commands, six failed. Four are known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- `test-property-links`: its page didn't load, so no check ran. Rerun alone it passed 3 of 3 (55 checks each).
+- The chain's `vitest run`: `editor/config.test.ts`, "Enter with several carets", as in int4. That file passed 5 of 5 alone and failed that test in 3 of 5 runs under deliberate CPU load, so it depends on load. This round doesn't touch that code.
+- The review's nit stands: no two-window desktop test, no menu hover timing check, no dotted property in the real-app script.
+- Screenshots the runs rewrote were restored.

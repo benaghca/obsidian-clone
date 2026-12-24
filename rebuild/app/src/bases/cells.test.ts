@@ -702,6 +702,54 @@ test("a switch started in another window: a focused date is saved before this on
   expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
 });
 
+test("a switch started in another window, which saved the 20th while the 15th was typed here over the 2nd: refused, the conflict named, the 20th kept", async () => {
+  const at = await peerSwitch(true);
+  const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
+  put(A, "Pair.md", theirs);
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.starterWarn.mock.calls[0]?.[0]).toBe(`Could not switch vaults: in another window, ${CONFLICT}. Set it again there, or close that window to discard it`);
+  expect(at.open).not.toHaveBeenCalled();
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(at.starterReload).not.toHaveBeenCalled();
+  expect(failedSaves()).toEqual([DUE]);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+  // Set again over the 20th, as the cell now shows it: saved, and the switch goes.
+  await commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-20"]));
+  await expect(at.change()).resolves.toBe(true);
+  expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
+});
+
+test("a cell edit over a change made elsewhere before its first read: refused, unless that change is the same value", async () => {
+  const over = (value: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"]));
+  const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
+  put(A, "Pair.md", theirs);
+  vi.mocked(ws.vault.written).mockClear();
+  await expect(over("2026-12-15")).rejects.toThrow(CONFLICT);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+  // The table is told to read the note again.
+  expect(ws.vault.written).toHaveBeenCalledWith("Pair.md");
+  await over("2026-12-20");
+  expect(failedSaves()).toEqual([]);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+});
+
+test("a cell that still shows the value from before this window's own writes, queued or on disk, is edited over them; not over another's", async () => {
+  const over = (value: string, shown: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", shown]));
+  const day = (value: string) => PAIR("Body of A.").replace("2026-12-02", value);
+  sealWrites();
+  await over("2026-12-15", "2026-12-02");
+  await over("2026-12-16", "2026-12-02");
+  expect(queuedNote(A, "Pair.md")).toBe(day("2026-12-16"));
+  unsealWrites();
+  await flushHandoff();
+  await over("2026-12-17", "2026-12-02");
+  expect(disks[A].get("Pair.md")).toBe(day("2026-12-17"));
+  put(A, "Pair.md", day("2026-12-20"));
+  await expect(over("2026-12-18", "2026-12-02")).rejects.toThrow(CONFLICT);
+  await expect(over("2026-12-18", "2026-12-17")).rejects.toThrow(CONFLICT);
+  expect(disks[A].get("Pair.md")).toBe(day("2026-12-20"));
+});
+
 test("a date typed in another window while the new vault opens puts the old one back and is saved there", async () => {
   const at = await peerSwitch(false, { open: () => { at.cell.focused = true; } });
   await expect(at.change()).resolves.toBe(false);

@@ -777,7 +777,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
         },
         due,
       };
-      for (const name of ['SwitchSaved', 'SwitchFails', 'SwitchClash']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      for (const name of ['SwitchSaved', 'SwitchFails', 'SwitchOver', 'SwitchClash']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
       await ws.vault.refreshFiles();
     });
     const typeDue = async (name, day) => {
@@ -830,6 +830,60 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       const due = await dueOf(path);
       check(typed.focused && refused.ok === false && refused.failed?.[0] === '“due” in SwitchFails.md could not be saved' && before === '2026-12-02' && agreed.ok === true && due === '2026-12-15',
         `the same with the note's read failing: this window refuses and names the cell; once it can be read, the 15th is saved before it agrees (refused: ${JSON.stringify(refused)}, on disk: ${before}, then: ${JSON.stringify(agreed)}, saved: ${due})`);
+    }
+    // Integration review int5: 15 typed over the 2nd, still focused, when the note is saved with the 20th
+    // elsewhere; then the other window switches. No read has failed: the first one finds the 20th.
+    {
+      const path = 'RYB/SwitchOver.md';
+      const typed = await typeDue('SwitchOver', '15');
+      await run(async (path) => { const { api } = await import('/src/api.ts'); await api.writeNote(path, '---\ndue: 2026-12-20\n---\nSwitchOver\n'); }, path);
+      const still = await state(cell('SwitchOver', 'due'));
+      const refused = await run(() => window.__rySwitch.barrier('ry-5'));
+      await run(() => window.__rySwitch.thaw('ry-5'));
+      const kept = await dueOf(path);
+      const told = await run(() => [...document.querySelectorAll('.notice')].some((n) => n.textContent.includes('SwitchOver.md was changed elsewhere meanwhile')));
+      // The table shows the 20th once it is read again; 15 typed over that is saved, and the switch may go.
+      for (let i = 0; i < 60 && (await state(cell('SwitchOver', 'due')))?.shows !== '2026-12-20'; i++) await sleep(50);
+      const redrawn = (await state(cell('SwitchOver', 'due')))?.shows;
+      await typeDue('SwitchOver', '15');
+      const agreed = await run(() => window.__rySwitch.barrier('ry-6'));
+      await run(() => window.__rySwitch.thaw('ry-6'));
+      const due = await dueOf(path);
+      check(typed.shows === '2026-12-15' && still.focused && still.shows === '2026-12-15' && refused.ok === false && refused.failed?.[0]?.startsWith('“due” in SwitchOver.md was changed elsewhere meanwhile') && told && kept === '2026-12-20' && redrawn === '2026-12-20' && agreed.ok === true && due === '2026-12-15',
+        `15 typed over the 2nd, the 20th saved elsewhere, then another window switches vaults: this window refuses, names the conflict and keeps the 20th; 15 typed again over the 20th is saved (typed: ${JSON.stringify(still)}, refused: ${JSON.stringify(refused)}, told here: ${told}, on disk: ${kept}, then shown: ${redrawn}, answer: ${JSON.stringify(agreed)}, saved: ${due})`);
+    }
+    // Two edits of one cell without leaving the table: the second is over the first, never a conflict.
+    {
+      await typeDue('SwitchOver', '16');
+      await tap({ x: 900, y: 600 });
+      await typeDue('SwitchOver', '17');
+      await tap({ x: 900, y: 600 });
+      const due = await saved('RYB/SwitchOver.md', 'due', '2026-12-17');
+      const failed = await run(async () => (await import('/src/editGate.ts')).failedSaves());
+      check(due === '2026-12-17' && !failed.length, `16, then 17 typed in the same date cell at once after: the 17th is saved, no conflict (saved: ${due}, failed: ${JSON.stringify(failed)})`);
+    }
+    // 18 typed over the 17th, the field left and gone back to at once, so the table isn't drawn again: the cell
+    // knows the 18th as its own. The 17th, put back elsewhere, is a change to it, though the row was drawn with it.
+    {
+      const path = 'RYB/SwitchOver.md', date = cell('SwitchOver', 'due');
+      await typeDue('SwitchOver', '18');
+      await run((selector) => { const i = document.querySelector(selector); window.__ryCell = i; i.blur(); i.focus(); }, date);
+      const own = await saved(path, 'due', '2026-12-18');
+      await sleep(300);
+      await run(async (path) => { const { api } = await import('/src/api.ts'); await api.writeNote(path, '---\ndue: 2026-12-17\n---\nSwitchOver\n'); }, path);
+      const typed = await typeDue('SwitchOver', '19');
+      const drawnOnce = await run((selector) => document.querySelector(selector) === window.__ryCell, date);
+      await tap({ x: 900, y: 600 });
+      const failures = () => run(async () => (await import('/src/editGate.ts')).failedSaves());
+      for (let i = 0; i < 60 && !(await failures()).length; i++) await sleep(50);
+      const failed = await failures(), kept = await dueOf(path);
+      // Set over the 17th once the table shows it: saved, and nothing is left failed.
+      for (let i = 0; i < 60 && (await state(date))?.shows !== '2026-12-17'; i++) await sleep(50);
+      await typeDue('SwitchOver', '18');
+      await tap({ x: 900, y: 600 });
+      const due = await saved(path, 'due', '2026-12-18'), left = await failures();
+      check(own === '2026-12-18' && drawnOnce && typed.focused && typed.shows === '2026-12-19' && failed.length === 1 && kept === '2026-12-17' && due === '2026-12-18' && !left.length,
+        `18 saved from a date cell gone back to at once, the 17th put back elsewhere, then 19 typed there: refused, the 17th kept; 18 typed over it is saved (first: ${own}, same field: ${drawnOnce}, typed: ${JSON.stringify(typed)}, failed: ${JSON.stringify(failed)}, on disk: ${kept}, then: ${due}, left failed: ${JSON.stringify(left)})`);
     }
     // Then the window that starts it: 15 typed, its read failing, the note changed to the 20th by another program
     // meanwhile. The switch asks, in the app's own dialog; staying keeps the vault, and only giving the 15th up goes.
