@@ -190,7 +190,9 @@ it.each([
   const views = (text: string) => readYaml(text).views, eol = source.includes("\r\n") ? "\r\n" : "\n", pad = " ".repeat(column);
   const view = { type: "cards", name: "Inbox" }, groupBy = { property: "note.a", direction: "ASC" };
   const end = `# end${eol}`, body = source.slice(0, -end.length);
-  expect(writeView(source, "name", "New")).toBe(source.replace("Inbox", "New"));
+  const renamed = writeView(source, "name", "New");
+  expect(renamed).toBe(source.replace("Inbox", "New"));
+  expect(views(renamed)).toEqual([{ ...view, name: "New" }]);
   const grouped = writeViewSetting(source, "groupBy", groupBy), added = addView(source, "Two");
   expect(grouped).toBe(`${body}${pad}groupBy:${eol}${pad}  property: note.a${eol}${pad}  direction: ASC${eol}${end}`);
   expect(added).toBe(`${body}${pad.slice(2)}- type: table${eol}${pad}name: Two${eol}${end}`);

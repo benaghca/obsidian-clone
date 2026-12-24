@@ -37,6 +37,7 @@ import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
 import { mathTex } from "./mathSyntax";
+import { linkLabel } from "./syntax";
 import { DrawnWidget, embedChain, paintWith, readingMode, rhythm, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
@@ -205,8 +206,6 @@ interface Look {
   own?: boolean;
 }
 
-/** A link label as CommonMark matches it: case and runs of white space do not count. */
-const linkLabel = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
 const definitionsOf = new WeakMap<Tree, Set<string>>();
 const CONTAINERS = new Set(["Document", "Blockquote", "BulletList", "OrderedList", "ListItem"]);
 /**

@@ -218,5 +218,8 @@ const AnyTask: MarkdownConfig = {
   ],
 };
 
+/** A link label as CommonMark matches it: case and runs of white space do not count, nor a quote's marks where it goes on to the next line. */
+export const linkLabel = (text: string) => text.replace(/\n[ \t]*(?:>[ \t]?)*/g, " ").trim().toLowerCase().replace(/\s+/g, " ");
+
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
 export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd, AnyTask], addKeymap: false, pasteURLAsLink: false });

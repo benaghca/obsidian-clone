@@ -1,5 +1,5 @@
 import { splitFrontmatter } from "../editor/frontmatter";
-import { markdownSyntax } from "../editor/syntax";
+import { linkLabel, markdownSyntax } from "../editor/syntax";
 import { markdownLinks, type MarkdownLink } from "./linksTags";
 
 /** What a note's text is at a place, from the notes' own parser reading the whole of it. */
@@ -8,7 +8,8 @@ export interface NoteSpans {
   prose: string;
   /**
    * Whether any of `from`–`to` is something a [[link]] written there would break, or not be a link in: code, a Markdown
-   * link or image (over several lines too) or its definition, an address, HTML or math.
+   * link or image (by address or by [reference], over several lines too), a definition or its label, a footnote's
+   * [^mark], an address, HTML or math.
    */
   taken(from: number, to: number): boolean;
   /** The [markdown](links) and images outside code, over several lines too, each with its destination as written, without <>. */
@@ -33,6 +34,17 @@ const meets = (ranges: Range[]) => (from: number, to: number) => {
   return low > 0 && ranges[low - 1].to > from;
 };
 
+/** Where the bracket closed at `close` opens, at `start` or after; `close` + 1 if it does not. Those escaped don't count. */
+function openingOf(prose: string, close: number, start: number): number {
+  const open: number[] = [];
+  for (let i = start; i < close; i++) {
+    if (prose[i] === "\\") i++;
+    else if (prose[i] === "[") open.push(i);
+    else if (prose[i] === "]") open.pop();
+  }
+  return open.pop() ?? close + 1;
+}
+
 /** Read a note's spans, pausing after each block, so a caller can spread a long note over short tasks. */
 export function* spansWork(text: string): Generator<void, NoteSpans> {
   // Nothing in it can be any of those.
@@ -44,6 +56,8 @@ export function* spansWork(text: string): Generator<void, NoteSpans> {
   let tree = parse.advance();
   for (; !tree; tree = parse.advance()) yield;
   const code: Range[] = [], blank: Range[] = [], blocks: Range[] = [], other: Range[] = [];
+  // "[words]" alone is a link, or a footnote's mark, only if the note defines it, as in Live Preview.
+  const lone: (Range & { start: number })[] = [], defined = new Set<string>();
   tree.iterate({
     enter: (node) => {
       const range = { from: start + node.from, to: start + node.to };
@@ -53,8 +67,14 @@ export function* spansWork(text: string): Generator<void, NoteSpans> {
         return false;
       }
       if (node.name === "QuoteMark") blank.push(range);
-      // "[words][name]" is a link, "[words]" alone is text.
-      if (OTHER.test(node.name) || (node.name === "Link" && node.node.getChild("LinkLabel"))) other.push(range);
+      const label = node.name === "LinkReference" && node.node.getChild("LinkLabel");
+      if (label) defined.add(linkLabel(text.slice(start + label.from + 1, start + label.to - 1)));
+      if (node.name === "FootnoteDef") defined.add(linkLabel(/\[(.*?)\]:/.exec(text.slice(range.from, range.to))![1]));
+      if (node.name === "Link" || node.name === "Image") {
+        // "[words][name]" and "[words](address)" say what they are by themselves.
+        if (text[range.to - 1] === ")" || node.node.getChild("LinkLabel")) other.push(range);
+        else lone.push({ ...range, start: start + (node.node.parent?.from ?? 0) });
+      } else if (OTHER.test(node.name)) other.push(range);
       else if (BLOCK.test(node.name)) blocks.push(range);
     },
   });
@@ -65,6 +85,11 @@ export function* spansWork(text: string): Generator<void, NoteSpans> {
   }
   prose += text.slice(at);
   yield;
+  for (const { from, to, start } of lone) {
+    if (!defined.has(linkLabel(text.slice(text.indexOf("[", from) + 1, to - 1)))) continue;
+    // Brackets right before it are its words: the parser takes no brackets in those, "[plan [v2]][name]".
+    other.push({ from: prose[from - 1] === "]" ? openingOf(prose, from - 1, start) : from, to });
+  }
   // Read by our own scanner, line by line and then each block whole: the parser takes no brackets in a label.
   const links = new Map<number, MarkdownLink>();
   const read = (from: number, to: number) => {

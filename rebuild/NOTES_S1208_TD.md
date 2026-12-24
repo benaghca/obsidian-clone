@@ -154,3 +154,24 @@ In that long run `test-s1208-td.mjs` itself failed at one check. The cause was i
 The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +195/−108 (net +87).
+
+## Review r7 fixes
+
+1. **Reference images and defined labels.** `shell/noteSpans.ts` now takes an image with a reference (`![see⏎photo][Plan-Quokka]`) whole, as it did a link. A label alone, `[Plan-Quokka]` or `![Plan-Quokka]`, is taken when the note defines it, wherever the definition is, except in code. A label nothing defines stays text and can be linked. Both panes read this for their rows and again when Link is pressed. Labels are compared by `linkLabel`, moved from `editor/livePreview.ts` to `editor/syntax.ts`, so the panes and Live Preview use one rule.
+2. **The rename test (nit)** also reads the renamed base back and expects one `cards` view named `New`, for each of the three files.
+
+**Fixed along with them, outside the review:**
+
+- A footnote's mark (`[^quokka]`) that the note defines, and the mark at its definition, have no mention. Link would have broken the footnote. The footnote's text still has mentions.
+- The words of a reference link that have brackets in them (`[plan [v2] Quokka][ref]`) are taken with it. The parser takes only `[ref]` for the link there, and Live Preview still draws it so.
+- In Live Preview, a label that goes on to the next line of a quote now matches its definition; the quote's `>` was read as part of it.
+
+**Not covered:** `[words][name]` is taken even if nothing defines `name`, as before and as Live Preview draws it.
+
+**Tests:** unit tests for references of each form, with the definition before, after, in a quote and in code, for footnotes and for the quoted label. In the browser, a note with a reference image, a defined label, its definition and an undefined label: in Backlinks (closed and open note) and in Outgoing only the undefined label has a row, and Link changes only that in the saved file. Rows that become a reference before the click: in Backlinks a closed note whose label becomes defined and an open one whose line becomes the end of an image, in Outgoing a label that becomes defined. The whole saved note is compared each time.
+
+**Old code against the new tests (source of 34957561):** 3 unit tests and 7 browser checks fail, in both panes, among them Link writing `![see⏎out photo][Plan-[[Alias note|Quokka]]]`. Two things pass there too: the new rename assertion, as renaming was right already, and the Backlinks checks that press Link on the undefined label, which guard what must stay possible.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2432 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +33/−6 (net +27).

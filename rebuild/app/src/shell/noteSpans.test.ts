@@ -36,6 +36,22 @@ test("a link or image is taken whole, over lines too; words in brackets alone ar
   expect(taken("[no\n\nx1](Plan-x2.md)\n")).toBe("");
 });
 
+// S1208 TD review r7.
+test("a reference link or image is taken, by its label alone where the note defines it", () => {
+  expect(taken("![see x1\nphoto][Plan-x2] x3\n\n[Plan-x2]: photo.png\n")).toBe("x1 x2 x2");
+  expect(taken("[Plan-x1] ![Plan-x1] [plan-X1][] [Plan-x2] ![x3]\n\n[plan-X1]: a.md\n")).toBe("x1 x1");
+  // The definition may come first, in a quote or a list; a label may go over lines, but one in code defines nothing.
+  expect(taken("> [The  Plan-x1]: a.md\n\n[the\nplan-x1] and\n> see [the\n> plan-x1]\n")).toBe("x1 x1 x1");
+  expect(taken("```\n[Plan-x1]: a.md\n```\n[Plan-x1] \\[x2]\n")).toBe("x1");
+  // Brackets in its words, which the parser does not take for a link's.
+  expect(taken("x1 [x2 [v2] x3 \\] ][Plan] x4 x5][Plan]\n\n[Plan]: a.md\n")).toBe("x2 x3");
+  expect(taken("x1 [x2 [v2] x3][Plan]\n")).toBe("");
+});
+
+test("a footnote's mark is taken where the note defines it, its text is not", () => {
+  expect(taken("see[^x1] [^x2] ^[x3]\n\n[^x1]: The x4 note\n")).toBe("x1 x1");
+});
+
 test("addresses, HTML tags and math are taken, code too", () => {
   expect(taken('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x2 x3 x5 x6");
   expect(code('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x6");

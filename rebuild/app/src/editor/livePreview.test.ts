@@ -155,6 +155,8 @@ test("a bracketed word with no definition is text; a defined or full reference l
   expect(linked("See [ref] here.\n\n```\n[ref]: https://example.com\n```\n")).toEqual([]);
   expect(linked("See [ref] here.\n\n    [ref]: https://example.com\n")).toEqual([]);
   expect(linked("See [My  Ref] here.\n\n[my ref]: https://example.com\n")).toEqual(["My  Ref"]);
+  // TD review r7: a quote's mark is no part of a label that goes on to its next line.
+  expect(linked("See [my ref].\n\n> [My\n> Ref]: https://example.com\n")).toEqual(["my ref"]);
   // Read once per parse: a caret move keeps the labels found, an edit reads them again.
   const state = EditorState.create({ doc: "See [ref].\n\n[ref]: https://example.com\n", extensions: [markdownSyntax] });
   const moved = state.update({ selection: { anchor: 3 } }).state;

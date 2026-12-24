@@ -280,11 +280,13 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   // Code has no mentions to link, in a closed note and an open one: only the text beside it changes.
   const codeNote = who => ['---', 'label: "```"', '---', '```js', `const ${who} = "Quokka";`, '```', '', `${who} prose quokka and \`${who} span quokka\`.`, '', '- item', '', '  ```', `  ${who} listed quokka`, '  ```', ''].join('\n');
   const split = who => `[see\n${who} details](Plan-Quokka.md) ![a\n${who} picture](Quokka.png)\n\n${who} parted quokka\n`;
-  await add({ 'TD/Shut code.md': codeNote('shut'), 'TD/Open code.md': codeNote('open'), 'TD/Only code.md': '```\nonly quokka\n```\n', 'TD/Late shut.md': 'Top\nlate shut quokka\n', 'TD/Late open.md': 'Top\nlate open quokka\n', 'TD/Late split.md': 'Top\nlate split](Plan-quokka.md)\n', 'TD/Late split open.md': 'Top\nlate parted](Plan-quokka.md)\n', 'TD/Shut split.md': split('shut'), 'TD/Open split.md': split('open') });
-  await run(async () => { for (const p of ['TD/Open code.md', 'TD/Late open.md', 'TD/Late split open.md', 'TD/Open split.md']) await ws.open(p, { where: 'tab' }); ws.activate(window.aliasTab); });
+  // Reference links: an image's, a lone defined label and its definition; a lone label nothing defines is text.
+  const refs = who => `![see\n${who} photo][Plan-Quokka]\n\n${who} lone [Plan-Quokka]\n\n[Plan-Quokka]: photo.png\n\n${who} noted [Loose-quokka]\n`;
+  await add({ 'TD/Shut code.md': codeNote('shut'), 'TD/Open code.md': codeNote('open'), 'TD/Only code.md': '```\nonly quokka\n```\n', 'TD/Late shut.md': 'Top\nlate shut quokka\n', 'TD/Late open.md': 'Top\nlate open quokka\n', 'TD/Late split.md': 'Top\nlate split](Plan-quokka.md)\n', 'TD/Late split open.md': 'Top\nlate parted](Plan-quokka.md)\n', 'TD/Shut split.md': split('shut'), 'TD/Open split.md': split('open'), 'TD/Shut ref.md': refs('shut'), 'TD/Open ref.md': refs('open'), 'TD/Late ref.md': 'Top\n\nlate noted [Plan-quokka]\n', 'TD/Late ref open.md': 'Top\nlate cited][Plan-quokka]\n' });
+  await run(async () => { for (const p of ['TD/Open code.md', 'TD/Late open.md', 'TD/Late split open.md', 'TD/Open split.md', 'TD/Late ref open.md', 'TD/Open ref.md']) await ws.open(p, { where: 'tab' }); ws.activate(window.aliasTab); });
   check(await hasRow('shut prose') && await hasRow('open prose') && await hasRow('late shut') && await hasRow('late open'), 'text beside code has mentions');
   await sleep(1000);
-  const codeRows = (await mentions()).filter(t => /shut|open|only/.test(t) && !/late|parted|details|picture/.test(t));
+  const codeRows = (await mentions()).filter(t => /shut|open|only/.test(t) && !/late|parted|details|picture|photo|lone|noted/.test(t));
   check(codeRows.length === 2 && codeRows.every(t => t.includes('prose')), `and code has none, fenced, in a list or inline (${JSON.stringify(codeRows)})`);
   for (const [who, path] of [['shut', 'TD/Shut code.md'], ['open', 'TD/Open code.md']]) {
     const isOpen = await run(path => !!ws.editors.doc(path), path);
@@ -302,8 +304,16 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     check(isOpen === (who === 'open') && await wait(async () => await saved(path) === want, 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes the text and not the link (${JSON.stringify(await saved(path))})`);
     await rowGone(`${who} parted`);
   }
+  check(!(await mentions()).some(t => /(shut|open) (photo|lone)|\]: photo/.test(t)), 'a reference image, a defined label and its definition have no mention');
+  for (const [who, path] of [['shut', 'TD/Shut ref.md'], ['open', 'TD/Open ref.md']]) {
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(`${who} noted`);
+    const want = refs(who).replace('Loose-quokka', `Loose-${linked}`);
+    check(isOpen === (who === 'open') && await wait(async () => await saved(path) === want, 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes a label nothing defines and no reference (${JSON.stringify(await saved(path))})`);
+    await rowGone(`${who} noted`);
+  }
   // A row drawn before its line became code, or the end of a link.
-  for (const [who, path, top = '```', rest = `${who} quokka`] of [['late open', 'TD/Late open.md'], ['late shut', 'TD/Late shut.md'], ['late split', 'TD/Late split.md', '[see', 'late split](Plan-quokka.md)'], ['late parted', 'TD/Late split open.md', '[see', 'late parted](Plan-quokka.md)']]) {
+  for (const [who, path, top = '```', rest = `${who} quokka`] of [['late open', 'TD/Late open.md'], ['late shut', 'TD/Late shut.md'], ['late split', 'TD/Late split.md', '[see', 'late split](Plan-quokka.md)'], ['late parted', 'TD/Late split open.md', '[see', 'late parted](Plan-quokka.md)'], ['late noted', 'TD/Late ref.md', '[Plan-quokka]: photo.png\n', 'late noted [Plan-quokka]'], ['late cited', 'TD/Late ref open.md', '![see', 'late cited][Plan-quokka]']]) {
     check(await hasRow(who), `${who}: the row is there`);
     await sleep(1000);
     const fenced = `${top}\n${rest}\n`;
@@ -351,6 +361,13 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(await run(() => ws.view.contentDOM.textContent.includes('picture](Quokka.png)')), 'the note is drawn, its image over two lines as written');
   const outSplit = split('out').replace('parted quokka', `parted ${linked}`);
   check(await wait(async () => await saved('TD/Out split.md') === outSplit, 4000), `and Link changes the text alone (${JSON.stringify(await saved('TD/Out split.md'))})`);
+  // Reference links in this pane.
+  await open('TD/Out ref.md', refs('out'), 200);
+  await wait(async () => (await linkButtons()).join() === 'out noted [Loose-quokka]', 3000);
+  check((await linkButtons()).join() === 'out noted [Loose-quokka]', `Outgoing links has no mention in a reference image, a defined label or its definition (${JSON.stringify(await linkButtons())})`);
+  await click('.unlinked-mention-link');
+  const outRef = refs('out').replace('Loose-quokka', `Loose-${linked}`);
+  check(await wait(async () => await saved('TD/Out ref.md') === outRef, 4000), `and Link changes the text alone (${JSON.stringify(await saved('TD/Out ref.md'))})`);
   // Links in code are none, whatever the code is in: each is counted once, for the one in the text.
   const demo = '[demo](Ghost.md) [[Ghost two]]';
   await open('TD/Out code.md', `> \`\`\`\n> ${demo}\n> \`\`\`\n\nsee \`code\n${demo}\` end\n\n${demo}\n`, 200);
@@ -395,6 +412,16 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const tipped = first.replace('Top', 'Tip').replace('quokka', linked);
   check(await wait(async () => await saved('TD/Row one.md') === tipped, 4000), `and links when it is text again (${JSON.stringify(await saved('TD/Row one.md'))})`);
   await run(() => window.answer());
+  // And when its label is defined.
+  await open('TD/Out late ref.md', 'Top\n\nSee [Plan-quokka]\n', 200);
+  check(await wait(async () => (await linkButtons()).join() === 'See [Plan-quokka]', 3000), 'a label nothing defines has a mention');
+  await hold();
+  await type(0, 3, '[Plan-quokka]: photo.png');
+  await click('.unlinked-mention-link'); await sleep(300);
+  const cited = '[Plan-quokka]: photo.png\n\nSee [Plan-quokka]\n';
+  check(await doc() === cited, `Link does nothing once it is defined (${JSON.stringify(await doc())})`);
+  await run(() => window.answer());
+  check(await wait(async () => (await linkButtons()).length === 0, 3000) && await wait(async () => await saved('TD/Out late ref.md') === cited, 4000), `the row goes and the file is whole (${JSON.stringify(await saved('TD/Out late ref.md'))})`);
 
   // A Markdown link to a name with parentheses, plain or escaped, opens that note.
   await add({ 'TD/Plan_(draft).md': 'The plan.\n' });
