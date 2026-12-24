@@ -272,6 +272,26 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     const want = table(who.replace('quokka', cellLink));
     check(isOpen === who.startsWith('open') && await wait(async () => await saved(path) === want, 4000), `Link in a table of ${isOpen ? 'an open' : 'a closed'} note escapes the pipe (${JSON.stringify(await saved(path))})`);
   }
+  // The same under a property with a code fence in it, which is none of the note's; the closed note has Windows line ends.
+  const fenceProp = "---\nexample: |\n  ```\n  sample\n---\n\n", crlf = text => text.replaceAll('\n', '\r\n');
+  const lastCells = text => run(async text => {
+    const { markdownSyntax } = await import('/src/editor/syntax.ts');
+    const body = text.replaceAll('\r', '').replace(/^---\n[^]*?\n---\n/, ''), cells = [];
+    markdownSyntax.language.parser.parse(body).iterate({ enter: n => { if (n.name === 'TableRow') cells.length = 0; if (n.name === 'TableCell') cells.push(body.slice(n.from, n.to)); } });
+    return cells.join('/');
+  }, text);
+  await add({ 'TD/Shut prop.md': crlf(fenceProp + table('sealed quokka')), 'TD/Open prop.md': fenceProp + table('ajar quokka') });
+  await run(async () => { await ws.open('TD/Open prop.md', { where: 'tab' }); ws.activate(window.aliasTab); });
+  check(await hasRow('sealed quokka') && await hasRow('ajar quokka'), 'tables under a property with a fence in it have mentions');
+  for (const [who, path, ends] of [['sealed', 'TD/Shut prop.md', crlf], ['ajar', 'TD/Open prop.md', text => text]]) {
+    await sleep(1000);
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(`${who} quokka`);
+    const want = ends(fenceProp + table(`${who} ${cellLink}`));
+    check(isOpen === (who === 'ajar') && await wait(async () => await saved(path) === want, 4000), `Link there, in ${isOpen ? 'an open' : 'a closed'} note, escapes the pipe (${JSON.stringify(await saved(path))})`);
+    check(await lastCells(await saved(path)) === `${who} ${cellLink}/keep`, `and the cell beside it is kept (${await lastCells(await saved(path))})`);
+    await rowGone(`${who} quokka`);
+  }
   await sleep(1000);
   await pressLink('Outside quokka');
   const linksKept = `${inLinks}\n\nOutside ${linked} ${inLinks}\n`;
@@ -339,6 +359,19 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const outWant = `${table(`out ${cellLink}`)}\n${inLinks}\n`;
   check(await wait(async () => await saved('TD/Out table.md') === outWant, 4000), `its Link button escapes the pipe too (${JSON.stringify(await saved('TD/Out table.md'))})`);
   check(await wait(async () => (await cells()).join('/') === 'out quokka/keep', 2000), `with the cell beside it as it was (${JSON.stringify(await cells())})`);
+
+  // Under a property with a fence in it, in a note of each kind of line end. An open note is saved with "\n" here: the
+  // real backend, not this one, gives the file its own line ends back (vault.rs).
+  for (const [path, ends] of [['TD/Out prop.md', text => text], ['TD/Out prop CRLF.md', crlf]]) {
+    await add({ [path]: ends(fenceProp + table('out quokka')) });
+    await run(path => ws.open(path), path);
+    check(await wait(() => run(path => ws.active.path === path, path), 2000) && await wait(async () => (await linkButtons()).join() === '| out quokka | keep |', 3000), `Outgoing links has the mention in ${path}`);
+    await click('.unlinked-mention-link');
+    const want = fenceProp + table(`out ${cellLink}`);
+    check(await wait(async () => await saved(path) === want, 4000), `and its Link button escapes the pipe (${JSON.stringify(await saved(path))})`);
+    check(await lastCells(await saved(path)) === `out ${cellLink}/keep`, `and keeps the cell beside it (${await lastCells(await saved(path))})`);
+    await wait(async () => (await linkButtons()).length === 0, 3000);
+  }
 
   await open('TD/Out links.md', `${inLinks} and quokka\n`, 200);
   await wait(async () => (await linkButtons()).length === 1 && (await linkButtons())[0].includes('and quokka'), 3000);

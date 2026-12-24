@@ -45,13 +45,20 @@ function openingOf(prose: string, close: number, start: number): number {
   return open.pop() ?? close + 1;
 }
 
+/**
+ * Where a note's Markdown begins, after its properties. The parser knows no properties: they would read as text, and
+ * a "```" in one as a fence that may take the whole note.
+ */
+export function bodyStart(text: string): number {
+  const lines = text.split("\n"), fm = splitFrontmatter(lines);
+  return fm ? lines.slice(0, fm.close + 1).reduce((sum, line) => sum + line.length + 1, 0) : 0;
+}
+
 /** Read a note's spans, pausing after each block, so a caller can spread a long note over short tasks. */
 export function* spansWork(text: string): Generator<void, NoteSpans> {
   // Nothing in it can be any of those.
   if (!/[`<$\t]|~~~| {4}|\][([:]|:\/\/|www\.|@/.test(text)) return { prose: text, taken: () => false, links: [] };
-  // The parser has no properties block: they would read as text, and a "```" in one as a fence.
-  const lines = text.split("\n"), fm = splitFrontmatter(lines);
-  const start = fm ? lines.slice(0, fm.close + 1).reduce((sum, line) => sum + line.length + 1, 0) : 0;
+  const start = bodyStart(text);
   const parse = markdownSyntax.language.parser.startParse(text.slice(start).replace(/\r/g, " "));
   let tree = parse.advance();
   for (; !tree; tree = parse.advance()) yield;

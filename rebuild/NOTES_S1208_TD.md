@@ -175,3 +175,24 @@ The rest of the `test` list was not run again, and the real app was not opened f
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2432 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +33/−6 (net +27).
+
+## Review r8 fixes
+
+**Link in a table under a property with a code fence.** `linkAt` in `shell/tableLink.ts` now parses only the note's body and counts the position from there. The body's start comes from `bodyStart` in `shell/noteSpans.ts`, which the mention check uses too. The pipe is written `\|` again and the next cell stays.
+
+**Other parser calls:** of the files this branch changed, only `noteSpans.ts` and `tableLink.ts` parse a note's text themselves. Both skip the properties now. The rest read the editor's own tree.
+
+**Known gap, not from this branch and not fixed:** that tree is of the whole file, properties included. With a fence in a property, the editor takes the text below for code: in the browser test it draws no table in such a note (seen in the test's page, not checked in the real app). Closing it means teaching the notes' language about properties (`editor/syntax.ts`), which every editor feature reads, so it needs its own round.
+
+**Tests:** `tableLink.test.ts` with three kinds of fence in a property, both line ends, text that is no table, and a fence in the note itself. In the browser, the same note in Backlinks (closed with Windows line ends, and open) and in Outgoing (both line ends), with the whole saved note compared and the cells of its last row read. The browser test's stand-in for the backend saves an open note with `\n`; the real one gives the file its own line ends back (`vault.rs`), which was read, not run.
+
+**Old code against the new tests (source of e2ae3f46):** the unit test and 8 browser checks fail, 4 in each pane: the saved note and the cell beside the link, in each of the four notes.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2432 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 46 of the 48 other steps, the same list as for r6. The two that failed:
+
+- `test-r27a` (status bar), as it does on 67f3a800.
+- `test-bases-card-links`, where a link in an embedded base was not on the page when the test scrolled to it, just before the check that failed in r4 and r5. It passed three times out of three when run alone, so most likely the race described under r5. Not fixed.
+
+The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fix:** source without tests, +15/−4 (net +11).
