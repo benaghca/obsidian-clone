@@ -76,6 +76,7 @@ still starts in the note.
 
 **Fix:** the same, in `searchQuery.ts` and `index/search.rs`, held together by the parity corpus. `>=` and `<=` work too
 (Obsidian finds nothing for them). A word after `>` is still looked for as text; Obsidian compares those as well.
+In quotes it is text: `[status:">2"]` finds a note whose status is written `">2"`.
 
 ### 7. The graph leaves canvases and bases out — fixed
 
@@ -114,8 +115,8 @@ leaves the note.
 **Alt** for "Disable snapping while dragging".
 
 **Fix:** both Ctrl+drag and, as this round's task asks, Alt+drag copy the selection with the edges inside it. Alt still
-turns snapping off when it is pressed after the drag has begun. **For Chris to decide:** someone used to holding Alt first
-in Obsidian gets a copy here. If that is unwanted, dropping `e.altKey` from one line in `canvas/editing.ts` undoes it.
+turns snapping off when it is pressed after the drag has begun. **Decided in review r1: keep both.** Someone used to
+holding Alt first in Obsidian gets a copy here.
 
 ### 13. The drawing's style panel covers what is selected — fixed
 

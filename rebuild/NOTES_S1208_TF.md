@@ -1,6 +1,6 @@
 # S1208 TF notes: a real-app day on search, tabs and layout, and Canvas, Drawing and Graph leftovers
 
-Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged). The findings, ranked and compared with Obsidian, are in
+Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (TC and SX) merged in `ec1dc38c`. The findings, ranked and compared with Obsidian, are in
 `S1208_TF_FINDINGS.md`.
 
 ## How the day was run
@@ -28,20 +28,34 @@ Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged). The findings, ranked 
 | 11, 12 canvas | `canvas/editing.ts`, `view.ts`, `cards.ts`, `clip.ts`, `document.ts`, `controls.ts` | Copies by dragging, through the paste's own code; "Convert to file..." |
 | 13, 14 drawing | `drawing/view.ts`, `order.ts` (new), `history.ts`, `editor.ts` | The fit leaves room for the panel and the toolbar; stacking order as one undo step |
 
-- No new packages or crates. One Rust change (`index/search.rs`), no new command.
+- No new packages or crates. The Rust changes are in `index/search.rs` and `index/query.rs`; no new command.
 - Files stay in Obsidian's formats: JSON Canvas and ordinary Excalidraw records. The sidebar's state and the places are in
   the webview's storage, with the rest of Grove's saved layout.
 - Stayed out of the files listed for SX, RY, TC, TD and TE. `fileOps.ts` and `menus.ts` are only called.
 
-## Merging with the open rounds
+## Review r1
 
-- **TC** changes `savedLayout.ts` (`loadTab` split in two), `tabs.ts`, `workspace.ts`, `searchQuery.ts` (`regexNotice`),
-  `searchView.ts` (the count label) and `sidebar.ts`. This branch adds the `camera` lines at the end of `saveTab` and
-  `loadTab` and leaves the count label's lines as they were.
-- **TD** changes the line that adds up the total in `searchView.ts`; this branch doesn't touch it.
-- **TE** changes the start of `main.ts` and one line of `sidebar.ts`; this branch changes `restoreLayout` and
+| Item | Files | What |
+|---|---|---|
+| 1 quoted comparisons | `shell/searchQuery.ts`, `index/query.rs`, `index/search.rs` | A term that begins with `<` or `>` remembers that it was in quotes, and is then looked for as text. `[status:">2"]` finds `status: ">2"`, `[status:>2]` finds `status: 3` |
+| 2 hidden search | `main.ts` | The saved collapse is applied before the sidebar's view, so a closed sidebar's search runs when it is opened |
+| 3 "Show N more" | `styles/sideViews.css`, `shell/sideView.ts`, `searchView.ts` | A ring on the marked row, for matches and for files. It stays when results are read again; if the row is gone, the last match or file takes the mark. Enter also scrolls the first new row into view |
+| 4 final suite | | Below, on the merged tree |
+| Nits, tests | `test-s1208-tf.mjs` | The graph on screen gets the new link after an edit from outside; the chevron is visible on hover |
+
+- **Alt+drag:** decided, it stays as it is. Alt held before the press copies, Ctrl+drag copies, Alt pressed during the drag
+  turns snapping off.
+- **Not done:** the nit on "Copy search results". It still reads all files in one request, at most a million lines of each,
+  and doesn't say so if a file has more.
+
+## Merging
+
+- **Main cf9a999f** conflicted in two files. `package.json` keeps main's test list with `test-s1208-tf.mjs` after
+  `test-s1208-tb.mjs`. `searchView.ts` keeps TC's count label ("N files" when nothing in the text matches) with this
+  branch's swapped list.
+- **TD**, not in that main, changes the line that adds up the total in `searchView.ts`; this branch doesn't touch it.
+- **TE**, not in it either, changes the start of `main.ts` and one line of `sidebar.ts`; this branch changes `restoreLayout` and
   `rememberLayout` there.
-
 
 ## Regression tests
 
@@ -50,13 +64,17 @@ events. The rest are cases in existing unit files and the shared search fixture.
 
 | Test | On 9b959057 | Here |
 |---|---|---|
-| `test-s1208-tf.mjs` | 7 checks pass, 36 fail (several parts stop at their first missing feature) | 65 pass |
+| `test-s1208-tf.mjs` | 7 checks pass, 36 fail (several parts stop at their first missing feature) | 65 passed at `dcae6f96`; 77 pass now |
 | `fixtures/parity/search.json`, comparisons (TypeScript) | 7 of the 8 new cases fail | all pass, in Rust too |
 | `canvas/document.test.ts`, text card to file | 1 fails | passes |
 | `tabs.test.ts`, places of canvases and drawings | 2 fail | pass |
 | `graph/graph.test.ts`, `drawing/history.test.ts` | don't load: they need the new modules | pass |
 
 The 7 checks that pass on 9b959057 are guards for what already worked.
+
+The checks for review r1, run on the reviewed code (`dcae6f96`): 9 of the script's 77 fail, with 4 of the 5 new search cases
+and 1 of the 3 new query cases; items 1 to 3 each have at least one. The checks for the two nits pass there: the behaviour was
+right already.
 
 ## Existing tests changed
 
@@ -66,36 +84,40 @@ The full run stopped in four older scripts because of this round. One was partly
   nearer now. The same script then showed that "Reset zoom" after a fit left the camera on a fraction of a pixel, which
   9b959057 didn't. **Fixed in `drawing/view.ts`**: the fit moves the drawing by whole units.
 - `test-canvas-editing.mjs`: Alt held before the press now copies (finding 12), so the snapping check presses Alt during the
-  drag. This is a change in behaviour, and the one for Chris to decide.
+  drag. This is a change in behaviour, kept in review r1.
 - `test-canvas-board-menu.mjs`: a text card's menu has "Convert to file...".
 - `test-r27q.mjs`: it measured the clear button of an empty search field, which 9b959057 showed until something was typed. The
   button is hidden there now; the script checks that and measures it with a query.
 
-## Full suite
+## Final checks
 
-All 151 commands of `npm test` and `posttest`, each run by itself so that one failure doesn't hide the rest: 141 passed. The
-other ten:
+On `ec1dc38c`, the merged tree with every code change (only these notes and the findings were edited after it), all through
+the gate:
 
-- The four scripts above. All pass now, to their ends.
-- `test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`: known on main. Each stops at the same check on 9b959057.
-- `vitest` (one Enter test in `editor/config.test.ts`) and `test-math-typing`: passed when run again alone, on code this
-  branch doesn't touch.
+- `tsc` clean; `vitest` 2413 of 2413; `test-s1208-tf` 77 of 77; `npm run audit:offline` passed;
+  `cargo test --offline` 435 passed, 8 ignored.
+- **All 153 commands of `npm test` and `posttest`**, each run by itself so that one failure doesn't hide the rest: 148 passed.
 
-The suite was not run again in full after the change to `drawing/view.ts`. After it: `tsc` clean; `test-s1208-tf`,
-`test-s1208-tb`, all four drawing scripts, the two canvas scripts, `test-r27q` and `test-math-typing` pass; `vitest` 2379 of
-2380, the one being the 300 ms limit in `unlinked.test.ts` (309 ms on a loaded machine; it passes alone).
-`cargo test --lib index::` 90 passed, 4 ignored.
+| Failed | On main cf9a999f |
+|---|---|
+| `test-r27a` ("status bar is a right-hand cluster") | the same check fails, after the same 14 passes |
+| `test-r27g` ("pills are 13px normal text...") | the same, after 18 |
+| `test-canvas-notes` (module specifier `@codemirror/state`) | the same, after 3 |
+| `test-math` ("KaTeX fonts are loaded from the app itself") | the same, after 5 |
+| `test-math-typing` ("the first command, \frac, is picked") | passes (64). Here it passes too, twice, when run alone, so it looks like a timing miss |
 
 ## Checked in the real app, and not
 
 - With real hover, click and typing: every finding in the list, including a restart for the layout, and the fit and
   "Reset zoom" again after the last change.
+- Again on the merged tree, for review r1: the quoted and the bare search, the ring on "Show 395 more" before and after a
+  note changed, and a restart with the sidebar closed, then opened. The paging row for files was checked in Chromium only.
 - Only in headless Chromium: the middle click on a result, the wheel on a crowded tab strip, "Copy search results".
 - 5,000 notes with 131,948 results open: typing took 8 ms at the median and 17 ms at most, no frame over 50 ms.
 
 ## Size
 
-App code: 887 lines added, 141 removed, in 32 files (unit tests among them).
+App code against cf9a999f: 949 lines added, 164 removed, in 34 files (unit tests among them).
 
 ## Left for later
 
