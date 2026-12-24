@@ -52,6 +52,17 @@ test("a footnote's mark is taken where the note defines it, its text is not", ()
   expect(taken("see[^x1] [^x2] ^[x3]\n\n[^x1]: The x4 note\n")).toBe("x1 x1");
 });
 
+// S1208 TD review r12: a link there would leave no task, list, callout or block id.
+test("a task's box, a list's number, a callout's type and a block's id are taken, their text is not", () => {
+  // The marks are one letter or digit: every one taken, in its place.
+  const marks = (text: string) => { const { taken } = spansIn(text); return [...text].map((c, i) => (/[a-z\d]/i.test(c) && taken(i, i + 1) ? c : "")).join(""); };
+  for (const eol of ["\n", "\r\n"]) for (const [text, want] of [
+    ["- [A] Review A\n", "A"], ["- [x] y x\n  - [z] z\n", "xz"], ["1. [A] A\n2) b\n", "1A2"], ["> - [A] A\n", "A"], ["---\na: 1\n---\n* [A] A\n", "A"],
+    ["[A] A\n", ""], ["- [ ] A\n- A\n", ""], ["- [AB] A\n", ""], ["In 5. a\n", ""],
+    ["> [!a] a\n> a\n", "a"], [">[!a]- a\n", "a"], ["[!a] a\n", ""], ["a ^a\n", "a"], ["a\n\n^a-b\n", "ab"], ["a^b ^a b\n", ""],
+  ]) expect(marks(text.replaceAll("\n", eol)), text).toBe(want);
+});
+
 test("addresses, HTML tags and math are taken, code too", () => {
   expect(taken('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x2 x3 x5 x6");
   expect(code('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x6");

@@ -467,6 +467,28 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     check(listed.join() === 'Plan_(draft)' && await wait(() => run(() => ws.active.path === 'TD/Plan_(draft).md'), 1500) && await run(() => ws.vault.notes.length) === files, `Outgoing links lists ${dest} whole and a click opens it (${listed})`);
   }
 
+  // A name of one letter, which a task's box and a callout's type may hold too: only the one in the text is a mention.
+  const boxed = who => `- [Ж] ${who} review Ж\n\n> [!Ж] ${who} title\n`, boxLinked = who => boxed(who).replace('review Ж', 'review [[Stage|Ж]]');
+  await add({ 'TD/Stage.md': '---\naliases: [Ж]\n---\nA stage.\n', 'TD/Shut box.md': boxed('shut'), 'TD/Open box.md': boxed('open') });
+  await open('TD/Out box.md', boxed('out'), 200);
+  await run(() => grove.run('outgoing-links:open'));
+  await wait(async () => (await linkButtons()).length > 0, 3000);
+  check((await linkButtons()).join('/') === '[Ж] out review Ж', `Outgoing links has no mention in a task's box or a callout's type (${JSON.stringify(await linkButtons())})`);
+  await click('.unlinked-mention-link');
+  check(await wait(async () => await saved('TD/Out box.md') === boxLinked('out'), 4000), `and Link keeps the task (${JSON.stringify(await saved('TD/Out box.md'))})`);
+  await run(async () => { await ws.open('TD/Open box.md', { where: 'tab' }); await ws.open('TD/Stage.md', { where: 'tab' }); });
+  await run(() => grove.run('backlink:open')); await sleep(300);
+  if (!(await wait(async () => (await mentions()).length > 0, 3000))) await click('.backlink-view .backlink-section:last-child .backlink-header');
+  await wait(async () => (await mentions()).length > 1, 5000); await sleep(500);
+  check((await mentions()).length === 2 && await hasRow('shut review') && await hasRow('open review'), `nor has Backlinks (${JSON.stringify(await mentions())})`);
+  for (const [who, path] of [['shut', 'TD/Shut box.md'], ['open', 'TD/Open box.md']]) {
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(`${who} review`);
+    check(isOpen === (who === 'open') && await wait(async () => await saved(path) === boxLinked(who), 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note keeps the task (${JSON.stringify(await saved(path))})`);
+    await rowGone(`${who} review`);
+    await sleep(1000);
+  }
+
   // ---- 8. Settings and search.
   await run(() => grove.run('app:open-settings'));
   await wait(() => run(() => document.activeElement?.classList.contains('setting-search-input')));
@@ -535,16 +557,29 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     check(await saved(path) === want, 'and the file is as it was saved');
   }
   // The first filter for all views goes after the `---` that starts the file's document.
+  const visible = (selector, text = '') => run((selector, text) => { const r = [...document.querySelectorAll(selector)].find(e => e.getClientRects().length && e.textContent.includes(text)).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, selector, text);
   const marked = '---\nviews:\n- type: table\n  name: Keep\n...\n';
   await add({ 'TD/Marked.base': marked });
   await run(() => ws.open('TD/Marked.base'));
   await wait(async () => await run(() => ws.active.viewFile) === 'TD/Marked.base' && await baseShown('.bases-table'), 3000);
   await sleep(300);
-  await run(() => [...document.querySelectorAll('.bases-toolbar [aria-label="Filter"]')].find(e => e.getClientRects().length).click());
+  await click(await visible('.bases-toolbar [aria-label="Filter"]'));
   await click('.bases-filter-editor [data-scope="all"] [aria-label="Add filter group"]');
   await wait(async () => await saved('TD/Marked.base') !== marked, 3000);
   const filtered = await saved('TD/Marked.base');
-  check(/^---\nfilters:\n(?: .*\n)+$/.test(filtered.replace(marked.slice(4), '')) && filtered.endsWith(marked.slice(4)), `a filter for all views is written inside the file's document (${JSON.stringify(filtered)})`);
+  check(filtered === marked.replace('---\n', '---\nfilters:\n  and:\n    - and: []\n'), `a filter for all views is written inside the file's document (${JSON.stringify(filtered)})`);
+  await press('Escape'); await press('Escape');
+  // And the first grouping before the `...` that ends it.
+  await add({ 'TD/Marked group.base': '---\nformulas: {}\n...\n' });
+  await run(() => ws.open('TD/Marked group.base'));
+  await wait(async () => await run(() => ws.active.viewFile) === 'TD/Marked group.base' && await baseShown('.bases-table'), 3000);
+  await sleep(300);
+  await click(await visible('.bases-toolbar [aria-label="Group"]'));
+  await click('.bases-group-property');
+  await wait(() => baseShown('.bases-group-picker .menu-item'), 2000);
+  await click(await visible('.bases-group-picker .menu-item', 'file name'));
+  const groupedWant = '---\nformulas: {}\nviews:\n  - type: table\n    name: View\n    groupBy:\n      property: file.name\n      direction: ASC\n...\n';
+  check(await wait(async () => await saved('TD/Marked group.base') === groupedWant, 3000), `and so is a first grouping (${JSON.stringify(await saved('TD/Marked group.base'))})`);
   await press('Escape'); await press('Escape');
   // A list that doubles 30 times would be a billion items written out: the base opens and says so.
   const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";

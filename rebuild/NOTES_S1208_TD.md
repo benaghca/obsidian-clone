@@ -247,3 +247,18 @@ The rest of the `test` list was not run again, and the real app was not opened f
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2437 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fixes:** source without tests, +40/−16 (net +24).
+
+## Review r12 fixes
+
+1. **Link in a task's box.** With a note called or aliased `A`, the letter in `- [A] Review` was a mention, and Link wrote `- [[[Project|A]]] Review`. `src/shell/noteSpans.ts` now takes the parser's `TaskMarker` as it does code and links, and its shortcut for plain notes no longer skips a note with such a box. Both panes read it, for their rows and again when Link is pressed.
+2. **Browser checks for r11.** The filter for All views is compared as the whole saved file, its nested group included. Grouping as the first change to `formulas: {}` between `---` and `...` has its own check, on a fresh base and also on the whole file. The Filter and Group buttons are clicked with the pointer.
+
+**Fixed along with it, outside the review:** Link would have broken three more marks in the same way, and they have no mentions now: a callout's type (`> [!note]` with a note called "note"), a list's number (`1.`), and a block's `^id` at the end of a line.
+
+**Tests:** `noteSpans.test.ts` for boxes, numbers, callouts and block ids in lists, quotes and under properties, with both line ends, and for text that only looks like one. In the browser, an alias of one letter in a task's box, in the task's text and as a callout's type: in Outgoing and in Backlinks (closed and open note) only the one in the text is a mention, and the whole saved note is compared after Link. List numbers and block ids are covered by the unit test alone.
+
+**Old code against the new tests (source of ea4c0c20):** the unit test and 5 browser checks fail, among them Link writing `- [[[Stage|Ж]]] out review Ж` in both panes. The two checks of item 2 pass there, as r11 fixed what they cover.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2438 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fixes:** source without tests, +7/−4 (net +3).

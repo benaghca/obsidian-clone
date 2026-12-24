@@ -9,7 +9,7 @@ export interface NoteSpans {
   /**
    * Whether any of `from`–`to` is something a [[link]] written there would break, or not be a link in: code, a Markdown
    * link or image (by address or by [reference], over several lines too), a definition or its label, a footnote's
-   * [^mark], an address, HTML or math.
+   * [^mark], an address, HTML or math, a task's box, a list's number, a callout's [!type] or a block's ^id.
    */
   taken(from: number, to: number): boolean;
   /** The [markdown](links) and images outside code, over several lines too, each with its destination as written, without <>. */
@@ -17,7 +17,9 @@ export interface NoteSpans {
 }
 
 const CODE = /^(?:FencedCode|CodeBlock|InlineCode)$/;
-const OTHER = /^(?:LinkReference|Autolink|URL|HTMLBlock|HTMLTag|MathBlock|InlineMath)$/;
+const OTHER = /^(?:LinkReference|Autolink|URL|HTMLBlock|HTMLTag|MathBlock|InlineMath|TaskMarker|ListMark)$/;
+/** What the parser has no name for: a callout's type, and a block's id at the end of a line. */
+const MARKS = /^[ \t]*>[> \t]*\[![^\]\n]*\]|(?:^|[ \t])\^[a-zA-Z0-9-]+[ \t\r]*$/gm;
 
 /** Where a link may go on to the next line. */
 const BLOCK = /^(?:Paragraph|Task|SetextHeading\d)$/;
@@ -57,12 +59,13 @@ export function bodyStart(text: string): number {
 /** Read a note's spans, pausing after each block, so a caller can spread a long note over short tasks. */
 export function* spansWork(text: string): Generator<void, NoteSpans> {
   // Nothing in it can be any of those.
-  if (!/[`<$\t]|~~~| {4}|\][([:]|:\/\/|www\.|@/.test(text)) return { prose: text, taken: () => false, links: [] };
+  if (!/[`<$\t]|~~~| {4}|\][([:]|:\/\/|www\.|@|\[[^\]\n]\][ \t]|\d[.)]\s|\[!|\^/.test(text)) return { prose: text, taken: () => false, links: [] };
   const start = bodyStart(text);
   const parse = markdownSyntax.language.parser.startParse(text.slice(start).replace(/\r/g, " "));
   let tree = parse.advance();
   for (; !tree; tree = parse.advance()) yield;
-  const code: Range[] = [], blank: Range[] = [], blocks: Range[] = [], other: Range[] = [];
+  const code: Range[] = [], blank: Range[] = [], blocks: Range[] = [];
+  const other: Range[] = [...text.matchAll(MARKS)].map((m) => ({ from: m.index, to: m.index + m[0].length }));
   // "[words]" alone is a link, or a footnote's mark, only if the note defines it, as in Live Preview.
   const lone: (Range & { start: number })[] = [], defined = new Set<string>();
   tree.iterate({
