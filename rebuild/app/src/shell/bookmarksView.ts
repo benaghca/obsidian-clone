@@ -88,17 +88,19 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
 
   /** What the active tab shows, if it is a file. */
   const activeFile = () => ws.active.path ?? ws.active.viewFile ?? null;
-  const markButton = iconButton(icon("bookmark-plus"), "Bookmark the active tab", () => {
+  // Like the commands, these wait until the app is up: a bookmark made before the vault's own are
+  // read was lost when they were, or written over them (S1208 TE's `whenUp`).
+  const markButton = iconButton(icon("bookmark-plus"), "Bookmark the active tab", () => commands.whenUp(() => {
     const path = activeFile();
     if (path && !bookmarks.has(path)) bookmarks.toggle(path);
-  });
+  }));
   const foldButton = iconButton(icon("chevrons-down-up"), "Collapse all", () => {
     const groups = groupsOf(tree);
     folded = new Set(groups.some(isOpen) ? groups.map(foldId) : []);
     saveFolds();
     render();
   });
-  const actions = h("div", { class: "nav-header" }, h("div", { class: "nav-buttons-container" }, markButton, iconButton(icon("folder-plus"), "New bookmark group", () => newGroup(null)), foldButton));
+  const actions = h("div", { class: "nav-header" }, h("div", { class: "nav-buttons-container" }, markButton, iconButton(icon("folder-plus"), "New bookmark group", () => commands.whenUp(() => newGroup(null))), foldButton));
 
   function open(node: BookmarkNode, where: OpenWhere) {
     if (node.children) return toggle(node);

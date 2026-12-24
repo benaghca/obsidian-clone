@@ -42,8 +42,10 @@ import {
   writeVaultNote,
 } from "./vaultWrite";
 import { Workspace } from "./workspace";
-import { writeAttachments } from "./editor/saveAttachments";
+import { BATCH_MAX, writeAttachments } from "./editor/saveAttachments";
+import { notice } from "./shell/notice";
 
+vi.mock("./shell/notice", () => ({ notice: vi.fn() }));
 vi.mock("./api", () => ({
   isTauri: false,
   api: {
@@ -1457,6 +1459,62 @@ test("a second drop does not take the name of a file the first drop landed befor
   expect(firstPaths).toHaveLength(2);
   expect(second).toHaveLength(1);
   expect(firstPaths).not.toContain(second[0]);
+});
+
+/** Ten photos of 15 MB (by their size; the bytes are one each), read one at a time. */
+function photos(read: () => void) {
+  return (async function* () {
+    for (let i = 0; i < 10; i++) {
+      read();
+      yield { name: "photo.jpg", type: "image/jpeg", size: 15 * 1024 * 1024, arrayBuffer: async () => new Uint8Array([i]).buffer } as unknown as File;
+    }
+  })();
+}
+
+test("a big import is read and written in batches, in order", async () => {
+  // S1208 TE review r2: every file was read before the first was written.
+  const ws = { vault: { files: [], refreshFiles: vi.fn(async () => {}) } } as unknown as Workspace;
+  let read = 0, landed = 0, most = 0;
+  vi.mocked(api.writeFileBytes).mockImplementation(async (path: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    landed++;
+    return entry(path) as never;
+  });
+  const saved = await writeAttachments(ws, "Note.md", photos(() => { read++; most = Math.max(most, read - landed); }), false);
+  expect(landed).toBe(10);
+  expect(most * 15 * 1024 * 1024).toBeLessThanOrEqual(BATCH_MAX + 20 * 1024 * 1024);
+  expect(new Set(saved).size).toBe(10);
+  const sent = vi.mocked(api.writeFileBytes).mock.calls;
+  expect(sent.map((call) => call[0])).toEqual(saved);
+  expect(sent.map((call) => (call[1] as Uint8Array)[0])).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  expect(ws.vault.refreshFiles).toHaveBeenCalledOnce();
+});
+
+test("a big import whose writes are held reads no further until they land", async () => {
+  sealWrites();
+  const ws = { vault: { files: [], refreshFiles: vi.fn(async () => {}) } } as unknown as Workspace;
+  vi.mocked(api.writeFileBytes).mockImplementation(async (path: string) => entry(path) as never);
+  let read = 0;
+  const work = writeAttachments(ws, "Note.md", photos(() => { read++; }), false);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const held = read;
+  expect(held).toBeLessThan(10);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(read).toBe(held);
+  expect(api.writeFileBytes).not.toHaveBeenCalled();
+  unsealWrites();
+  await flushHandoff();
+  expect(new Set(await work).size).toBe(10);
+  expect(read).toBe(10);
+});
+
+test("a file that cannot be read does not cost the others", async () => {
+  const ws = { vault: { files: [], refreshFiles: vi.fn(async () => {}) } } as unknown as Workspace;
+  vi.mocked(api.writeFileBytes).mockImplementation(async (path: string) => entry(path) as never);
+  const file = (name: string, arrayBuffer: () => Promise<ArrayBuffer>) => ({ name, type: "", size: 1, arrayBuffer }) as unknown as File;
+  const saved = await writeAttachments(ws, "Note.md", [file("a.pdf", async () => new ArrayBuffer(1)), file("b.pdf", async () => { throw new Error("gone"); }), file("c.pdf", async () => new ArrayBuffer(1))], false);
+  expect(saved.map((path) => path.split("/").pop())).toEqual(["a.pdf", "c.pdf"]);
+  expect(vi.mocked(notice).mock.calls.map(([lines]) => lines)).toEqual([["“b.pdf” was not added: it could not be read."]]);
 });
 
 test("a legacy note's move whose destination storage cannot read keeps it, and the other jobs still move", async () => {

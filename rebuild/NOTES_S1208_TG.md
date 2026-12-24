@@ -285,3 +285,35 @@ All through gheavy.
 
 ## Net change with r6
 App source without tests, against cf9a999f: +1477 −190 over 34 files; r6 alone, against 7b85cb3b, +36 −25 over 2.
+
+# Main merged in (`INTEGRATE_MAIN_TG.md`)
+
+Local main at ab4e78d8 (with S1208 TE) is merged into this branch at eed173ed. Main itself is untouched and nothing is pushed.
+
+## Conflicts
+- **`package.json`**: the test list runs both `test-s1208-tg.mjs` and `test-s1208-te.mjs`.
+- **`config.ts`**: both rounds had fixed the stray backtick after "```". One handler, TE's `fenceTick`, is left and does both: TE's works anywhere on a line,
+  TG's at several carets. TE's Shift+Enter and `nextItem` are as in main.
+- **`menus.ts`**: both blocks are kept, TG's `open` for bookmarks and TE's items that make files, which wait for the app to be up.
+
+## Files git merged by itself
+- **`editorHost.ts`** imported `notice` twice, once from each side, and did not compile. One is removed. The daily notes and TE's attachments are both whole.
+- **`lockdown.rs`, `main.ts`, `sidebar.ts`**: their difference from main has the same changed lines as TG's own had. "Open daily note on startup" runs inside TE's startup, before
+  the commands it holds are let go. With no vault open it does nothing, and a daily note asked for there gives TE's notice.
+
+## Found between the two rounds, and fixed
+- **Bookmarks while the app starts.** TE holds commands until the app is up, but two buttons in TG's Bookmarks view, "New bookmark group" and "Bookmark the active tab", ran at once.
+  A group made before the settings were read was lost, and so was the group the vault already had. Both buttons now go through `commands.whenUp` (`bookmarksView.ts`).
+
+## Known limit
+- In a list, a formula begun as Shift+Enter, `$$`, Enter has its closing `$$` on the formula's own line, not on a line of its own: Enter in `$$|$$` makes three lines at the
+  left margin only (`mathPair.ts`), and TE's line is indented. The formula is closed and in its item. This is the same in TG alone on an indented line; left as it is.
+
+## Tests of the merge
+All through gheavy.
+- **New, `typingTogether.test.ts`** (10 tests): fences, formulas and code in lists, with Enter and Shift+Enter, typed through the note's own handlers. On TG alone 4 fail, on TE alone 6.
+- **New, part 11 of `test-s1208-tg`** (4 checks): a bookmark group asked for before the file list is in. Without `whenUp` on that button neither group is left, shown or saved.
+  The other button has the same guard and no test of its own.
+- `tsc`: pass. `vitest`: 2480 of 2480. `test-s1208-tg`: 80 checks pass. `test-s1208-te`: 91. `audit:offline`: pass. `cargo test --offline`: 447 pass, 8 ignored.
+- Also run, as both rounds are near them: `test-s1208-si` (72), `test-calendar` (28), `test-daily-notes` (11), `test-settings-import` (14), `test-pdf` (15), `test-startup-chunk`: pass.
+- **Not run on the merge:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2 and without TE).

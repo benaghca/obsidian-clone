@@ -111,6 +111,19 @@ export function createMenus(host: MenuHost) {
   const open = (path: string, subpath: string | undefined, go: (where: "tab" | "right") => void): MenuEntry[] =>
     [...openItems(go), ...(!subpath && (isNoteFile(path) || /\.canvas$/i.test(path) || IMAGE_EXT.test(path)) ? [openInNewWindow(path)] : [])];
 
+  /**
+   * The items that make a file in `folder` ("" is the vault folder, whatever the settings say).
+   * Like the commands, they wait until the app is up: a file made before the vault's first
+   * listing is in costs the saved tabs (S1208 TE review r1).
+   */
+  const createItems = (folder: string): MenuEntry[] => [
+    { title: "New note", icon: "square-pen", action: () => commands.whenUp(() => host.newNoteIn(folder)) },
+    { title: "New folder", icon: "folder-plus", action: () => commands.whenUp(() => host.newFolderIn(folder)) },
+    { title: "New canvas", icon: "layout-dashboard", action: () => commands.whenUp(() => void newCanvas(ws, folder)) },
+    { title: "New base", icon: "table", action: () => commands.whenUp(() => void newBase(ws, folder)) },
+    { title: "New drawing", icon: "pencil", action: () => commands.whenUp(() => void newDrawing(ws, folder).catch(warn("create a drawing"))) },
+  ];
+
   const isMediaTab = (t: Tab): t is Tab & { viewFile: string } =>
     (t.type === "image" || t.type === "audio" || t.type === "video" || t.type === "pdf") && !!t.viewFile;
 
@@ -119,11 +132,7 @@ export function createMenus(host: MenuHost) {
     const { path } = entry;
     if (entry.is_dir) {
       return [
-        { title: "New note", icon: "square-pen", action: () => host.newNoteIn(path) },
-        { title: "New folder", icon: "folder-plus", action: () => host.newFolderIn(path) },
-        { title: "New canvas", icon: "layout-dashboard", action: () => newCanvas(ws, path) },
-        { title: "New base", icon: "table", action: () => newBase(ws, path) },
-        { title: "New drawing", icon: "pencil", action: () => newDrawing(ws, path).catch(warn("create a drawing")) },
+        ...createItems(path),
         SEPARATOR,
         moveItem(path, true),
         { title: "Search in folder", icon: "folder-search", action: () => host.searchInFolder(path) },
@@ -147,7 +156,7 @@ export function createMenus(host: MenuHost) {
     return [
       ...(isNote || isCanvas || isImage ? [...openFile(path), openInNewWindow(path)] : opens || isMedia ? openFile(path) : []),
       SEPARATOR,
-      (opens || isMedia) && { title: "Make a copy", icon: "files", action: () => copyNote(ws, path).catch(warn(`copy ${path}`)) },
+      (opens || isMedia) && { title: "Make a copy", icon: "files", action: () => commands.whenUp(() => void copyNote(ws, path).catch(warn(`copy ${path}`))) },
       moveItem(path),
       bookmarkItem(path),
       isNote && mergeItem(path),
@@ -221,15 +230,7 @@ export function createMenus(host: MenuHost) {
     ];
   }
 
-  function vault(): MenuItems {
-    return [
-      { title: "New note", icon: "square-pen", action: () => host.newNoteIn("") },
-      { title: "New folder", icon: "folder-plus", action: () => host.newFolderIn("") },
-      { title: "New canvas", icon: "layout-dashboard", action: () => newCanvas(ws, "") },
-      { title: "New base", icon: "table", action: () => newBase(ws, "") },
-      { title: "New drawing", icon: "pencil", action: () => newDrawing(ws, "").catch(warn("create a drawing")) },
-    ];
-  }
+  const vault = (): MenuItems => createItems("");
 
   /**
    * The editor's right-click menu. On an internal link: where to open it,

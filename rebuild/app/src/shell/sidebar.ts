@@ -123,6 +123,7 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
     },
     /** The footer under the views (vault name; the settings button goes here). */
     footer,
+    showNoVault: vaultSwitcher.showNoVault,
   };
 }
 

@@ -392,3 +392,49 @@ test("The copy CodeMirror reads leaves frontmatter alone and needs a parsed tree
   expect(unpublished.read.doc).toBe(unpublished.state.doc);
   expect(at(long).read.doc.toString()).toBe(long.slice(0, -1) + "a");
 });
+
+// S1208 TE. The expected texts are Obsidian 1.15.1's for the same keys.
+test("a code fence typed right under a line of text gets no stray backtick", () => {
+  for (const doc of ["", "text\n", "text\n\n", "- item\n  "]) {
+    const view = editor(doc);
+    for (const c of "```") view.type(c);
+    expect(view.state.doc.toString()).toBe(`${doc}\`\`\``);
+    expect(view.state.selection.main.head).toBe(doc.length + 3);
+  }
+});
+
+test("Shift+Enter goes on in a list item, and Enter then starts the next one", () => {
+  const keys = (typed: string) => {
+    let state = createNoteState({ doc: "", host: {} as EditorHost });
+    const view = { get state() { return state; }, viewport: { from: 0, to: 0 }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    for (const c of typed) {
+      ensureSyntaxTree(state, state.doc.length, 1000);
+      const soft = c === "⇧";
+      if (c !== "\n" && !soft) state = state.update(state.replaceSelection(c)).state;
+      else state.facet(keymap).flat().some((b) => b.key === "Enter" && !!(soft ? b.shift : b.run)?.(view));
+    }
+    return state.doc.toString();
+  };
+  expect(keys("- x⇧soft\nmore")).toBe("- x\n  soft\n- more");
+  expect(keys("- [ ] task⇧soft\nmore")).toBe("- [ ] task\n      soft\n- [ ] more");
+  expect(keys("10. ten⇧soft\nmore")).toBe("10. ten\n    soft\n11. more");
+  expect(keys("> quote⇧soft\nmore")).toBe("> quote\n> soft\n> more");
+  expect(keys("> - x⇧soft\nmore")).toBe("> - x\n>   soft\n> - more");
+  expect(keys("- x⇧one⇧two\n\nout")).toBe("- x\n  one\n  two\nout");
+  expect(keys("plain⇧next")).toBe("plain\nnext");
+});
+
+test("Enter on an item's soft line numbers the items below it, and leaves a later paragraph alone", () => {
+  const enter = (doc: string) => {
+    const at = doc.indexOf("|");
+    let state = createNoteState({ doc: doc.replace("|", ""), host: {} as EditorHost, selection: EditorSelection.single(at) });
+    ensureSyntaxTree(state, state.doc.length, 1000);
+    const view = { get state() { return state; }, viewport: { from: 0, to: 0 }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view));
+    const head = state.selection.main.head, text = state.doc.toString();
+    return `${text.slice(0, head)}|${text.slice(head)}`;
+  };
+  expect(enter("1. a\n   soft|\n2. b\n3. c")).toBe("1. a\n   soft\n2. |\n3. b\n4. c");
+  expect(enter("1. a\n   so|ft\n2. b")).toBe("1. a\n   so\n2. |ft\n3. b");
+  expect(enter("- a\n\n  second|\n")).toBe("- a\n\n  second\n  |\n");
+});

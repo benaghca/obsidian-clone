@@ -15,6 +15,7 @@
 //
 // Added after review r1: bookmark groups Grove can't fill or shows as empty, the fold arrow under the pointer, the
 // script Grove puts in WebKit's PDF viewer (run here in a stand-in for it), and the calendar over New Year.
+// With S1208 TE merged in: a bookmark group asked for while the app starts, which TE made slow enough to click in.
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -469,6 +470,25 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     await until(async () => (await order())[0] === 'P');
     check(was === 'RQP' && await order() === 'PRQ', `a note goes to the top when it is saved (${was} -> ${await order()})`);
     await click('.nav-files [aria-label="Change sort order"]'); await clickText('.menu .menu-item', 'File name (A to Z)');
+  });
+
+  await part('11. a bookmark group asked for while the app starts', async () => {
+    await run(() => { settings.editBookmarks([{ op: 'insert', into: null, item: { type: 'group', ctime: 90, title: 'Kept', items: [] } }]); });
+    await sleep(1000); // saved a moment after
+    const saved = () => run(async () => JSON.parse(await (await import('/src/api.ts')).api.readConfig('bookmarks.json')).items.map((i) => i.title).filter((t) => t === 'Kept' || t === 'Early'));
+    check(JSON.stringify(await saved()) === '["Kept"]', `a group is in the vault's bookmarks (${JSON.stringify(await saved())})`);
+    // The first listing takes longer than a changed setting waits to be written.
+    await run(() => { sessionStorage.setItem('grove-mock-list-wait', '2000'); window.__stale = true; });
+    await send('Page.reload');
+    check(await until(() => run(() => !window.__stale && !!window.ws && !!document.querySelector('.workspace-ribbon')).catch(() => false), 200), 'the page is starting');
+    await sleep(150);
+    await click('[aria-label="Bookmarks"]'); await click('.nav-files [aria-label="New bookmark group"]');
+    check(await run(() => ws.vault.files.length) === 0, 'and has no file list yet');
+    await sleep(3500);
+    await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
+    await type('Early'); await press('Enter'); await sleep(1000);
+    const shown = (await rows()).filter((r) => r === 'Kept' || r === 'Early');
+    check(JSON.stringify([shown, await saved()]) === '[["Kept","Early"],["Kept","Early"]]', `the new group is made beside the vault's own, and named (${JSON.stringify([shown, await saved()])})`);
   });
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);

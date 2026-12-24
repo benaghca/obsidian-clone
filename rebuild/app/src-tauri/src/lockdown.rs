@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW: &str = "main";
 /// A note's own window ("Open in new window") is `note-<n>`; the capability names them by it.
@@ -425,18 +425,58 @@ fn build_window(
     let closed = frame_flags.clone();
     let closed_pdf = pdf.clone();
     let closed_label = label.to_string();
+    let outside = app.clone();
     window.on_window_event(move |event| {
+        // Files dropped on the window (S1208 TE, `outside`). Its page is told at once, so it can
+        // hold the place they were dropped at, and again when it may read them: looking at files
+        // on a slow drive takes a while.
+        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
+            let (app, label) = (outside.clone(), closed_label.clone());
+            let handed = app.state::<crate::outside::OutsideFiles>().name(&label, paths);
+            let _ = app.emit_to(label.as_str(), "outside-drop", (&handed, position.x, position.y));
+            std::thread::spawn(move || {
+                app.state::<crate::outside::OutsideFiles>().allow(&label, &handed);
+                let _ = app.emit_to(label.as_str(), "outside-drop-ready", handed.grant);
+                app.state::<crate::outside::OutsideFiles>().let_go(&label, handed.grant);
+            });
+        }
         if matches!(event, tauri::WindowEvent::Destroyed) {
             closed.remove(&closed_label);
             closed_pdf.close_window(&closed_label);
+            outside.state::<crate::outside::OutsideFiles>().forget(&closed_label);
         }
     });
     install_main_frame_guard(&window, guard_dev, pdf_frames);
+    #[cfg(target_os = "linux")]
+    watch_paste_keys(&window);
     enable_spellchecker(&window);
     // Off unless GROVE_FRAME_PACING=compositor (piece HZ, fix B).
     #[cfg(target_os = "linux")]
     crate::frame_pacing::install(&window);
     Ok(())
+}
+
+/// At each paste key the user presses in the window, before the page hears of it, ask the
+/// clipboard's present owner for its file list: the files the page may have for that paste (S1208
+/// TE, `outside`). The request goes out here, so a later copy cannot change what it answers.
+/// Script cannot press a key.
+#[cfg(target_os = "linux")]
+fn watch_paste_keys(window: &tauri::WebviewWindow) {
+    let (app, label) = (window.app_handle().clone(), window.label().to_string());
+    let _ = window.with_webview(move |webview| {
+        use crate::outside::{files_in, is_paste_key, OutsideFiles};
+        use gtk::{gdk, glib::Propagation, prelude::WidgetExt};
+        webview.inner().connect_key_press_event(move |view, event| {
+            if is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
+                let copied = app.state::<OutsideFiles>().pressed(&label);
+                view.clipboard(&gdk::SELECTION_CLIPBOARD).request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {
+                    // Below zero: the clipboard has no such thing.
+                    let _ = copied.send((list.length() >= 0).then(|| files_in(&String::from_utf8_lossy(&list.data()))));
+                });
+            }
+            Propagation::Proceed
+        });
+    });
 }
 
 /// Ignore a main-frame document that is not Grove. Subframe documents and subresources are left

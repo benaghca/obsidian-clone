@@ -162,6 +162,31 @@ export class CommandRegistry {
   /** Whether a core plugin is on (set by the app from Settings → Core plugins). */
   pluginEnabled: (plugin: string) => boolean = () => true;
 
+  /** While the app starts: the last command asked for, run when it is up. Undefined once started. */
+  private early: (() => void) | null | undefined = undefined;
+
+  /**
+   * Hold commands until `start` (S1208 TE). One that made a file before the vault's first listing
+   * was in had that listing dropped as older than the file, so the layout found none of its notes
+   * and every saved tab was gone; and the note went to the vault's root, the settings not read yet.
+   */
+  hold() {
+    this.early = null;
+  }
+
+  /** Run something now, or, while commands are held, when the app is up in place of what was asked before. */
+  whenUp(run: () => void) {
+    if (this.early === undefined) run();
+    else this.early = run;
+  }
+
+  /** The app is up: commands run, the one held first. */
+  start() {
+    const run = this.early;
+    this.early = undefined;
+    run?.();
+  }
+
   constructor() {
     const saved = readStored(RECENT_KEY, []);
     if (Array.isArray(saved)) this.recentIds = saved.filter((id) => typeof id === "string");
@@ -237,6 +262,10 @@ export class CommandRegistry {
   /** Run a command if it is available; returns whether it ran. */
   run(id: string): boolean {
     const cmd = this.get(id);
+    if (this.early !== undefined) {
+      this.early = () => void this.run(id);
+      return true;
+    }
     if (editsFrozen() || !this.isAvailable(cmd)) return false;
     void cmd.run();
     return true;
@@ -289,6 +318,13 @@ export class CommandRegistry {
     const candidates: Command[] = [];
     for (const name of new Set([e.key.toLowerCase(), key, fallback])) {
       if (name) candidates.push(...(this.byCombo.get(comboOf(mod, e.altKey, e.shiftKey, name)) ?? []));
+    }
+    // Held: looked up again then, with the vault's own hotkeys and something open to act on.
+    if (this.early !== undefined && candidates.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.early = () => void this.handleKeydown(e);
+      return true;
     }
     const cmd = candidates.find((c) => this.isAvailable(c));
     if (!cmd) return false;
