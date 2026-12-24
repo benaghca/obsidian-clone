@@ -505,6 +505,7 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const firstView = '  - type: cards\n    name: View\n', keep = pad => `${pad}- type: table # its own\n${pad}  name: Keep\n`;
   for (const [i, [line, written, names]] of [
     ['views: [ ] # mine\n', `views: # mine\n${firstView}`], ['views: []\n', `views:\n${firstView}`], ['views: null # none\n', `views: # none\n${firstView}`], ['views: ~\n', `views:\n${firstView}`], ['', `views:\n${firstView}`],
+    ['---\nformulas: {}\n...\n', `---\nformulas: {}\nviews:\n${firstView}...\n`],
     ...['', '  '].map(pad => [`views:\n${pad}- {} # mine\n${keep(pad)}`, `views:\n${pad}- # mine\n${pad}  type: cards\n${keep(pad)}`, 'View,Keep']),
   ].entries()) {
     const path = `TD/First ${i}.base`;
@@ -533,6 +534,18 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     check(listed === names && await wait(async () => await run(() => [...document.querySelectorAll('.bases-view-name')].find(e => e.getClientRects().length)?.textContent) === 'Keep' && await baseShown('.bases-table') && !(await baseShown('.bases-card')), 3000), `and its other view is there, a table (${listed})`);
     check(await saved(path) === want, 'and the file is as it was saved');
   }
+  // The first filter for all views goes after the `---` that starts the file's document.
+  const marked = '---\nviews:\n- type: table\n  name: Keep\n...\n';
+  await add({ 'TD/Marked.base': marked });
+  await run(() => ws.open('TD/Marked.base'));
+  await wait(async () => await run(() => ws.active.viewFile) === 'TD/Marked.base' && await baseShown('.bases-table'), 3000);
+  await sleep(300);
+  await run(() => [...document.querySelectorAll('.bases-toolbar [aria-label="Filter"]')].find(e => e.getClientRects().length).click());
+  await click('.bases-filter-editor [data-scope="all"] [aria-label="Add filter group"]');
+  await wait(async () => await saved('TD/Marked.base') !== marked, 3000);
+  const filtered = await saved('TD/Marked.base');
+  check(/^---\nfilters:\n(?: .*\n)+$/.test(filtered.replace(marked.slice(4), '')) && filtered.endsWith(marked.slice(4)), `a filter for all views is written inside the file's document (${JSON.stringify(filtered)})`);
+  await press('Escape'); await press('Escape');
   // A list that doubles 30 times would be a billion items written out: the base opens and says so.
   const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";
   for (const type of ['table', 'cards']) {

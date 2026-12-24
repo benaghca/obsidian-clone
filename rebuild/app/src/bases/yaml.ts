@@ -65,6 +65,18 @@ export function keyOf(line: string): string | null {
     return typeof key === "string" ? key : null;
   } catch { return null; }
 }
+/** A line that starts (`---`) or ends (`...`) a YAML document, a comment aside. */
+const MARKER = /^(---|\.\.\.)(?:\s+#.*)?\s*$/;
+/** Where a file's one document is: its first line, after a `---`, and the line after its last, a `...` or the end of the file. */
+export function documentLines(lines: readonly string[]): [top: number, bottom: number] {
+  let top = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const mark = MARKER.exec(lines[i].replace(/^\uFEFF/, ""))?.[1];
+    if (mark === "...") return [top, i];
+    if (mark && !top) top = i + 1;
+  }
+  return [top, lines.length];
+}
 /** A `views:` line that holds an empty list or a null on it, without that value and with its comment, for views to go under; null if it holds none. */
 export function emptied(line: string): string | null {
   const bare = line.replace(/\r?\n$/, ""), text = uncommented(bare), colon = boundary(text, ":"), value = text.slice(colon + 1).trim();
@@ -113,11 +125,19 @@ export function readYaml(source: string): Record<string, Yaml> {
   const raws = source.replace(/^\uFEFF/, "").split(/\r?\n/);
   // The end of the file is not a line.
   if (raws.length > 1 && !raws[raws.length - 1]) raws.pop();
+  let started = false, ended = false;
   for (let n = 0; n < raws.length; n++) {
     const raw = raws[n];
     if (/^ *\t/.test(raw)) throw Error(`Tabs in indentation at line ${n + 1}`);
     const text = uncommented(raw);
-    if (!text.trim() || text === "---" || text === "...") continue;
+    if (!text.trim()) continue;
+    if (text === "...") { ended = true; continue; }
+    if (ended) throw Error(`Text after the end of the YAML document at line ${n + 1}`);
+    if (text === "---") {
+      if (started || lines.length) throw Error(`A second YAML document starts at line ${n + 1}`);
+      started = true; continue;
+    }
+    if (/^(?:---|\.\.\.)\s/.test(text)) throw Error(`Unsupported text beside a document marker at line ${n + 1}`);
     const indent = depthOf(text), line = n + 1;
     let body = text.trimStart();
     const open = blockAt(body, indent);

@@ -229,3 +229,21 @@ The rest of the `test` list was not run again, and the real app was not opened f
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2435 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fixes:** source without tests, +13/−5 (net +8).
+
+## Review r11 fixes
+
+**New blocks stay inside the YAML document.** A new `filters`, `properties` or `views` block went to the first or last line of the file, so before an opening `---` or after a closing `...`. `documentLines` in `src/bases/yaml.ts` now finds where the document starts and ends, and `writeTop`, `writeView`, `addView` (`src/bases/write.ts`) and `writeViewSetting` (`src/bases/groups.ts`) insert there. Comments beside and around the markers stay.
+
+**The reader takes one document.** `readYaml` skipped `---` and `...` wherever they were. A `---` after the first or after any content, anything but comments and further `...` after a `...`, and text on a marker's own line are now errors with the line number. The check before saving uses the same reader, so it refuses such text too.
+
+**What changes for existing files:** a base with a second `---`, also one closed with `---` like a note's properties, opened before and now shows the error. It holds two YAML documents. The file is not touched.
+
+**Fixed along with them, outside the review:** a first filter in a file with a byte order mark was written before the mark, which hid the key after it. The mark stays first now.
+
+**Tests:** in `yaml.test.ts`, a filter, properties, a layout, a limit, a grouping and a new view, each written into a document with a view and into one with only `formulas: {}`, between five kinds of markers (among them only `---`, only `...`, with comments, and after a byte order mark), with both line ends. The text is compared exactly and read back. A second test covers what the reader takes and refuses. `menus.test.ts` gives the save both of the review's broken results, and neither is written. In the browser, Layout → Cards on `formulas: {}` between markers, with the file closed and opened again, and a first filter group for All views on the review's other example.
+
+**Old code against the new tests (source of dd91cd30):** 3 unit tests and 2 browser checks fail, with the two results the review describes. Closing and opening the first file passes there too, as the old reader skipped the markers.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2437 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fixes:** source without tests, +40/−16 (net +24).

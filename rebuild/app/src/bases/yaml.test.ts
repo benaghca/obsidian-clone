@@ -216,6 +216,43 @@ it("a layout chosen first is the first view's only type, however the empty views
   }
 });
 
+// S1208 TD review r11: a new block was written before the `---` or after the `...`.
+it("a new top-level block stays inside the file's document", () => {
+  const groupBy = { property: "note.a", direction: "ASC" }, keep = ["views:", "- type: table", "  name: Keep"];
+  const filters = ["filters:", "  and:", "    - a == 1"], properties = ["properties:", "  note.a:", "    displayName: A"];
+  const grouped = ["    groupBy:", "      property: note.a", "      direction: ASC"], view = (type: string) => ["views:", `  - type: ${type}`, "    name: View"];
+  const writes: [string, (source: string) => string, string[], string[]][] = [
+    // What is written: into a document with a view, and into one without.
+    ["a filter", (s) => writeTop(s, "filters", { and: ["a == 1"] }), [...filters, "@", ...keep], [...filters, "@", "formulas: {}"]],
+    ["properties", (s) => writeTop(s, "properties", { "note.a": { displayName: "A" } }), ["@", ...properties, ...keep], ["@", "formulas: {}", ...properties]],
+    ["a layout", (s) => writeView(s, "type", "cards"), ["@", "views:", "- type: cards", "  name: Keep"], ["@", "formulas: {}", ...view("cards")]],
+    ["a limit", (s) => writeView(s, "limit", 5), ["@", ...keep, "  limit: 5"], ["@", "formulas: {}", ...view("table"), "    limit: 5"]],
+    ["a grouping", (s) => writeViewSetting(s, "groupBy", groupBy), ["@", ...keep, ...grouped.map((l) => l.slice(2))], ["@", "formulas: {}", ...view("table"), ...grouped]],
+    ["a view", (s) => addView(s, "Two"), ["@", ...keep, "- type: table", "  name: Two"], ["@", "formulas: {}", ...view("table"), "  - type: table", "    name: Two"]],
+  ];
+  const wraps = [[["---"], ["..."]], [["# top", "--- # start"], ["... # end", "# after", ""]], [["\uFEFF---"], ["..."]], [["---"], []], [[], ["..."]]];
+  for (const eol of ["\n", "\r\n"]) for (const [head, tail] of wraps) for (const [name, write, withView, without] of writes) for (const [body, want] of [[["@", ...keep], withView], [["@", "formulas: {}"], without]]) {
+    // `@` is a comment in the document; with no `---`, a filter goes before it as before.
+    const file = (rows: string[]) => [...head, ...rows.map((l) => l.replace("@", "# in")), ...tail].map((l) => l + eol).join("");
+    const out = write(file(body));
+    expect(out, name).toBe(file(want));
+    expect(readYaml(out), name).toEqual(readYaml(want.filter((l) => l !== "@").join("\n")));
+  }
+  expect(writeView("---", "type", "cards")).toBe("---\nviews:\n  - type: cards\n    name: View\n");
+  expect(writeTop("---", "filters", "a")).toBe("---\nfilters: a\n");
+  expect(writeTop("\uFEFFviews: []\n", "filters", "a")).toBe("\uFEFFfilters: a\nviews: []\n");
+});
+
+it("reads one document, and refuses text outside it", () => {
+  for (const source of ["---\na: 1\n...\n", "\uFEFF# x\n\n--- # y\na: 1\n... # z\n# after\n\n...\n", "a: 1\r\n...\r\n", "---\na: 1"]) expect(readYaml(source)).toEqual({ a: 1 });
+  expect(readYaml("---\n...\n")).toEqual({});
+  // In a text of several lines they are text.
+  expect(readYaml("a: |\n  ---\n  ...\nb: '---'\n")).toEqual({ a: "---\n...\n", b: "---" });
+  for (const source of ["filters: a\n---\nviews: []\n", "---\na: 1\n---\n", "---\n---\na: 1\n", "a: |\n  x\n---\nb: 1\n"]) expect(() => readYaml(source), source).toThrow("A second YAML document starts at line");
+  for (const source of ["---\nformulas: {}\n...\nviews: []\n", "a: 1\n...\n---\nb: 1\n", "...\na: 1\n"]) expect(() => readYaml(source), source).toThrow("Text after the end of the YAML document at line");
+  for (const source of ["--- a: 1\n", "a: 1\n... b: 1\n"]) expect(() => readYaml(source), source).toThrow("beside a document marker");
+});
+
 // S1208 TD review r10: the key went under `- {}`, which holds none, and the base no longer opened.
 it("a view that is an empty mapping or null is opened up for its first key", () => {
   const groupBy = { property: "note.a", direction: "ASC" }, keep = { type: "table", name: "Keep" };

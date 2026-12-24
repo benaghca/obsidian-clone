@@ -12,7 +12,8 @@ it("a change whose text could not be read again is refused before it is written"
   const file: BaseFile = { read: async () => text, write };
   const { save } = baseMenus({} as never, file, () => baseModel(text), () => new Map(), error, changed, () => ({}) as never, () => {}, () => "text", { groups: () => [], hiddenRows: () => 0 }, () => {}).groupHost;
   const twice = "views:\n- type: table\n  type: cards\n";
-  for (const [bad, reason] of [["views:\n- {}\n  type: cards\n", "Unexpected indentation at line 3"], [twice, "Invalid or duplicate key at line 3"]]) {
+  for (const [bad, reason] of [["views:\n- {}\n  type: cards\n", "Unexpected indentation at line 3"], [twice, "Invalid or duplicate key at line 3"],
+    ["filters: a\n---\nviews: []\n", "A second YAML document starts at line 2"], ["---\nformulas: {}\n...\nviews: []\n", "Text after the end of the YAML document at line 4"]]) {
     await save(() => bad, done);
     expect(String(error.mock.lastCall![0])).toBe(`Error: This change can't be saved in this base: ${reason}`);
   }
@@ -23,5 +24,5 @@ it("a change whose text could not be read again is refused before it is written"
   await save((source) => source.replace("Keep", "New"), done);
   expect(text).toBe("views:\n- type: table\n  name: New\n");
   expect(done).toHaveBeenCalledOnce();
-  expect(error).toHaveBeenCalledTimes(2);
+  expect(error).toHaveBeenCalledTimes(4);
 });

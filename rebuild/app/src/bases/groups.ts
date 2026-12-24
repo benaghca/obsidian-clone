@@ -2,8 +2,8 @@ import { compareNames } from "../paths";
 import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, FormulaLink, isEmpty, isFormulaError, type Context, type Value } from "./functions";
 import { parseDate } from "./dates";
 import type { Row } from "./model";
-import { DASH, keyLevel, unchanged, writeFilters, writesKey } from "./write";
-import { blockLines, emptied, keyOf, openedItem, type Yaml } from "./yaml";
+import { DASH, insertAt, keyLevel, unchanged, writeFilters, writesKey } from "./write";
+import { blockLines, documentLines, emptied, keyOf, openedItem, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Workspace } from "../workspace";
@@ -211,8 +211,8 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
   if (header !== null) {
     if (value === undefined) return source;
     if (viewIndex) throw Error("View does not exist");
-    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("");
-    return prefix + `${header}${eol}  - type: table${eol}    name: View${eol}` + block(4) + (views < 0 ? "" : lines.slice(views + 1).join(""));
+    const first = `${header}${eol}  - type: table${eol}    name: View${eol}` + block(4);
+    return views < 0 ? insertAt(lines, documentLines(lines)[1], first, eol) : lines.slice(0, views).join("") + first + lines.slice(views + 1).join("");
   }
   let end = views + 1;
   while (end < lines.length && (!significant(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;

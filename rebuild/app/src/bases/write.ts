@@ -1,6 +1,6 @@
 // Replace only an edited YAML block; never reserialize the file.
 import { yamlString } from "../editor/frontmatter";
-import { blockLines, emptied, keyOf, openedItem, readYaml, type Yaml } from "./yaml";
+import { blockLines, documentLines, emptied, keyOf, openedItem, readYaml, type Yaml } from "./yaml";
 
 /** Deep equality for parsed YAML. Key order does not matter; list order does. */
 export function yamlEqual(a: Yaml | undefined, b: Yaml | undefined): boolean {
@@ -42,6 +42,11 @@ export function writesKey(lines: readonly string[], at: number, start: number, l
   const lead = (at === start ? LEAD : /^ */).exec(lines[at])?.[0].length;
   return lead === level && keyOf(lines[at].slice(level)) === key;
 }
+/** `text` before line `at`, on a line of its own. */
+export function insertAt(lines: readonly string[], at: number, text: string, eol: string): string {
+  const prefix = lines.slice(0, at).join("");
+  return prefix + (prefix && !prefix.endsWith("\n") ? eol : "") + text + lines.slice(at).join("");
+}
 export interface Sort { property: string; direction: "ASC" | "DESC" }
 export function writeView(source: string, key: "order" | "sort" | "filters" | "columnSize" | "limit" | "name" | "rowHeight" | "type" | "markers", value: Yaml | Sort[] | undefined, viewIndex = 0): string {
   if (unchanged(source, key, value as Yaml, viewIndex)) return source;
@@ -58,11 +63,10 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   if (header !== null) {
     if (value === undefined) return source;
     if (viewIndex) throw Error("View does not exist");
-    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("");
-    const suffix = views < 0 ? "" : lines.slice(views + 1).join("");
     // The first view: a table named View, unless the key written is one of those two.
     const type = key === "type" ? block(4) : `    type: table${eol}`, name = key === "name" ? block(4) : `    name: View${eol}`;
-    return prefix + `${header}${eol}  - ${(type + name).slice(4)}` + (key === "type" || key === "name" ? "" : block(4)) + suffix;
+    const first = `${header}${eol}  - ${(type + name).slice(4)}` + (key === "type" || key === "name" ? "" : block(4));
+    return views < 0 ? insertAt(lines, documentLines(lines)[1], first, eol) : lines.slice(0, views).join("") + first + lines.slice(views + 1).join("");
   }
   let end = views + 1;
   while (end < lines.length && (!content(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;
@@ -123,7 +127,7 @@ export function writeFilters(source: string, value: Yaml, viewIndex?: number): s
 }
 /**
  * Replace (or, undefined, remove) a top-level block. A new `filters` goes
- * first, a new `properties` before `views` (or last).
+ * first, a new `properties` before `views` (or last), in the file's document.
  */
 export function writeTop(source: string, key: "filters" | "properties", value: Yaml | undefined): string {
   if (unchanged(source, key, value)) return source;
@@ -133,11 +137,11 @@ export function writeTop(source: string, key: "filters" | "properties", value: Y
   let block = value === undefined ? "" : yamlBlock(key, value, 0, eol);
   if (at < 0) {
     if (!block) return source;
-    if (key === "filters") return block + source;
-    const views = lines.findIndex(line => keyOf(line) === "views");
-    if (views < 0) return source + (source && !source.endsWith("\n") ? eol : "") + block;
-    const bom = lines[views].startsWith("\uFEFF") ? "\uFEFF" : "";
-    return lines.slice(0, views).join("") + bom + block + lines[views].slice(bom.length) + lines.slice(views + 1).join("");
+    const [top, bottom] = documentLines(lines), views = lines.findIndex(line => keyOf(line) === "views");
+    const to = key === "filters" ? top : views < 0 ? bottom : views;
+    // A byte order mark stays first.
+    if (!to && source.startsWith("\uFEFF")) return "\uFEFF" + block + source.slice(1);
+    return insertAt(lines, to, block, eol);
   }
   const scalars = blockLines(lines);
   let stop = at + 1, last = stop;
@@ -154,7 +158,7 @@ export function addView(source: string, name: string): string {
   const lines = source.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const at = lines.findIndex(line => keyOf(line) === "views");
   const item = (indent: number) => `${" ".repeat(indent)}- type: table${eol}${" ".repeat(indent + 2)}name: ${yamlString(name)}${eol}`;
-  if (at < 0) return source + (source && !source.endsWith("\n") ? eol : "") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2);
+  if (at < 0) return insertAt(lines, documentLines(lines)[1], `views:${eol}  - type: table${eol}    name: View${eol}` + item(2), eol);
   const header = emptied(lines[at]);
   if (header !== null) return lines.slice(0,at).join("") + `${header}${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
   let end = at + 1;
