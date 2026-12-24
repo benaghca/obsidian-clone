@@ -17,6 +17,8 @@
 //     scrolled out of what is drawn. A picture tab went on showing a picture that had changed or gone on disk.
 // And from review r1: a menu paste whose clipboard answers after its cell was left; a drag over a cell's text, and the
 // table's "Edit this block" on hover; a nested callout's fold when the text above it changes; one recording embedded twice.
+// From review r2: a clipboard that answers after the selection moved within its cell; a long table's menu, which waited for
+// the whole table to be drawn again; a playing recording whose embed is fenced out.
 import { withBrowser, sleep } from './browser.mjs';
 
 await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, check }) => {
@@ -134,7 +136,7 @@ await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, 
     console.warn = (...args) => { __warned.push(args.map(String).join(' ')); warn(...args); };
     navigator.clipboard.readText = () => new Promise((resolve) => { window.__answer = resolve; });
   });
-  for (const [where, leave] of [['another cell', () => point('td', '9')], ['the text under the table', () => at('Below', 2)]]) {
+  for (const [where, leave, typed] of [['another cell', () => point('td', '9'), ['| 9   |', '| 97   |']], ['the text under the table', () => at('Below', 2), ['Below', 'Be7low']]]) {
     await open(`TH/Late ${where}.md`, TABLE, 400);
     await double(await point('td', 'milk'));
     await click(await point('td', 'milk'), 'right');
@@ -147,9 +149,81 @@ await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, 
     check(asked && await doc() === TABLE && await run(() => !__warned.length), `a paste answered after a click in ${where} changes nothing (${JSON.stringify(await doc())}, ${await run(() => __warned.join())})`);
     await typeKeys('7');
     await sleep(100);
-    check(JSON.stringify((await doc()).replace('7', '')) === JSON.stringify(TABLE) || /\| (97|79) +\|/.test(await doc()), `and typing goes on in ${where} (${JSON.stringify(await doc())})`);
+    check(await doc() === TABLE.replace(...typed), `and typing goes on in ${where} (${JSON.stringify(await doc())})`);
   }
-  await run(() => { delete navigator.clipboard.readText; });
+  // The same, with another word of the cell selected meanwhile; and Cut's own way when the browser's cut is refused.
+  const OAT = TABLE.replace('| milk |', '| oat milk |');
+  await run(() => {
+    navigator.clipboard.writeText = () => new Promise((resolve) => { window.__answer = resolve; });
+    const exec = document.execCommand.bind(document);
+    document.execCommand = (name, ...rest) => name !== 'cut' && exec(name, ...rest);
+  });
+  for (const item of ['Paste as plain text', 'Cut']) {
+    await open(`TH/Late ${item}.md`, OAT, 400);
+    await double(await inText('td', 'oat milk', 1));
+    await click(await inText('td', 'oat milk', 1), 'right');
+    await sleep(100);
+    await choose(item);
+    await double(await inText('td', 'oat milk', 6));
+    const asked = await run(() => { const asked = !!window.__answer; __answer?.('late'); window.__answer = null; return asked; });
+    await sleep(200);
+    now = await editor();
+    check(asked && now.doc === OAT && now.doc.slice(now.from, now.to) === 'milk', `${item} answered after another word of the cell was selected changes neither (${JSON.stringify([now.doc, now.doc.slice(now.from, now.to)])})`);
+  }
+  await run(() => { delete navigator.clipboard.readText; delete navigator.clipboard.writeText; delete document.execCommand; });
+
+  // A long table's menu is on screen before the table is drawn again for the cell clicked.
+  const LONG = `Top\n\n| a | b | c | d | e | f |\n| --- | --- | --- | --- | --- | --- |\n${Array.from({ length: 300 }, (_, i) => `| row ${i} | **b** ${i} | [[Link ${i}]] | ${i} | \`x${i}\` | end ${i} |`).join('\n')}\n`;
+  await open('TH/Long.md', LONG, 1500);
+  await click(await at('Top', 1));
+  const menuOn = async (text) => {
+    await run(() => {
+      window.__menu = null;
+      document.addEventListener('contextmenu', () => {
+        const from = performance.now();
+        let drawn = 0;
+        const seen = new MutationObserver((records) => { drawn += records.length; });
+        seen.observe(document.querySelector('.cm-table-widget table'), { childList: true, subtree: true });
+        requestAnimationFrame(() => { seen.disconnect(); window.__menu = { ms: Math.round(performance.now() - from), drawn, shown: !!document.querySelector('.menu .menu-item') }; });
+      }, { capture: true, once: true });
+    });
+    await click(await point('td', text), 'right');
+    await sleep(500);
+    return run(() => window.__menu);
+  };
+  let menu = await menuOn('row 3');
+  now = await editor();
+  check(menu.shown && !menu.drawn && now.cell === 'row 3', `the menu of a cell in a long table does not wait for the table (${JSON.stringify(menu)}, ${now.cell})`);
+  await press('Escape');
+  await typeKeys('x');
+  await sleep(100);
+  menu = await menuOn('end 5');
+  now = await editor();
+  check(menu.shown && !menu.drawn && now.cell === 'end 5' && /^\| r?o?w? ?x[row 3]* \|/m.test(now.doc), `nor that of another cell after typing in one (${JSON.stringify(menu)}, ${now.cell})`);
+  // The table is one tall block to CodeMirror: a caret in it must scroll to its cell, not to the table's end.
+  await press('Escape');
+  const seen = () => run(() => { const c = document.querySelector('.cm-table-cell')?.getBoundingClientRect(); return !!c && c.top >= 0 && c.bottom <= innerHeight; });
+  const scrolls = [];
+  await click(await point('td', 'row 4'));
+  await sleep(250);
+  scrolls.push(['click', await seen()]);
+  for (const k of ['Tab', 'Enter', 'ArrowUp']) { await press(k); await sleep(250); scrolls.push([k, await seen()]); }
+  await typeKeys('q');
+  await chord('z');
+  await sleep(250);
+  scrolls.push(['undo', await seen()]);
+  for (let i = 0; i < 40; i++) { await press('Enter'); await sleep(30); }
+  await sleep(300);
+  scrolls.push(['40 rows down', await seen()]);
+  check(scrolls.every(([, ok]) => ok), `the cell being edited stays in view in a table taller than the window (${JSON.stringify(scrolls)})`);
+  await open('TH/Long 2.md', LONG, 1500);
+  // Chosen at once, it still acts on the cell.
+  await click(await point('td', 'end 9'));
+  const quick = await point('td', 'row 8');
+  for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...quick, button: 'right', clickCount: 1 });
+  await run(() => [...document.querySelectorAll('.menu .menu-item')].find((e) => e.textContent.startsWith('Select all'))?.click());
+  now = await editor();
+  check(now.doc.slice(now.from, now.to) === 'row 8', `and an item chosen at once acts on the cell (${JSON.stringify(now.doc.slice(now.from, now.to).slice(0, 40))})`);
 
   // A drag over part of a cell's text, with the button held.
   await open('TH/Drag.md', TABLE.replace('| milk |', '| oat milk |'), 400);
@@ -359,6 +433,10 @@ await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, 
   await run(() => ws.cycleTab(-1));
   await sleep(300);
   check(await run(() => document.querySelector('.media-view audio') === __player && __player.getBoundingClientRect().height > 0) && (await player()).at > behind.at, 'and is there, at its place, when its tab comes back');
+  await click(await run(() => { const r = __player.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }));
+  await sleep(300);
+  const sought = await player();
+  check(sought.playing && sought.at > 8, `a click on its timeline goes there, and it plays on (${JSON.stringify(sought)})`);
   await chord('w');
   await sleep(300);
   const closed = await player();
@@ -433,6 +511,49 @@ await withBrowser(async ({ run, send, open, click: clickAt, move, press, chord, 
   await drop('first');
   two = await both();
   check(!two.first.playing && two.count === 0, `and then the first stops with its own (${JSON.stringify(two)})`);
+
+  // Fenced out, its embed is one no more, though its text is all there: out of view or not.
+  const ONCE = `Top\n\n![[Talk.wav]]\n\n${'A line of notes.\n\n'.repeat(80)}End\n`;
+  const fence = () => run(() => { const at = ws.view.state.doc.toString().indexOf('![[Talk'); ws.view.dispatch({ changes: [{ from: at, insert: '```\n' }, { from: at + 13, insert: '\n```' }], userEvent: 'input' }); });
+  const played = () => run(() => ({ playing: !__first.paused, count: document.querySelectorAll('audio').length, drawn: document.querySelectorAll('.cm-content audio').length, again: document.querySelector('.cm-content audio')?.paused ?? null }));
+  for (const [where, needle] of [['out of view', 'End'], ['in view', 'Top']]) {
+    await open(`TH/Fenced ${where}.md`, ONCE, 800);
+    await click(await playButton('.cm-content audio'));
+    await sleep(300);
+    await run(() => { window.__first = document.querySelector('.cm-content audio'); });
+    await show(needle);
+    const before = await played();
+    await fence();
+    await sleep(500);
+    let after = await played();
+    check(before.playing && !after.playing && after.count === 0, `a recording whose embed is fenced ${where} stops (${JSON.stringify([before, after])})`);
+    await run(() => ws.view.focus());
+    await chord('z');
+    await show('Top');
+    after = await played();
+    check(await doc() === ONCE && !after.playing && after.count === 1 && after.drawn === 1 && after.again === true, `and the fence undone, it has its controls again, not playing (${JSON.stringify(after)})`);
+  }
+  await open('TH/Left.md', ONCE, 800);
+  await click(await playButton('.cm-content audio'));
+  await sleep(300);
+  await run(() => { window.__first = document.querySelector('.cm-content audio'); });
+  const here = await run(() => !__first.paused);
+  await show('End');
+  await run(() => ws.open('TH/Lecture.md'));
+  await sleep(500);
+  check(here && await run(() => __first.paused && document.querySelectorAll('audio').length === 0), 'one out of view stops when its note is left');
+  // In a callout and in a table it is an embed all the same.
+  for (const [name, text] of [['callout', '> [!note] Said\n> ![[Talk.wav]]'], ['table', '| said |\n| --- |\n| ![[Talk.wav]] |']]) {
+    await open(`TH/Said in a ${name}.md`, ONCE.replace('![[Talk.wav]]', text), 800);
+    await click(await playButton('.cm-content audio'));
+    await sleep(300);
+    await run(() => { window.__first = document.querySelector('.cm-content audio'); });
+    await show('End');
+    const off = await played();
+    await show('Top');
+    const back = await played();
+    check(off.playing && !off.drawn && back.playing && back.drawn === 1 && back.count === 1 && await run(() => document.querySelector('.cm-content audio') === __first), `one in a ${name} plays on out of view, and has its controls when back (${JSON.stringify([off, back])})`);
+  }
 
   await run(() => ws.open('TH/shot.png'));
   await sleep(300);

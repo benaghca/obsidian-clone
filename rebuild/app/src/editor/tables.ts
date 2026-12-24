@@ -177,7 +177,15 @@ const tableSync = new WeakMap<EditorView, Set<(u?: ViewUpdate) => void>>();
 const cellBounds = new WeakMap<Text, { from: number; to: number }>();
 const cellEditors = new WeakMap<EditorView, EditorView>();
 /** The editor of the table cell being edited in `view`: what cuts, copies and pastes there (a paste is escaped to stay in its cell). */
-export const cellEditor = (view: EditorView) => cellEditors.get(view) ?? null;
+export const cellEditor = (view: EditorView) => {
+  opening.get(view)?.();
+  return cellEditors.get(view) ?? null;
+};
+/** A right-clicked cell whose editor opens once its menu is on screen: opens it now. */
+const opening = new WeakMap<EditorView, () => void>();
+
+/** Runs `fn` once what is on screen now has been painted. */
+const afterPaint = (fn: () => void) => void requestAnimationFrame(() => setTimeout(fn));
 
 /** The keys a [[ menu on screen takes in a cell; the layout is read only for these (never while typing). */
 const MENU_KEYS = new Set(["Escape", "Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
@@ -294,7 +302,12 @@ export class TableWidget extends BlockWidget {
         if ((!at || at === document.body) && view.dom.isConnected && (!pane || pane.classList.contains("mod-active"))) view.focus();
       });
     };
+    /** A cell was right-clicked: the table is brought up to date once its menu is on screen (review r2). */
+    let waiting = false;
+    const openCell = () => { if (waiting) sync(); };
     const sync = () => {
+      waiting = false;
+      if (opening.get(view) === openCell) opening.delete(view);
       if (!dom.isConnected) return;
       if (foreign) {
         foreign = false;
@@ -416,7 +429,7 @@ export class TableWidget extends BlockWidget {
             }),
             // Ahead of the keymaps (clipboard's comes first and brings the default one's ArrowUp and
             // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
-            Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(sync); }, keydown(e, cellView) {
+            Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(() => { if (!waiting) sync(); }); }, keydown(e, cellView) {
               e.stopPropagation();
               // A [[ menu on screen has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
               // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
@@ -561,7 +574,7 @@ export class TableWidget extends BlockWidget {
       }
       if (!pending) {
         pending = true;
-        queueMicrotask(() => { pending = false; sync(); });
+        queueMicrotask(() => { pending = false; if (!waiting) sync(); });
       }
     };
     const listeners = tableSync.get(view) ?? new Set<(u?: ViewUpdate) => void>();
@@ -573,6 +586,8 @@ export class TableWidget extends BlockWidget {
     dom.addEventListener("mousedown", (e) => { pressed = e.button === 2; }, true);
     dom.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || isLinkEvent(e) || view.state.readOnly || view.state.facet(readingMode)) return;
+      // A player's controls are its own: the press opened the cell, and a recording in a table could not be played (review r2).
+      if ((e.target as Element).closest("audio, video")) return;
       if (inner?.dom.contains(e.target as Node)) { e.stopPropagation(); return; }
       e.preventDefault();
       e.stopPropagation();
@@ -631,9 +646,17 @@ export class TableWidget extends BlockWidget {
         // As in the note's own text: the caret goes where the press was, unless that is in the selection, which
         // stays, for Cut and Copy (S1208 TH: the press put the caret at the cell's start).
         const hit = inner && td === active ? inner.posAtCoords(at) : null;
-        const drawn = textPosAt(view, at.x, at.y);
-        if (!inner || td !== active) { dismissedAt = null; editAt(view, pos); sync(); }
-        if (inner && range && td === active) {
+        const drawn = keyboard ? null : textPosAt(view, at.x, at.y);
+        if (!inner || td !== active) {
+          // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
+          // when the menu is on screen, or something in the menu needs it (review r2).
+          dismissedAt = null;
+          if (td && drawn !== null) pos = Math.max(pos, Math.min(drawn, start() + Number(td.dataset.end)));
+          waiting = true;
+          opening.set(view, openCell);
+          editAt(view, pos);
+          afterPaint(openCell);
+        } else if (range) {
           const s = inner.state.selection.main;
           const to = keyboard ? null : hit ?? (drawn === null ? null : Math.max(0, Math.min(drawn - range.from, inner.state.doc.length)));
           if (to !== null && (to < s.from || to > s.to)) inner.dispatch({ selection: { anchor: to } });
@@ -1092,6 +1115,22 @@ const belowTable = EditorState.transactionFilter.of((tr) => {
   return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table" };
 });
 
+/**
+ * A caret in a drawn table scrolls to its cell. To CodeMirror the table is one block, and in one taller than the window
+ * each click, Tab, arrow and undo took the note to the table's end (S1208 TH review r2). After find's own (findMarks.ts).
+ * Not in a canvas card: a card a few lines tall needs the room under the cell, for its [[ menu.
+ */
+const cellInView = Prec.low(EditorView.scrollHandler.of((view, range, { y }) => {
+  const found = tableAt(view.state, range.head);
+  if (!found?.top || view.state.field(tableSource, false) === found.from || view.dom.closest(".canvas-node")) return false;
+  const table = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-table-widget")].find((dom) => view.posAtDOM(dom) === found.from)?.querySelector("table");
+  // A row just added is not drawn yet: the last one is next to it.
+  const row = table && (table.rows[found.cell.row] ?? table.rows[table.rows.length - 1]);
+  const cell = row && (row.cells[found.cell.col] ?? row.cells[row.cells.length - 1]);
+  cell?.scrollIntoView({ block: y === "center" ? "center" : "nearest", inline: "nearest" });
+  return !!cell;
+}));
+
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */
 export const tableKeys = [
   tableSource,
@@ -1099,6 +1138,7 @@ export const tableKeys = [
   guardHistory,
   tableUpdates,
   belowTable,
+  cellInView,
   Prec.highest(keymap.of([
     { key: "Tab", run: inTable((v) => editTable(v, nextCell, true), "next") },
     { key: "Shift-Tab", run: inTable((v) => editTable(v, previousCell, true), "previous") },

@@ -208,13 +208,20 @@ export async function copyImage(img: HTMLImageElement) {
   if (png) await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
 }
 
+/** Whether `view` still has the text and the selection it has now: a clipboard that answers late must not replace what was selected since (S1208 TH review r2). */
+function untouched(view: EditorView): () => boolean {
+  const { doc, selection } = view.state;
+  return () => view.state.doc.eq(doc) && view.state.selection.eq(selection);
+}
+
 export async function copySelection(view: EditorView, cut: boolean) {
   view.focus();
   if (document.execCommand(cut ? "cut" : "copy")) return;
+  const same = untouched(view);
   const text = selectedText(view);
   if (!text) return;
   await navigator.clipboard.writeText(text);
-  if (cut) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
+  if (cut && same()) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
 }
 
 /** Clipboard images the paste event didn't carry, saved as attachments. */
@@ -246,6 +253,7 @@ export async function paste(view: EditorView, plain: boolean) {
   if (view.state.readOnly) return;
   view.focus();
   if (!plain && document.execCommand("paste")) return;
+  const same = untouched(view);
   try {
     if (!plain && await pasteImages(view)) return;
     if (!plain && navigator.clipboard.read) {
@@ -254,7 +262,7 @@ export async function paste(view: EditorView, plain: boolean) {
       if (item) {
         const html = await (await item.getType("text/html")).text();
         const text = item.types.includes("text/plain") ? await (await item.getType("text/plain")).text() : "";
-        if (insertRich(view, html, text)) return;
+        if (!same() || insertRich(view, html, text)) return;
       }
     }
     let text = "";
@@ -265,6 +273,7 @@ export async function paste(view: EditorView, plain: boolean) {
       if (!plain) await pasteNativeImage(view);
       return;
     }
+    if (!same()) return;
     if (!text) {
       if (!plain) await pasteNativeImage(view);
       return;

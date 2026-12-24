@@ -15,7 +15,7 @@
 
 import { EditorSelection, type EditorState, MapMode, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
 import { type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
-import { DocInput } from "@codemirror/language";
+import { DocInput, syntaxTree } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
 import { markdownDest } from "../links/internal";
@@ -24,7 +24,7 @@ import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
-import { splitFrontmatter } from "./frontmatter";
+import { frontmatterField, splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost, type EmbedHost } from "./host";
 import { codeFenceMask, headingLabel, headingTarget } from "./headings";
 import { zoomImage } from "./imageZoom";
@@ -165,7 +165,16 @@ class Players {
   readonly slots = new Set<Slot>();
   readonly playing = new Map<Player, Playing>();
   constructor(readonly view: EditorView) {}
-  private there = (p: Playing) => p.at >= 0 && this.view.state.sliceDoc(p.at, p.at + p.source.length) === p.source;
+  /** Whether its embed is still in the note, drawn or not: the same text in a code fence, say, is none (review r2). */
+  private there(p: Playing) {
+    const { state } = this.view, to = p.at + p.source.length;
+    if (p.at < 0 || state.sliceDoc(p.at, to) !== p.source || p.at < (state.field(frontmatterField, false)?.end ?? 0)) return false;
+    const tree = syntaxTree(state);
+    // Not parsed that far yet: asked again when it is.
+    let found = tree.length < to;
+    tree.iterate({ from: p.at, to, enter: (n) => { if ((n.name === "WikiLink" || n.name === "Image") && embedFrom(n) === p.at) found = true; } });
+    return found;
+  }
   private spanOf = (slot: Slot) => sourceSpan(this.view, slot.dom, slot.length);
   add(slot: Slot) {
     this.slots.add(slot);
@@ -218,7 +227,7 @@ class Players {
     }
   }
   update(u: ViewUpdate) {
-    if (!u.docChanged) return;
+    if (!u.docChanged && syntaxTree(u.startState) === syntaxTree(u.state)) return;
     for (const [player, p] of [...this.playing]) {
       p.at = p.at < 0 ? -1 : u.changes.mapPos(p.at, 1, MapMode.TrackAfter) ?? -1;
       if (!player.slot && !this.there(p)) this.end(player);

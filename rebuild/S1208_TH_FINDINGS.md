@@ -80,6 +80,9 @@ Was: nothing happened until you clicked elsewhere. Chromium keeps keys pressed i
 14. **A click on text in a callout** put the caret at the start of the line, and in a nested callout on the wrong line. Now it lands on the character clicked. (Obsidian selects the whole callout.)
 15. **A picture's tab** went on showing the old picture after it changed or was deleted on disk. Now it is read again, or says it is gone.
 
+16. **A long table jumped to its end** (found in review r2). In a table taller than the window, a click in a cell, Tab, Enter, an arrow or an undo scrolled the note to the table's last row: 8208 px in a 300-row table. Now the cell is kept in view. (`tables.ts`, `cellInView`; not in canvas cards, see D)
+17. **A recording in a table could not be played** (found in review r2). A press on its controls opened the cell, and in a narrow column the player was 32 px wide, with no play button. Now the controls take the press and the player is at least 300 px wide. (`tables.ts`, `blocks.css`)
+
 ## Logged, not fixed
 
 ### A. Data loss (TD's Reading view, TE's list keys): Enter edits a note in Reading view
@@ -94,13 +97,18 @@ Cause: `continueList` in `editor/config.ts` calls CodeMirror's `insertNewlineCon
 A card with `![[diagram-1.png|50]]` keeps the old name. A file card is updated. Not compared with Obsidian.
 
 ### D. Rough spot: Tab in a very long table takes about 80 ms
-A 300-row, six-column table in the debug build: Tab 76–103 ms, typing in a cell at most 17 ms. The whole table is painted again whenever the active cell changes.
+A 300-row, six-column table in the debug build: Tab 76–103 ms, typing in a cell at most 17 ms. The whole table is painted again whenever the active cell changes. A right-click no longer waits for that (review r2). In a canvas card (TF), a table taller than its card still scrolls to the table's end, which leaves room for the `[[` menu under the cell.
 
 ### E. Rough spot: typing within half a second of a table command joins its undo step
 Add a column and type at once: one Ctrl+Z takes back both. Nothing is lost.
 
 ### F. Rough spot: a table stays painted as selected
 Steps, in the real app: a note with a table, Ctrl+A, click a table cell, Escape, click text outside the table. The caret is there and the note's selection is right, but the table is still painted as selected. cf9a999f does the same. Found during the review r1 re-check; cause not looked into.
+
+### G. Broken daily flow (TE): the menu's Paste does nothing with text from another program
+Steps, in the real app on Linux: copy text in another program, right-click in a note, Paste or Paste as plain text; or press Ctrl+Shift+V.
+
+Nothing is pasted, and nothing says why. Ctrl+V works, and so do all of these with text copied in Grove. WebKitGTK refuses `navigator.clipboard.readText` (NotAllowedError) for another program's text. It needs a read through Tauri. Not touched here because TE has paste; its branch edits `clipboard.ts` but does not fix this.
 
 ## Checked, the same as Obsidian
 
