@@ -113,6 +113,9 @@ Nothing is pasted, and nothing says why. Ctrl+V works, and so do all of these wi
 ### H. Rough spot (TE's autocomplete or TF's canvas): two `[[` lists in a canvas card
 Steps, in the real app: a text card with a table, open it, click a cell, type `[[`. The list shows twice: once in the card, cut off by its edge, and once beside it. cf9a999f does the same. Cause not looked into.
 
+### I. A test that fails now and then (TE's list keys): Enter with several carets
+`config.test.ts`, "Enter with several carets keeps a nonbreaking space at every one of them": 11 of 25 full vitest runs failed it on cf9a999f, 2 of 25 on this branch, which does not change `config.ts`. One caret's quote is not continued. It looks like a parse that has not reached the later caret in its time limit; not looked into, nor whether a person can meet it.
+
 ## Checked, the same as Obsidian
 
 - `` `a\|b` `` in a cell shows its backslash in Live Preview.

@@ -273,7 +273,7 @@ export class TableWidget extends BlockWidget {
       const text = lines[n].trimEnd();
       const offset = lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0);
       const end = sourceSpan(view, dom, offset + text.length)?.to;
-      return end === undefined || view.state.sliceDoc(end - text.length, end) !== text ? null : { text, offset, from: end - text.length, to: end };
+      return end === undefined || view.state.sliceDoc(end - text.length, end) !== text ? null : { offset, from: end - text.length, to: end };
     };
     /**
      * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
@@ -722,7 +722,14 @@ export class TableWidget extends BlockWidget {
       e.preventDefault();
       e.stopPropagation();
       const td = (e.target as Element).closest<HTMLTableCellElement>("[data-offset]");
-      let pos = td ? cellPos(td) : start();
+      const row = td ? (td.parentElement as HTMLTableRowElement).rowIndex : 0;
+      // Whose text the table is comes first: an embed's offsets can be past this note's end (review r6). In a callout the
+      // row is found in the quoted lines: the table's own offsets ended in the title (review r5). Another file's table is
+      // not text to edit here: the embed is.
+      const own = !td || direct();
+      const quoted = own ? null : quotedRow(row);
+      const base = own ? start() : quoted ? quoted.from - quoted.offset : null;
+      let pos = td && base !== null ? base + cellOffset(td) : start();
       let at = { x: e.clientX, y: e.clientY };
       // The Menu key and Shift+F10 come with no press; WebKitGTK gives them the right button all the same.
       const keyboard = !pressed;
@@ -736,25 +743,15 @@ export class TableWidget extends BlockWidget {
           // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
           // when the menu is on screen, or something in the menu needs it (review r2).
           dismissedAt = null;
-          const row = td ? (td.parentElement as HTMLTableRowElement).rowIndex : 0;
-          const missing = td && row && missingCell(widget.text.split("\n")[row + 1], td.cellIndex) ? { row, col: td.cellIndex } : null;
-          let from = view.state.doc.lineAt(pos).from;
-          let end = td && start() + (painted?.home?.at(Number(td.dataset.end)) ?? 0);
-          if (td && !direct()) {
-            // In a callout the row is found in the quoted lines: the table's own offsets ended in the title (review r5).
-            // Another file's table is not text to edit here: the embed is.
-            const quoted = quotedRow(row);
-            const base = quoted ? quoted.from - quoted.offset : 0;
-            if (quoted) from = quoted.from;
-            pos = quoted ? base + cellOffset(td) : start();
-            end = quoted && base + Number(td.dataset.end);
-            lacking = quoted && missing;
-          } else lacking = missing;
+          const missing = td && base !== null && row && missingCell(widget.text.split("\n")[row + 1], td.cellIndex) ? { row, col: td.cellIndex } : null;
+          // A callout shows its source from here on: only the note's own table has a cell to open.
+          lacking = quoted ? null : missing;
           // The menu's items go by the note's text: said before they are made.
-          if (lacking) lackedCell.set(view.state.doc, { from, at: pos, cell: lacking });
+          if (missing) lackedCell.set(view.state.doc, { from: quoted ? quoted.from : view.state.doc.lineAt(pos).from, at: pos, cell: missing });
           else {
             lackedCell.delete(view.state.doc);
-            if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, end));
+            const end = td && base !== null ? painted?.home?.at(Number(td.dataset.end)) : null;
+            if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, base! + end));
           }
           waiting = true;
           revoked = !!inner;

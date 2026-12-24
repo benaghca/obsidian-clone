@@ -29,7 +29,7 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 16 | A long table keeps the cell in view instead of jumping to its end (review r2) | `editor/tables.ts` (`cellInView`) |
 | 17 | A recording in a table can be played (review r2) | `editor/tables.ts`, `styles/blocks.css` |
 
-Net source change, reviews r1 to r5 included: +676 −198 in 16 files (+478), comments included; about 33 of the added lines are TD's hunks. Tests add +836 −2: 785 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, reviews r1 to r6 included: +673 −198 in 16 files (+475), comments included; about 33 of the added lines are TD's hunks. Tests add +851 −2: 800 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -50,7 +50,7 @@ Net source change, reviews r1 to r5 included: +676 −198 in 16 files (+478), co
 
 `format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 142 checks now; the 25 of review r4 were run on 52521456 and the 21 of review r5 on 535b0431 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 144 checks now; the 25 of review r4 were run on 52521456 the 21 of review r5 on 535b0431, and the 2 of review r6 on 4815a136 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
 | Commit | Pass | Fail | What fails there that the next commit fixed |
 |---|---|---|---|
@@ -69,7 +69,8 @@ The real Tauri debug build in the private headless sway, by the revision last ch
 
 | Revision | Checked |
 |---|---|
-| Now (r5) | Paste as plain text in a callout's table, in a cell its row is too short for, with and without a closing pipe, and one undo |
+| Now (r6) | The menu of a table embedded at the end of a short note, and Paste as plain text there |
+| r5 | Paste as plain text in a callout's table, in a cell its row is too short for, with and without a closing pipe, and one undo |
 | r4 | The menu of a cell its row is too short for, with and without a closing pipe: opening it, Paste, one undo, typing, leaving. A held Cut and paste answered after another cell was right-clicked |
 | r3 | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
 | r3, before the last speed-up (`eq` in `render.ts`) | Tables in canvas cards: in a 96 px card the `[[` menu shows under the cell; in a taller one a click and typing keep the cell in view, and Tab goes to the table's end (finding D) |
@@ -206,11 +207,38 @@ In Chromium, 13,233 changes were made to the tables before the menu's first fram
 | 535b0431 | 133 | 9 |
 | Now | 142 | 0 |
 
-- The nine: Paste in a missing cell (no closing pipe, a closing pipe, lines and pipes pasted, two cells short, a nested callout), in an empty cell and in a cell with text; the caret's place for an embedded table, and Paste there. Each compares the whole note.
+- The nine: Paste in a missing cell (no closing pipe, a closing pipe, lines and pipes pasted, two cells short, a nested callout), in an empty cell and in a cell with text; the caret's place for an embedded table, and Paste there. Each compares the whole note (for the embedded table since review r6).
 - The other twelve pass on 535b0431 too: that the right-click alone changes nothing, and that one undo takes the paste back, wherever it went.
 - The nit's check passes there as well: it guards against a redraw that is not there.
 
 `npm run audit:offline` passes. The full `npm test` chain: 134 of 139 parts pass, vitest 2393/2393. The five failures are those of review r4: four known on main, and `test-canvas-cards`, which fails now and then on main too.
+
+## Review r6 fixes
+
+**1. A right-click in an embedded table could throw.** Review r5 asked the note for the line at the cell's place before it knew whose text the table was. An embed's table can be longer than the note it is in: with only `Above` and the embed, that was position 52 of 24, a RangeError, and no menu at all.
+- Whose text it is now comes first (the `contextmenu` handler in `editor/tables.ts`), and every position is worked out from the answer: the note's own table, a row of a callout, or, for another file's table, the embed's place and nothing else. The line is asked for only in the note's own table.
+- **The other lookups in `tables.ts`, read through for the same fault.** None can throw so. They run only with a cell open, which only the note's own table has; or compare a slice, which stops at the note's end; or use a place `sourceSpan` or the syntax tree gave.
+- Two uses of the table's own offsets in the same handler were wrong without throwing, and go with this: Reading view gave the menu such a place, and a callout's missing cell was kept as if the note's own table had it.
+
+**2. The embedded paste check (nit)** compares the whole note, `ZZ` right before the embed, and the other file.
+
+**Tests.** 2 new checks, 144 in all. `tsc` is clean.
+
+| Version | Pass | Fail |
+|---|---|---|
+| 4815a136 | 142 | 2 |
+| Now | 144 | 0 |
+
+The two: the menu opens in the short note with no page error and the caret at the embed, and Paste goes right before the embed with the other file as it was. The stricter comparison of the nit passes on 4815a136 too. The Reading view place has no check of its own.
+
+`npm run audit:offline` passes. The full `npm test` chain: 134 of 139 parts pass. Four failures are those known on main; `test-canvas-cards` passed this time. The fifth was vitest, 2391/2393: two speed limits missed by about 2 ms (sorting 10,000 rows, parsing a 5,000-element drawing). So vitest was run 25 times here and 25 times on main:
+
+| | All 2393 pass | Fail in the other runs |
+|---|---|---|
+| This branch | 20 of 25 | "Enter with several carets" (2), "is quick on a long note" (3) |
+| cf9a999f | 10 of 25 | the same two, and other speed limits |
+
+The runs on main came first and may have met a busier machine, so this says only that these failures are not this branch's. The first is finding I.
 
 ## Merging
 

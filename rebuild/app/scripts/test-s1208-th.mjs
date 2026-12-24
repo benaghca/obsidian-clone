@@ -296,7 +296,22 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   await choose('Paste as plain text');
   await sleep(200);
   const other = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
-  check((await doc()).endsWith(HOST.slice(HOST.indexOf('\n\n| a'))) && other === '| a | b | c |\n| --- | --- | --- |\n| one | two\n', `and Paste there changes no table, here or in that file (${JSON.stringify([await doc(), other])})`);
+  check(await doc() === HOST.replace('![[', 'ZZ![[') && other === '| a | b | c |\n| --- | --- | --- |\n| one | two\n', `and Paste there goes right before the embed, no table changed here or in that file (${JSON.stringify([await doc(), other])})`);
+  await press('Escape');
+  // The embed ends a note shorter than the other file's table: the cell's place in that file is past this note's end.
+  const TINY = 'Above\n\n![[Other table]]\n';
+  await open('TH/Ends in an embed.md', TINY, 800);
+  await click(await at('Above', 2));
+  await run(() => { window.__thrown = []; window.addEventListener('error', (e) => __thrown.push(e.message)); });
+  await click(await cellPoint(1, 2), 'right');
+  await sleep(150);
+  now = await editor();
+  const shown = await run(() => ({ menu: !!document.querySelector('.menu .menu-item'), thrown: window.__thrown }));
+  check(shown.menu && !shown.thrown?.length && now.doc === TINY && now.from === TINY.indexOf('![[') && now.to === now.from, `a right-click in a table embedded at the end of a short note opens the menu, its place at the embed (${JSON.stringify([shown, now.from, now.to])})`);
+  await choose('Paste as plain text');
+  await sleep(200);
+  const still = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
+  check(await doc() === TINY.replace('![[', 'ZZ![[') && still === '| a | b | c |\n| --- | --- | --- |\n| one | two\n', `and Paste goes right before the embed, that file as it was (${JSON.stringify([await doc(), still])})`);
   await press('Escape');
   await open('TH/Short column.md', 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two\n| x | y | z |\n', 400);
   await click(await run(() => { const r = document.querySelectorAll('.cm-table-widget tr')[1].lastElementChild.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }), 'right');
