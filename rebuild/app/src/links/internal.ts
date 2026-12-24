@@ -43,6 +43,7 @@ function linkPath(target: string, from: string | null, notes: NoteLike[], format
 /** A link `rewriteLinks` writes: its target as written (a Markdown one encoded, with any #fragment) and the path it is for. */
 export interface WrittenLink {
   wiki: boolean;
+  embed: boolean;
   target: string;
   to: string;
 }
@@ -262,13 +263,13 @@ const WIKILINK = /(!?)\[\[([^\]|#\n]*?)(#[^\]|\n]*?)?(\\?\|[^\]\n]*)?\]\]/g;
 const MDLINK = /\]\((?:<([^<>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/g;
 /** A path as written inside `<angle brackets>`: only what would end them, or read as an escape, is encoded. */
 const angleDest = (path: string) => path.replace(/%(?=[0-9a-f]{2})/gi, "%25").replace(/</g, "%3C").replace(/>/g, "%3E");
-/** Whether the "]" at `close` ends the text of a Markdown link: its "[" is there, and is not a wikilink's. */
-function linkText(line: string, close: number): boolean {
+/** What the "]" at `close` ends the text of: a Markdown link, or an embed ("!["). Null: its "[" is not there, or is a wikilink's. */
+function linkText(line: string, close: number): "link" | "embed" | null {
   for (let i = close - 1, depth = 0; i >= 0; i--) {
     if (line[i] === "]") depth++;
-    else if (line[i] === "[" && depth-- === 0) return line[i - 1] !== "[" && (line[i + 1] !== "[" || line[i + 2] === "!");
+    else if (line[i] === "[" && depth-- === 0) return line[i - 1] === "[" || (line[i + 1] === "[" && line[i + 2] !== "!") ? null : line[i - 1] === "!" ? "embed" : "link";
   }
-  return false;
+  return null;
 }
 /** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the quote or list item it is in. */
 const FENCE = /^(`{3,}|~{3,})(.*)$/;
@@ -396,8 +397,9 @@ function notesIn(files: NoteLike[]): NoteLike[] {
   if (!notes) noteLists.set(files, (notes = files.filter((n) => isNoteFile(n.path))));
   return notes;
 }
-/** The file a link opens: a note if there is one, else any file (Workspace.resolve). */
-export const opens = (target: string, from: string, files: NoteLike[]) => resolveLink(target, from, notesIn(files)) ?? resolveLink(target, from, files);
+/** The file a link opens: a note if there is one, else any file (Workspace.resolve). An embed shows any file (editorHost.ts). */
+export const opens = (target: string, from: string, files: NoteLike[], embed: boolean) =>
+  (embed ? null : resolveLink(target, from, notesIn(files))) ?? resolveLink(target, from, files);
 
 /**
  * Rewrite the links in `text` (the note at `from`) that point at `oldPath`
@@ -414,9 +416,10 @@ export const opens = (target: string, from: string, files: NoteLike[]) => resolv
  * a link takes the earliest move it resolves to (in that move's group), and
  * the rewritten link is then offered to the later moves, which may move it
  * again. Each of those steps counts as a changed link, as each pass did.
- * `fromAfter` is where `from` is after the move. With `keep`, a link that no
- * move takes is rewritten too when it would open another file, or none, now,
- * and one a move takes is written another way when that one would.
+ * `fromAfter` is where `from` is after the move. With `keep`, a link only
+ * takes the move of the file it opens, a link that no move takes is rewritten
+ * too when it would open another file, or none, now, and one a move takes is
+ * written another way when that one would.
  */
 export function rewriteLinks(
   text: string,
@@ -445,29 +448,26 @@ export function rewriteLinks(
     fromAfter = to ?? (from === oldPath ? newPath : from);
   }
   const indexed = groups.map((g) => ({ ...g, index: indexNotes(g.before) }));
-  /** The first move after `after` (in order) that `target` resolves to: the new link path, or null. */
-  const next = (target: string, after: number): { path: string; order: number; to: string } | null => {
+  /** The first move after `after` (in order) that `target` resolves to, of the file now at `only` if given: the new link path, or null. */
+  const next = (target: string, after: number, only?: string | null): { path: string; order: number; to: string } | null => {
     let best: { to: string; order: number; after: NoteLike[] } | null = null;
     for (const g of indexed) {
       const hit = resolveIndexed(g.index, target, from);
       const m = hit === null ? undefined : g.moved.get(hit);
-      if (m && m.order > after && (!best || m.order < best.order)) best = { ...m, after: g.after };
+      if (m && m.order > after && (only === undefined || m.to === only) && (!best || m.order < best.order)) best = { ...m, after: g.after };
     }
     return best && { path: linkPath(best.to, fromAfter, best.after, style.format), order: best.order, to: best.to };
   };
+  /** Where the file that the link `was` opened before the move is now. Undefined without `keep`, null when it opened none. */
+  const fileOf = (was: string, embed: boolean) => keep && (keep.at.get(opens(was, from, keep.before, embed) ?? "") ?? null);
   /**
-   * The file the link `was` (as written before the move) must open now, and a path for it when `now`, what the moves made
-   * of it, does not: in the style asked for if that one opens it, else its whole path, or from the note's own folder.
-   * `moved` is the file the moves took it to. Null when nothing says which file it is.
+   * `to` is the file a link must open now. With a path for it when `now`, what the moves made of the link, opens another:
+   * in the style asked for if that one opens it, else its whole path, or from the note's own folder.
    */
-  const settle = (was: string, now: string, moved: string, spell: (path: string) => string): { to: string; path?: string } | null => {
-    if (!keep) return null;
+  const settle = (to: string | null | undefined, now: string, embed: boolean, spell: (path: string) => string): { to: string; path?: string } | null => {
+    if (!keep || !to) return null;
     const { after } = keep;
-    // A name that a note and an image both answer may go to either; a link a later move took on from there may not.
-    const taken = moved && indexed.some((g) => g.moved.get(resolveIndexed(g.index, was, from) ?? "")?.to === moved);
-    const to = taken ? moved : keep.at.get(opens(was, from, keep.before) ?? "");
-    if (!to) return null;
-    const lands = (target: string) => opens(target, fromAfter, after) === to;
+    const lands = (target: string) => opens(target, fromAfter, after, embed) === to;
     if (lands(now)) return { to };
     const near = relativePath(parentDir(fromAfter), to);
     const own = near.startsWith("../") ? near : `./${near}`;
@@ -489,30 +489,31 @@ export function rewriteLinks(
     const edits: { at: number; end: number; text: string; steps: number }[] = [];
     for (const m of masked.matchAll(WIKILINK)) {
       let target = line.slice(m.index! + m[1].length + 2, m.index! + m[1].length + 2 + m[2].length);
-      const was = target;
+      const embed = m[1] === "!", file = fileOf(target, embed);
       let steps = 0;
       let dest = "";
       for (let order = -1; target.trim(); steps++) {
         if (steps && /[\]|#\n]/.test(target)) break; // the next pass would read a different link
-        const to = next(target, order);
+        const to = next(target, order, steps ? undefined : file);
         if (!to) break;
         target = stripMd(to.path);
         order = to.order;
         dest = to.to;
       }
-      const settled = settle(was, target, dest, stripMd);
+      const settled = settle(file, target, embed, stripMd);
       if (settled) dest = settled.to;
       if (settled?.path !== undefined) {
         target = stripMd(settled.path);
         steps ||= 1;
       }
       if (!steps) continue;
-      written?.({ wiki: true, target, to: dest });
+      written?.({ wiki: true, embed, target, to: dest });
       const rest = line.slice(m.index! + m[1].length + 2 + m[2].length, m.index! + m[0].length);
       edits.push({ at: m.index!, end: m.index! + m[0].length, text: `${m[1]}[[${target}${rest}`, steps });
     }
     for (const m of masked.matchAll(MDLINK)) {
-      if (!linkText(masked, m.index!)) continue;
+      const text = linkText(masked, m.index!);
+      if (!text) continue;
       const angle = m[1] !== undefined;
       const start = m.index! + (angle ? 3 : 2);
       const end = start + (m[1] ?? m[2]).length;
@@ -526,22 +527,22 @@ export function rewriteLinks(
         dest = spell(path) + (hash < 0 ? "" : dest.slice(hash));
       };
       const bare = () => dest.split("#", 1)[0];
-      const was = bare();
+      const embed = text === "embed", file = fileOf(bare(), embed);
       for (let order = -1; ; steps++) {
-        const to = next(bare(), order);
+        const to = next(bare(), order, steps ? undefined : file);
         if (!to) break;
         point(to.path);
         moved = to.to;
         order = to.order;
       }
-      const settled = settle(was, bare(), moved, spell);
+      const settled = settle(file, bare(), embed, spell);
       if (settled) moved = settled.to;
       if (settled?.path !== undefined) {
         point(settled.path);
         steps ||= 1;
       }
       if (!steps) continue;
-      written?.({ wiki: false, target: dest, to: moved });
+      written?.({ wiki: false, embed, target: dest, to: moved });
       edits.push({ at: start, end, text: dest, steps });
     }
     if (!edits.length) continue;

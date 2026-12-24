@@ -101,6 +101,8 @@ const KEY_LINE = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#\-?:,[\]{}&*!|>'"%@`][
 const ITEM_LINE = /^([ \t]*)-(?:[ \t]+(.*?))?[ \t]*$/;
 /** A number every YAML reader reads the same way and a number field writes back as written. */
 const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+/** Zeros an exponent may add to a number written out. */
+const MAX_EXPONENT = 20;
 /** Anything else YAML may read as a number (`012`, `1e3`, `.5`, `0x1F`, `+1`, `1_000`, `.inf`, `1:30`): read-only. */
 const NUMBERISH = /^[-+]?(?:(?:\.\d+|\d[\d_]*(?:\.[\d_]*)?)(?:e[-+]?\d+)?|0[xob][\da-f_]+|\.(?:inf|nan)|\d[\d_]*(?::[0-5]?\d)+(?:\.[\d_]*)?)$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -108,13 +110,19 @@ const DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
 
 /**
  * A number as a number field takes it (`1e5`, `.5`, `007`), as one every YAML reader reads the same way: `100000`, `0.5`,
- * `7`. Null for one that has no such form (`1e300`). Obsidian writes them this way too.
+ * `7`. Null for one that has no such form (`1e300`). Obsidian writes them this way too. Every digit is kept: through a
+ * JavaScript number `9007199254740993e0` would lose its last one, and `1e-400` would be 0 (S1208 TI review r2).
  */
 export function numberText(typed: string): string | null {
   const text = typed.trim();
   if (!text || NUMBER.test(text)) return text;
-  const n = String(Number(text));
-  return NUMBER.test(n) ? n : null;
+  const [, sign, whole = "", part = "", exp = "0"] = /^([-+]?)(\d*)(?:\.(\d*))?(?:e([-+]?\d+))?$/i.exec(text) ?? [];
+  if (!(whole + part) || Math.abs(Number(exp)) > MAX_EXPONENT) return null;
+  const digits = whole + part, point = whole.length + Number(exp);
+  const before = digits.slice(0, Math.max(point, 0)).padEnd(point, "0").replace(/^0+(?=\d)/, "") || "0";
+  const after = (point < 0 ? "0".repeat(-point) + digits : digits.slice(point)).replace(/0+$/, "");
+  const n = before + (after && `.${after}`);
+  return sign === "-" && n !== "0" ? `-${n}` : n;
 }
 
 type Scalar = { kind: "string" | "number" | "bool" | "null" | "date" | "datetime"; text: string };

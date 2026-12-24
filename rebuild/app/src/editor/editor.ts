@@ -160,7 +160,9 @@ export const literalSearch = EditorState.transactionExtender.of((tr) => {
     : selected.includes("\n") && selected.replace(/\n/g, "\\n") === search ? selected : null;
   const next = new SearchQuery({ search, replace, caseSensitive, wholeWord, test, literal: true });
   if (lines !== null) {
-    // What its cursor looks for. CodeMirror fills it from `search`, which has to be what the field shows.
+    // What its cursor looks for. CodeMirror fills it from `search`, which has to be what the field shows. `unquoted` is
+    // internal to @codemirror/search (6.7.2): when that is updated, "replacing a selection of several lines" in
+    // search.test.ts and the two-line replace in scripts/test-s1208-ti.mjs tell whether it still works this way.
     (next as unknown as { unquoted: string }).unquoted = lines;
     pickedLines.set(next, lines);
   }

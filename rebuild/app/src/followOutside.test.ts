@@ -25,7 +25,10 @@ let emit: (change: { kind: "create" | "modify" | "remove" | "rename"; paths: str
 /** Set: file list reads wait here, each with the disk as it was when it started. */
 let reads: (() => void)[] | null;
 
-const listed = (): FileEntry[] => [...disk.keys()].sort().map((path) => ({ path, name: path, is_dir: false, mtime_ms: 1, ctime_ms: 1, size: 0 }));
+const listed = (): FileEntry[] => {
+  const folders = new Set([...disk.keys()].filter((path) => path.includes("/")).map((path) => path.replace(/\/[^/]*$/, "")));
+  return [...folders, ...disk.keys()].sort().map((path) => ({ path, name: path, is_dir: folders.has(path), mtime_ms: 1, ctime_ms: 1, size: 0 }));
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -179,6 +182,94 @@ test("a slow list read does not let the autosave write the old name, and one tha
   await settle(20_000);
   expect(tab.path).toBe("A.md");
   expect(disk.get("A.md")).toBe("one two");
+});
+
+/** List reads that wait as well, but show the disk as it is when they end. */
+function lateReads() {
+  const waiting: (() => void)[] = [];
+  vi.mocked(api.listFiles).mockImplementation(() => new Promise((resolve) => waiting.push(() => resolve(listed()))));
+  return waiting;
+}
+
+test("a second rename that comes while the list is read for the first is followed too (S1208 TI review r2)", async () => {
+  for (const inTime of [true, false]) {
+    const { tab, type, undoLast, move, text } = await opened("A.md", { "A.md": "one" });
+    const waiting = lateReads();
+    type(" two");
+    move("A.md", "B.md");
+    await settle(100);
+    expect(waiting).toHaveLength(1);
+    // Its event comes before the reply, or after it.
+    if (inTime) move("B.md", "C.md");
+    else {
+      disk.set("C.md", disk.get("B.md")!);
+      disk.delete("B.md");
+    }
+    waiting.shift()!(); // the disk has only C.md
+    await settle(50);
+    if (!inTime) emit({ kind: "rename", paths: ["B.md", "C.md"] });
+    await settle(3000);
+    expect(tab.path).toBe("A.md");
+    expect([...disk]).toEqual([["C.md", "one"]]); // the autosave's time came and went
+    waiting.shift()!();
+    await settle(3000);
+    expect(tab.path).toBe("C.md");
+    expect(text()).toBe("one two");
+    expect([...disk]).toEqual([["C.md", "one two"]]);
+    expect(undoLast()).toBe(true);
+    expect(text()).toBe("one");
+    expect(notice).not.toHaveBeenCalled();
+    disk = new Map();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+});
+
+test("a note renamed in a folder whose rename was followed already goes on from there (S1208 TI review r2)", async () => {
+  const { tab, type } = await opened("Box/A.md", { "Box/A.md": "one", "Box/Other.md": "x" });
+  type(" two");
+  disk = new Map([["Crate/B.md", "one"], ["Crate/Other.md", "x"]]);
+  emit({ kind: "rename", paths: ["Box", "Crate"] });
+  await settle(3000);
+  emit({ kind: "rename", paths: ["Crate/A.md", "Crate/B.md"] });
+  await settle(3000);
+  expect(tab.path).toBe("Crate/B.md");
+  expect([...disk]).toEqual([["Crate/B.md", "one two"], ["Crate/Other.md", "x"]]);
+});
+
+test("a note that is back under its old name and renamed again is followed from there (S1208 TI review r2)", async () => {
+  const { tab, type, move } = await opened("A.md", { "A.md": "one" });
+  move("A.md", "B.md");
+  disk.delete("B.md");
+  await settle(1000);
+  disk.set("A.md", "one");
+  move("A.md", "D.md");
+  await settle(1000);
+  expect(tab.path).toBe("D.md");
+  type(" two");
+  await settle(1000);
+  expect([...disk]).toEqual([["D.md", "one two"]]);
+});
+
+test("a renamed note that is nowhere is told as deleted: at once when that is known, else after a while (S1208 TI review r2)", async () => {
+  const { tab, type, move } = await opened("A.md", { "A.md": "one" });
+  move("A.md", "B.md");
+  disk.delete("B.md");
+  await settle(3000);
+  expect(notice).not.toHaveBeenCalled();
+  emit({ kind: "remove", paths: ["B.md"] });
+  await settle(100);
+  expect(notice).toHaveBeenCalledTimes(1);
+  type(" two"); // typing saves it again, at once
+  await settle(3000);
+  expect([...disk]).toEqual([["A.md", "one two"]]);
+  move("A.md", "B.md");
+  disk.delete("B.md");
+  await settle(20_000);
+  expect(notice).toHaveBeenCalledTimes(2);
+  type("!");
+  await settle(3000);
+  expect(tab.path).toBe("A.md");
+  expect([...disk]).toEqual([["A.md", "one two!"]]);
 });
 
 test("text changed elsewhere after a rename is taken once the rename is followed late", async () => {

@@ -272,7 +272,13 @@ test("each value a property shows is at its own scalar in the note, or nowhere (
 
 test("a number is written the way every YAML reader reads it, or not at all (S1208 TI)", () => {
   expect(["1e5", ".5", "007.50", "-0.25", "42", "", "1.20", "-1E3"].map(numberText)).toEqual(["100000", "0.5", "7.5", "-0.25", "42", "", "1.20", "-1000"]);
-  expect(["1e300", "1e-9", "x"].map(numberText)).toEqual([null, null, null]);
+  expect(["1e300", "x"].map(numberText)).toEqual([null, null]);
+});
+
+test("a number keeps every digit it was typed with, or is not written (S1208 TI review r2)", () => {
+  expect(["9007199254740993e0", "-0.1234567890123456789e2", "1.50e1", "1e-9", "1e21", "12345678901234567890.5e-3"].map(numberText))
+    .toEqual(["9007199254740993", "-12.34567890123456789", "15", "0.000000001", null, "12345678901234567.8905"]);
+  expect(["1e-400", "1e999999999", "-0e0", "000", "5.", ".", "e5", ""].map(numberText)).toEqual([null, null, "0", "0", "5", null, null, ""]);
 });
 
 test("a property moves with its own lines only, up, down and to the end (S1208 TI)", () => {

@@ -12,7 +12,7 @@ import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
 import type { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
-import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, opens, type WrittenLink, resolveLink, rewriteLinks } from "./internal";
+import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, opens, type WrittenLink, rewriteLinks } from "./internal";
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
 
@@ -61,7 +61,7 @@ type Misread = { to: string; target: string; lands: string | null };
  * S1208 TI): left on the old name, the link works again once the note is renamed back.
  */
 function misread(link: WrittenLink, from: string, files: NoteLike[]): Misread | null {
-  const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : (isNoteFile(link.to) ? opens : resolveLink)(link.target, from, files);
+  const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : opens(link.target, from, files, link.embed);
   return lands === link.to ? null : { to: link.to, target: link.target, lands };
 }
 

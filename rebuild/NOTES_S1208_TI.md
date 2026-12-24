@@ -62,6 +62,8 @@ These are the results for bf718846, before review r1. Its section below has the 
 
 - **A save can still make the old file again after a rename outside.** The watcher reports a rename 100 to 400 ms after it happens. A save in that time finds no file and writes one, and the tab stays on it. Seen in the real app by renaming a note every 150 ms while typing in it: no text was lost, but there were two files. A fix belongs in the save itself (`vaultWrite.ts` or Rust), outside this round.
 - **Saves wait at most 10 s for the file list after a rename outside.** After that the note is saved under its old name, so that a list that never comes cannot stop saving.
+- **Saves also wait at most 10 s for a renamed file that no file list shows** (review r2). If nothing says where it went, the note is then saved under its old name, or a notice says it was deleted.
+- An unsaved link in a note open in another window is not seen by a rename in this one.
 - Two open notes that swap names outside Grove keep their tabs on their paths.
 - With relative links on, a link typed anew (not repaired by a move) can still be written so that a note in the vault folder wins (`formatLink`, as before this round).
 - After a selection of several lines fills the find field, editing that field makes its `\n` two plain characters.
@@ -117,3 +119,38 @@ A debug binary built from this branch (`cargo build --offline`; the Rust is that
 | Select two lines, Ctrl+H, type `\nabla`, Replace all, Ctrl+Z | both places read `\nabla`; one undo restores the file |
 
 A slow or discarded file list could not be caused by hand. Only the unit and browser tests cover it.
+
+## Review r2 fixes
+
+Review: `REVIEW_TI_r2.md` (FAIL on b5a206a1).
+
+### What changed
+1. **Unsaved links in notes that do not move (blocker).** `relocateHeld` (`fileOps.ts`) adds every note open in the window to the notes it reads, both for the check before the move and for the update. The backend's index only knows saved text.
+2. **A plain link to a note became a link to an image (blocker).** `rewriteLinks` first finds the file the link opened, and only then lets a move of that file rewrite it. A plain link opens a note first, as `Workspace.resolve` does. An embed shows any file, as the editor does (`editorHost.ts`). Written links are checked the same way (`opens`, `misread`).
+3. **Renames split over two file lists.** When neither the old nor the new name of a renamed file is in the list, `followChanges` remembers how far it got (`adrift`) and holds saves until a later change places it, at most 10 s. A note deleted right after a rename is reported at once if the watcher says so, else after that time.
+4. **Numbers keep every digit.** `numberText` moves the decimal point in the text instead of going through a JavaScript number. An exponent above 20 either way is refused, and the field shows the old value.
+5. **Nit:** a comment at `literalSearch` names the CodeMirror version it depends on and the tests to run when that changes.
+
+### Existing tests changed
+- **`update.test.ts`, the embed that a note and an image both answer:** for one file order it expected the embed to be written as the path of the note, although it had shown the image. It now expects the image, and a count of 1 instead of 2 for another order.
+- **`frontmatter.test.ts`:** `1e-9` is now written as `0.000000001`. It was refused before.
+
+### Tests
+- `tsc` clean; vitest 2440 passed in 157 files; `test-s1208-ti.mjs` 71 checks pass; `audit:offline` passes.
+- **An earlier run of the same day failed twice:** a folder rename test, whose fake file list had no folders (fixed, together with a small flaw it pointed to), and the 25 ms limit in `drawing/scene.test.ts` (26.2 ms; not touched here, and it passed in the full rerun and alone).
+- **On b5a206a1, the same tests:** 8 unit tests fail, at least one for each of the four items. `renameUnsaved.test.ts` (new) goes through `renameFile` with an empty backend result, and checks the saved text and undo. `followOutside.test.ts` has a list read that shows the disk as it is when it ends.
+- **Passes there too:** the test for a note back under its old name and renamed again, which guards the new code, and all 71 browser checks. The browser script was not changed for r2 and proves nothing about it.
+- **Existing browser scripts near these changes:** the same 35 as for r1, all pass.
+- **Not run again:** the other 117 steps of the full suite. No Obsidian comparison was made for r2.
+
+### Re-check in the real app
+The binary from the r1 re-check (no Rust changed since) with this branch's r2 frontend, in the private sway, with real clicks, hover and typing, on a new small vault. b5a206a1 was not run there. One later change is not in it: a file renamed again from its old name, which only a unit test covers.
+
+| Step | Result |
+|---|---|
+| Type `[[Plan]] and [p](Plan.md#Top)` in a note that cannot be saved (read-only), rename folder `Z` to `A`, make it writable | `[[M/Plan]] and [p](M/Plan.md#Top)` in the editor, and on disk once saving worked; Ctrl+Z and Ctrl+Y as expected |
+| Rename `Move` to `New` with absolute links; `Img/Source` has `[[photo.png]]`, `[p](photo.png)` and `![[photo.png\|80]]`, next to `Img/photo.png` and `Note/photo.png.md` | both links open the note, and hovering the second shows its text; the embed shows the image |
+| Type `9007199254740993e0`, `1e-400`, `1e5` in a number property | `9007199254740993`; refused, with the old value back; `100000` |
+| `mv` the open note twice, 12 times over, 0.05 to 0.6 s apart, then type | the tab followed each time; one file, with the typing |
+
+Nothing shows whether any of those renames fell between two file lists. Only the unit tests are sure to cover that.

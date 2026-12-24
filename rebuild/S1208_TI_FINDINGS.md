@@ -15,7 +15,7 @@ No crash, and no text lost from a file. Findings 1 to 6 silently made links open
 
 **Obsidian:** "Updated 89 links in 18 files", to `[[Notes/Deep work]]`.
 
-**After:** links that would now open the renamed note are written as `[[Notes/Deep work]]`. Links that still open the right note are left alone, such as those in `Notes/`, where the note in the same folder wins. Attachments work the same way. A folder rename that only changes which of two equal notes comes first is covered too (review r1).
+**After:** links that would now open the renamed note are written as `[[Notes/Deep work]]`. Links that still open the right note are left alone, such as those in `Notes/`, where the note in the same folder wins. Attachments work the same way. A folder rename that only changes which of two equal notes comes first is covered too (review r1), and so are links not saved yet in open notes (review r2).
 
 ### 2. Moving a note breaks its own relative links (fixed)
 **Steps:** move `Work/Orion plan` to `Work/Q4`. It has `[relative](../Notes/Compost.md)` and `![pic](../Attachments/diagram-0.png)`.
@@ -52,7 +52,7 @@ A fence indented in a list item, or after `>`, was not seen as code, so `[[Orion
 **After:** the tab, unsaved text, undo, recent files and bookmarks follow the file. Also tested with a rename in the middle of typing, a move to another folder, a renamed parent folder, and several renames in a row (review r1). A save within about 0.4 s of the rename, before Grove hears of it, can still make the old file again; see the notes. An editor's safe save (`mv Note.md Note.md~`, then a new `Note.md`) is not taken for a rename.
 
 ### 8. 1e5 in a number property makes it uneditable (fixed)
-**Before:** `1e5` was written as is, which Grove shows as a read-only unknown value. **After, and Obsidian:** `100000`. `.5` and `007.50` are written as `0.5` and `7.5`. A number with no plain form (`1e300`) is not written, and the field shows the note's own number again.
+**Before:** `1e5` was written as is, which Grove shows as a read-only unknown value. **After, and Obsidian:** `100000`. `.5` and `007.50` are written as `0.5` and `7.5`. Every digit typed is kept (review r2). A number with no plain form (`1e300`) is not written, and the field shows the note's own number again.
 
 ### 9. "Smith, John" becomes two items (fixed)
 A comma ended an item in every list, aliases included. Now only tags end on a comma. Obsidian keeps the comma in a list; its aliases field was not tried.

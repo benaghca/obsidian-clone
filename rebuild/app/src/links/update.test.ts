@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { updateNoteText } from "../fileOps";
-import type { Workspace } from "../workspace";
+import { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
 import { resolveLink, rewriteLinks } from "./internal";
 import { moveReach, updateLinks, wrongRewrite } from "./update";
@@ -288,24 +288,54 @@ test("a long move lets other tasks run while it rewrites and writes", async () =
   }
 });
 
-test("an embed that a note and an image both answer is rewritten as one pass per move rewrote it", async () => {
+test("an embed that a note and an image both answer keeps showing the image", async () => {
   const image = { path: "Move/Img/photo.png", name: "photo.png" };
   const note = { path: "Move/Note/photo.png.md", name: "photo.png" };
   const source = { path: "Move/Img/Source.md", name: "Source" };
-  // What the per-pair code (9f78826) wrote. The pair first in the file list
-  // goes first; with shortest links, the note's rewrite ("photo.png") still
-  // names the image for the image's pair, which moves it again.
+  // An embed shows any file, here the image beside the note, whichever is first in the file list. The per-pair code
+  // (9f78826) let the note's pair take it when that came first: absolute links then showed the note (review r2).
   for (const [files, format, expected, count] of [
     [[source, image, note], "absolute", "![[New/Img/photo.png|300]]", 1],
-    [[source, note, image], "absolute", "![[New/Note/photo.png|300]]", 1],
+    [[source, note, image], "absolute", "![[New/Img/photo.png|300]]", 1],
     [[source, image, note], "shortest", "![[New/Img/photo.png|300]]", 1],
-    [[source, note, image], "shortest", "![[New/Img/photo.png|300]]", 2],
+    [[source, note, image], "shortest", "![[New/Img/photo.png|300]]", 1],
   ] as const) {
     vi.mocked(updateNoteText).mockClear();
     const after = [source, note].map((n) => ({ ...n, path: n.path.replace("Move/", "New/") }));
     const ws = fake({ vault: { notes: after }, editors: { text: async () => "![[photo.png|300]]" } });
     expect(await updateLinks(ws, "Move", "New", [...files], [source.path], { format, wikilinks: true }, null), `${format} ${files[1].path}`).toBe(count);
     expect(updateNoteText, `${format} ${files[1].path}`).toHaveBeenCalledWith(ws, "New/Img/Source.md", expected, expect.any(String), "tracked.links");
+  }
+});
+
+test("a plain link that a note and an image both answer keeps opening the note, as a click does (S1208 TI review r2)", async () => {
+  const refs = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
+  const click = (files: ReturnType<typeof refs>, target: string, from: string) =>
+    Workspace.prototype.resolve.call({ vault: { notes: files.filter((n) => n.path.endsWith(".md")), fileRefs: () => files } } as never, target, from);
+  const targets = /(?<=\[\[)[^\]|#]*|(?<=\]\()[^)#]*/g;
+  const text = "[[photo.png]] [[photo.png#Top|p]] [p](photo.png) [p](photo.png#Top)";
+  for (const [from, to, src, now, paths] of [
+    ["Move", "New", "Move/Img/Source.md", "New/Img/Source.md", ["Move/Img/Source.md", "Move/Img/photo.png", "Move/Note/photo.png.md"]],
+    // Only the image moves, or only the note.
+    ["Img", "New", "Home.md", "Home.md", ["Home.md", "Img/photo.png", "Note/photo.png.md"]],
+    ["Note", "New", "Home.md", "Home.md", ["Home.md", "Img/photo.png", "Note/photo.png.md"]],
+  ] as const) for (const format of ["absolute", "shortest", "relative"] as const) {
+    vi.mocked(updateNoteText).mockClear();
+    const swap = (path: string) => path.replace(new RegExp(`^${from}/`), `${to}/`);
+    const before = refs(...paths), after = refs(...paths.map(swap)).sort((a, b) => pathCmp(a.path, b.path));
+    const ws = fake({ vault: { notes: after.filter((n) => n.path.endsWith(".md")), fileRefs: () => after }, editors: { text: async () => text } });
+    const failed = vi.fn(), what = `${from}, ${format}`;
+    await updateLinks(ws, from, to, before, [src], { format, wikilinks: true }, null, failed);
+    expect(failed, what).not.toHaveBeenCalled();
+    const written = vi.mocked(updateNoteText).mock.calls[0]?.[2] ?? text;
+    const [was, is] = [text, written].map((t) => t.match(targets)!);
+    expect(was, what).toHaveLength(4);
+    was.forEach((target, i) => {
+      const note = click(before, target, src);
+      expect(note, what).toMatch(/Note\/photo\.png\.md$/);
+      expect(click(after, is[i], now), `${what}: ${is[i]}`).toBe(swap(note!));
+    });
+    if (from === "Img") expect(written, what).toBe(text);
   }
 });
 
