@@ -61,17 +61,24 @@ test("text goes into YAML and comes back the same, or not at all (S1208 TI revie
   expect(fromYaml('\\u00e9\\x41\\/\\n', "double")).toBe("\u00e9A/\\n");
 });
 
-test("what is quoted in properties that are not understood is unsure, and only a simple link is written there (S1208 TI review r4)", () => {
+test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4, r5)", () => {
   const at = (...lines: string[]) => yamlTexts(["---", "x: '@'", ...lines, "---"])(1, 4);
   expect(at("a: 'b'")).toBe("single");
-  for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
+  for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"],
+    // A name given twice, there or deeper (review r5).
+    ["x: 1"], ["X: 1"], ["a:", "  b: 1", "  'b': 2"], ["a:", "  - b: 1", "    b: 2"], ['a: {"b": 1, b: 2}'], ["a: [{b: 1, c: 2, b: 3}]"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
   expect([1, 2000, 2001, 2002].map((line) => yamlTexts(long)(line, 5))).toEqual(["unsure", "unsure", null, null]);
   expect(yamlTexts(long.slice(0, -2))(1, 5)).toBeNull(); // never closed
-  const written = (text: string, was = "Plan") => toYaml(text, "unsure", was);
-  expect(["Notes/Plan 2", "../Plan.md#Top", "Été/計画", "O'Brien", "a, b", "a: b", "a #b", "a ", "- a", "a\\b"].map((text) => written(text) === text)).toEqual([true, true, true, false, false, false, false, false, false, false]);
-  expect(written("Plan", "O''Brien")).toBeNull();
+  // The same names in different maps are fine.
+  for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
+  // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).
+  for (const note of [["---", "a: |", "  ---", "b: 'c'", "---", "d"], ["---", "a: 1", " ---", "b: 'c'"], [" ---", "a: 1", "---"]]) {
+    const end = note.findLastIndex((line) => line.trim() === "---");
+    expect(note.map((_, i) => yamlTexts(note)(i, 0)), note.join("|")).toEqual(note.map((_, i) => (i > 0 && i < end ? "unsure" : null)));
+  }
+  expect([toYaml("M/Plan", "unsure", "Plan"), fromYaml("O''Brien", "unsure")]).toEqual([null, "O'Brien"]);
   // An escape that is not read here is not lost, and no control character is written.
   expect(toYaml("Plan.md#a\\tb", "double", "Old.md#a\\tb")).toBeNull();
   expect(toYaml("a\u0001", "single", "x")).toBeNull();

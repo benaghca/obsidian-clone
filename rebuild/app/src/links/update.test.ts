@@ -643,17 +643,30 @@ test("a link right after a quoted name in the properties' brackets is escaped as
   const { written, failed } = await collision(`---\nmeta: {"related":'[[Plan]]'}\n---\n`);
   expect(failed).toBeNull();
   expect(written).toBe(`---\nmeta: {"related":'[[O''Brien/Plan]]'}\n---\n`);
+  // Read again: with its single quotes made double this map is JSON, and JSON.parse takes no text that ends too soon.
+  const [meta] = readFrontmatter(Text.of(written!.split("\n")))!.props!;
+  const read = (yaml: string) => JSON.parse(yaml.replace(/'((?:[^']|'')*)'/g, (_, text: string) => JSON.stringify(text.replace(/''/g, "'"))));
+  expect(read(meta.value as string)).toEqual({ related: "[[O'Brien/Plan]]" });
+  expect(() => read(`{"related":'[[O'Brien/Plan]]'}`)).toThrow();
 });
 
-test("properties too long or not YAML are left when the link needs care there, and the note reported (S1208 TI review r4)", async () => {
-  const long = `---\nrelated: '[[Plan]]'\n${Array.from({ length: 2000 }, (_, i) => `k${i}: ${i}\n`).join("")}---\n[[Plan]]\n`;
-  const broken = "---\nrelated: '[[Plan]]'\nother: 'a' b\n---\n[[Plan]]\n";
-  for (const note of [long, broken]) {
+const link = "related: '[[Plan]]'\n";
+test.each([
+  ["too long", link + Array.from({ length: 2000 }, (_, i) => `k${i}: ${i}\n`).join("")],
+  ["not YAML", `${link}other: 'a' b\n`],
+  ["a name twice", `${link}other: 1\nother: 2\n`],
+  ["a name twice, deeper", `${link}other: {"a": 1, "a": 2}\n`],
+  ["an indented --- in a block", `description: |\n  ---\n${link}`],
+  ["the same, too long", `description: |\n${"  x\n".repeat(2000)}  ---\n${link}`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5): %s", async (_, lines) => {
+  for (const folder of ["O'Brien", "M"]) {
     vi.mocked(updateNoteText).mockClear();
-    const { written, failed } = await collision(note);
-    expect(written).toBeNull();
-    expect(failed).toEqual(["Home.md"]);
-    // A name that needs no care anywhere is still followed.
-    expect((await collision(note, "M")).written).toBe(note.replaceAll("[[Plan]]", "[[M/Plan]]"));
+    const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
+    expect(written, folder).toBeNull();
+    expect(failed, folder).toEqual(["Home.md"]);
   }
+});
+
+test("links in the text below properties that Grove can't follow are followed as ever (S1208 TI review r5)", async () => {
+  expect((await collision("---\nother: 'a' b\n---\n[[Plan]]\n")).written).toBe("---\nother: 'a' b\n---\n[[O'Brien/Plan]]\n");
 });

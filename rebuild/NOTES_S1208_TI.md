@@ -73,7 +73,9 @@ These are the results for bf718846, before review r1. Its section below has the 
 - After a rename outside Grove, links to the note are not updated. Obsidian does not do it either.
 - Until the link index is read, a folder move reads every note in the folder, not only those that link out.
 - Links in a table with `\|`, and code in quotes: left to TH since review r4 (see the findings).
-- In properties longer than 2,000 lines, or that Grove can't follow, a link whose old or new path has a character YAML may read as its own (`'`, `"`, `,`, `: `, ` #`, brackets) is not written, and the note is named in the notice. One already written with doubled apostrophes there is not recognized as a link to that file, and nothing says so.
+- **No link is written in properties that Grove can't follow** (longer than 2,000 lines, not YAML, a name given twice, an indented `---` in them, a `?` key): such a note is skipped whole when one of its links there needs a change, also for a simple new name, and named in the notice. That includes `related: [[A]], [[B]]` without quotes, and a note that starts with a `---` line and has another further down.
+- A link in properties after an earlier `[[` on its line, in a nested list (`[[["[[Plan]]"`), is not followed.
+- A note that leaves its folder and comes back under its old name between two renames of that folder, split over two batches, stays on the old name. Its text is saved there, and no other file is touched.
 - A file that replaces a renamed one is only told apart if the watcher's event for it has come by the time the file list is in.
 - Links in an indented code block without a fence are still rewritten; earlier tests ask for this.
 
@@ -226,3 +228,49 @@ All through `gheavy`, except the comparison with Ruby.
 - `test-s1208-ti.mjs` lost TH's cases and gained none. It passes on ce412ca0 too, so it says nothing about the two blockers.
 - **Scratch check, not on the branch:** 42,000 made-up properties went through `rewriteLinks` for seven folder names (`O'Brien`, `Smith, John`, `a: b` and so on), and Ruby's YAML parser read them before and after. 26,147 rewritten ones that were valid before were compared. All stayed valid, and every text was as before apart from the links. In 328 of them a link in a nested list (`[[["[[Plan]]"`) was not followed: `WIKILINK` starts at the first `[[`. Not compared: Markdown links into a folder with `#` in its name, which `misread` refuses later.
 - **Not run:** the real app for r4, the other steps of the full browser suite, `cargo test` (no Rust changed), and any comparison with Obsidian.
+
+## Review r5 fixes
+
+Review: `REVIEW_TI_r5.md` (FAIL on 55136392).
+
+### What changed
+1. **A folder rename dropped a file rename that was still waiting (blocker).** What waits is now carried through later renames of a folder it is in (`Box/B.md` to `Crate/B.md`). It is only given up when the old name itself, or something in it, is renamed again and the file is nowhere on its way there.
+2. **An indented `---` in a block ended the properties (blocker).** YAML ends them only at one that is not indented, Grove at either. `yamlTexts` compares the two. Where they differ nothing is written there, and the note is reported.
+3. **Uncertain properties are skipped for every name.** The exception for simple names from r4 is gone. Properties that `readProperties` refuses, and a name given twice deeper down, count as uncertain. A link there with doubled apostrophes is found too, so that its note is reported. The test of `{"related":'[[Plan]]'}` reads the value back with `JSON.parse`, after making its single quotes double.
+4. **More orders of changes, not in the review.** A scratch test ran every order of two and three changes to a few files (see below) and found four more faults, now fixed:
+   - a note deleted and made again, or replaced, under its own name and then renamed was not followed when all came in one batch;
+   - a renamed folder's open notes were not followed when its old name was in use again, nor a note replaced from another name that was in use again;
+   - a second file renamed from the old name onto the note's new one got its typing, when split over two batches;
+   - so did a file that replaced the note in a renamed folder, when that folder was renamed again.
+
+### Tests
+All through `gheavy`, except the comparison with Ruby.
+
+| Check | Result |
+|---|---|
+| `tsc` | clean |
+| `vitest`, all | 2462 passed in 158 files |
+| `test-s1208-ti.mjs` | 71 passed |
+| `audit:offline` | passed |
+| 35 nearby browser scripts | passed |
+| `update.test.ts` once more, after its new test was split into cases | 40 passed, `tsc` clean |
+
+- **On 55136392's source** these fail: the note renamed in a folder that is renamed next (both cases, in the split delivery), all six orders in "goes the same way however its changes are split", all six kinds of properties that are skipped, and the `yamlText.test.ts` test of uncertain properties. Each stops at its first failed check, so later checks (undo, saved files) mostly ran only here.
+- **Pass there too:** the value read back from `{"related":'[[Plan]]'}`, which checks r4's fix better but is no new fix, and links in the text below skipped properties.
+- After the split only that file and `tsc` were run again, not all of `vitest`.
+- `test-s1208-ti.mjs` was not changed for r5 and passes on 55136392 too, so it says nothing about these faults.
+- **Scratch check of orders, not on the branch:** 1,436 orders of two and three renames, deletions and new files, each in one batch and split over two (2,772 splits), with the final files in every list. Splits that ended otherwise than one batch: 211 at first, 1 now (see Known gaps). Where the note's old name is in use at the end, the tab stays there, in either delivery (the safe-save rule). It does not cover three batches, lists that show a state in between, or two open notes.
+- **Scratch check of YAML, not on the branch:** the 42,000 made-up properties of r4 again. 26,147 rewritten ones were compared, and all read right in Ruby's parser. None of the ones that were not valid YAML before was written.
+- **Not run:** the other steps of the full browser suite, `cargo test` (no Rust changed), and any comparison with Obsidian.
+
+### Re-check in the real app
+The binary from the r1 re-check (no Rust changed since) with this branch's r5 frontend, in the private sway, with real keys and clicks, on a new small vault. 55136392 was not run there.
+
+| Step | Result |
+|---|---|
+| Type in `Box/A`, `mv Box Crate`, make a new `Box/B.md`, type on | the tab and all typing in `Crate/A.md`; `Box/B.md` untouched |
+| Type, `mv` `Crate/A.md` to `Crate/C.md`, make another `Crate/A.md` of the same text, `mv Crate Chest`, type on | the tab and all typing in `Chest/C.md`; `Chest/A.md` untouched |
+| Rename folder `Z` to `0`, with `O'Brien/Plan` and `{"related":'[[Plan]]'}` | `'[[O''Brien/Plan]]'` on disk; Ruby's YAML parser reads `[[O'Brien/Plan]]` |
+| The same rename, for a note with an indented `---` in a block | the note is unchanged, and the notice names it |
+
+Whether the changes came in one batch or two there is not known. Only the unit tests are sure to cover both.

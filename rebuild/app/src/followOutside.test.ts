@@ -312,6 +312,77 @@ test.each(replaced)("a file put where a renamed note just went does not get its 
   expect(ends[1]).toEqual(ends[0]);
 });
 
+test.each([[true], [false]])("a note renamed in a folder that is renamed next goes on in the new folder, in one batch or two (S1208 TI review r5), another in its place: %s", async (another) => {
+  const ends: unknown[] = [];
+  for (const split of [false, true]) {
+    const what = split ? "two batches" : "one batch";
+    const { tab, type, undoLast, text } = await opened("Box/A.md", { "Box/A.md": "one" });
+    const waiting = lateReads();
+    const other: [string, string][] = another ? [["Crate/A.md", "one"]] : [];
+    type(" two");
+    disk = new Map([...other, ["Crate/B.md", "one"]]);
+    emit(renamed("Box/A.md", "Box/B.md"));
+    if (split) await settle(100);
+    if (another) emit({ kind: "create", paths: ["Box/A.md"] });
+    emit(renamed("Box", "Crate"));
+    if (!split) await settle(100);
+    expect(waiting, what).toHaveLength(1);
+    waiting.shift()!();
+    if (split) {
+      await settle(3000);
+      expect(tab.path, what).toBe("Box/A.md");
+      expect([...disk], what).toEqual([...other, ["Crate/B.md", "one"]]); // nothing is saved meanwhile
+      waiting.shift()!();
+    }
+    await settle(3000);
+    expect(tab.path, what).toBe("Crate/B.md");
+    expect(text(), what).toBe("one two");
+    expect([...disk], what).toEqual([...other, ["Crate/B.md", "one two"]]);
+    expect(undoLast(), what).toBe(true);
+    expect(text(), what).toBe("one");
+    type(" three");
+    await settle(3000);
+    expect([...disk], what).toEqual([...other, ["Crate/B.md", "one three"]]);
+    ends.push([tab.path, text(), [...disk], vi.mocked(notice).mock.calls.length]);
+    disk = new Map();
+    vi.mocked(notice).mockClear();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+  expect(ends[1]).toEqual(ends[0]);
+});
+
+/** Found by trying every order of two and three changes: what happens, the files there then, and where the tab and typing go. */
+const orders: [what: string, a: string, changes: Change[], there: string[], end: string][] = [
+  ["deleted and made again under its own name, then renamed", "A.md", [{ kind: "remove", paths: ["A.md"] }, { kind: "create", paths: ["A.md"] }, renamed("A.md", "B.md")], ["B.md"], "B.md"],
+  ["replaced under its own name, then renamed", "A.md", [renamed("D.md", "A.md"), renamed("A.md", "B.md")], ["B.md"], "B.md"],
+  ["the same, and the other file's name in use again", "A.md", [renamed("D.md", "A.md"), renamed("A.md", "B.md"), { kind: "create", paths: ["D.md"] }], ["B.md", "D.md"], "B.md"],
+  ["its folder renamed, and the folder's old name in use again", "Box/A.md", [renamed("Box", "Crate"), { kind: "create", paths: ["Box/B.md"] }], ["Box/B.md", "Crate/A.md"], "Crate/A.md"],
+  ["renamed, and another file from the old name put in its place", "A.md", [renamed("A.md", "B.md"), { kind: "create", paths: ["A.md"] }, renamed("A.md", "B.md")], ["B.md"], "A.md"],
+  ["replaced in its renamed folder, which is renamed again", "Box/A.md", [renamed("Box", "Crate"), renamed("D.md", "Crate/A.md"), renamed("Crate", "Chest")], ["Chest/A.md"], "Box/A.md"],
+];
+test.each(orders)("an open note goes the same way however its changes are split into batches (S1208 TI review r5): %s", async (_, a, changes, there, end) => {
+  for (let first = changes.length; first > 0; first--) {
+    const what = `${first} in the first batch`;
+    const { tab, type, undoLast, text } = await opened(a, { [a]: "one" });
+    const waiting = lateReads();
+    type(" two");
+    disk = new Map(there.map((path) => [path, "one"]));
+    for (const { kind, paths } of changes.slice(0, first)) emit({ kind, paths: [...paths] });
+    await settle(100);
+    for (const { kind, paths } of changes.slice(first)) emit({ kind, paths: [...paths] });
+    waiting.shift()!();
+    await settle(100);
+    waiting.shift()?.();
+    await settle(3000);
+    expect(tab.path, what).toBe(end);
+    expect(Object.fromEntries(disk), what).toEqual({ ...Object.fromEntries(there.map((path) => [path, "one"])), [end]: "one two" });
+    expect(undoLast(), what).toBe(true);
+    expect(text(), what).toBe("one");
+    disk = new Map();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+});
+
 test("a note renamed in a folder whose rename was followed already goes on from there (S1208 TI review r2)", async () => {
   const { tab, type } = await opened("Box/A.md", { "Box/A.md": "one", "Box/Other.md": "x" });
   type(" two");

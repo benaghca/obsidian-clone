@@ -455,9 +455,9 @@ const OUTSIDE_HOLD_MS = 10_000;
 /**
  * Open and renamed files, by their old path, that the last file list had neither there nor at `to`, where the renames so
  * far took them, or that a change still to be followed takes from `to`, where another file may be by now: a later batch
- * says where they are (S1208 TI review r2, r3, r4). Saves to them wait.
+ * says where they are (S1208 TI review r2, r3, r4). A `to` of null: lost for good, in a folder that is adrift itself. Saves to them wait.
  */
-const adrift = new Map<string, { to: string; end: () => void }>();
+const adrift = new Map<string, { to: string | null; end: () => void }>();
 
 /**
  * A change made outside Grove, as it arrives. Until the file list shows a rename, a save to the old name would make
@@ -498,19 +498,31 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: r
   const renames = batch.flatMap(({ kind, paths: [from, to] }) => (kind === "rename" && from && to ? [[from, to] as const] : []));
   /** What the batches before this one left open, the deepest first. */
   const carried = [...adrift].map(([from, { to }]) => [from, to] as const).sort(([a], [b]) => b.length - a.length);
-  /** Where the renames, one after another ("A" to "B" to "C"), took the file that was at `path`. Null: it was deleted, or another took its place on the way. */
+  /** Where the batch took the file at `path`. Null: it was deleted, or, once it had `moved`, another took its place. */
+  const walk = (path: string, moved: boolean): string | null => {
+    let gone = false;
+    for (const { kind, paths } of batch) {
+      const [from, to] = paths;
+      if (kind === "rename" && from && to && isUnder(path, from)) {
+        path = movedPath(path, from, to);
+        moved = true;
+        gone = false;
+      } else if (paths.some((p) => isUnder(path, p))) {
+        // One made again under the note's own name is the same note: programs save that way.
+        if (moved && (kind === "remove" || kind === "rename")) return null;
+        gone = kind === "remove";
+      }
+    }
+    return gone ? null : path;
+  };
+  /** Where the renames so far, one after another ("A" to "B" to "C"), took the file that was at `path`. Null as in `walk`. */
   const taken = (path: string): string | null => {
     const far = carried.find(([from]) => isUnder(path, from));
-    // Renamed from here again: there was a file here again, and that one counts.
-    if (far && !renames.some(([from]) => isUnder(path, from))) path = movedPath(path, ...far);
-    for (const { kind, paths } of batch) {
-      if (kind === "remove" && paths.some((p) => isUnder(path, p))) return null;
-      const [from, to] = paths;
-      if (kind !== "rename" || !from || !to) continue;
-      if (isUnder(path, from)) path = movedPath(path, from, to);
-      else if (isUnder(path, to)) return null;
-    }
-    return path;
+    if (!far) return walk(path, false);
+    const to = far[1] === null ? null : walk(movedPath(path, far[0], far[1]), true);
+    // It is nowhere there, but it, or a folder that went with it, was renamed from the old name again: it had come back.
+    const again = to !== null && !ws.vault.entry(to) && renames.some(([from]) => isUnder(path, from) && isUnder(from, far[0]));
+    return again ? walk(path, false) : to;
   };
   /** Whether a change still to be followed takes the file at `path` on, deletes it or puts another in its place: the list may have that one there. */
   const leaves = (path: string) => coming.some(({ kind, paths }) => (kind === "remove" || (kind === "rename" && paths.length > 1)) && paths.some((p) => isUnder(path, p)));
@@ -531,14 +543,19 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: r
   };
   const under = (path: string) => swap(path) !== path;
   /** Each rename's own file by its first name. The deepest first: a note renamed in a renamed folder goes its own way. */
-  const first = renames.map(([from], i) => [...carried, ...renames.slice(0, i)].reduceRight((path, [was, now]) => (isUnder(path, now) ? movedPath(path, now, was) : path), from));
+  const first = renames.map(([from], i) => [...carried, ...renames.slice(0, i)].reduceRight((path, [was, now]) => (now !== null && isUnder(path, now) ? movedPath(path, now, was) : path), from));
   const sources = [...new Set([...first, ...adrift.keys()])];
-  const waiting = new Map<string, string>();
-  for (const path of [...sources, ...ws.editors.loaded(), ...ws.layout.tabs().flatMap((tab) => tab.path ?? [])]) {
+  const open = [...ws.editors.loaded(), ...ws.layout.tabs().flatMap((tab) => tab.path ?? [])];
+  const waiting = new Map<string, string | null>();
+  for (const path of [...sources, ...open]) {
     const to = taken(path);
     if (to !== null && to !== path && !ws.vault.entry(path) && (leaves(to) || !ws.vault.entry(to))) waiting.set(path, to);
   }
-  const moves = sources.sort((a, b) => b.length - a.length).flatMap((from) => (under(from) ? [[from, swap(from)] as const] : []));
+  // What is lost in a folder that waits stays lost: the folder's own way must not take it along later.
+  for (const path of open) if (taken(path) === null && !ws.vault.entry(path) && [...waiting].some(([from, to]) => to !== null && from !== path && isUnder(path, from))) waiting.set(path, null);
+  // The open files as well as what was renamed: a renamed folder's old name may be in use again, and they are not in it.
+  const moved = [...new Set([...sources, ...open])].sort((a, b) => b.length - a.length).flatMap((from) => (under(from) ? [[from, swap(from)] as const] : []));
+  const moves = moved.filter(([path, now]) => !moved.some(([from, to]) => from !== path && isUnder(path, from) && movedPath(path, from, to) === now));
   if (moves.length) {
     ws.editors.move(under, swap);
     retargetCanvases(under, swap);
@@ -549,14 +566,11 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: r
   }
   for (const [path, { end }] of [...adrift]) if (!waiting.has(path)) end();
   for (const [path, to] of waiting) awaitRename(ws, path, to);
-  tellGone(ws, (path) => {
-    const to = taken(path);
-    return to === null || (to !== path && !waiting.has(path));
-  });
+  tellGone(ws, (path) => !waiting.has(path) && taken(path) !== path);
 }
 
 /** Holds saves to `path` until a later change says where the file went from `to`, or until none has come for too long. */
-function awaitRename(ws: Workspace, path: string, to: string) {
+function awaitRename(ws: Workspace, path: string, to: string | null) {
   const known = adrift.get(path);
   if (known) return void (known.to = to);
   const under = (p: string) => isUnder(p, path);
