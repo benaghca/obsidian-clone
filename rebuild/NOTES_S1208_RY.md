@@ -2122,3 +2122,39 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - A few `tsc` runs and one three-file `vitest` run went outside gheavy while the fix was written. None is counted here.
 - The review's nit stands: the real-app script has no dotted property on a physical disk, and no check times how soon a menu opens on hover.
 - Screenshots the runs rewrote were restored.
+
+## Integration review int4 fixes (Codex, 9b947979: FAIL)
+
+**Blocker 1, a conflict let a vault switch drop the edit.** The switch's retry of a failed cell edit found the property changed since and kept that change. The failure then no longer counted for the switch, which reloaded and lost the edit.
+
+**What changed (`editGate.ts`, `bases/cells.ts`, `vaultSwitch.ts`, `shell/vaultSwitcher.ts`):**
+- Every failed save holds a switch, a conflict too, and the refusal says why.
+- The window that starts the switch asks. "Stay in this vault" keeps the edit; "Switch without saving" gives it up for that switch only, so if the switch is refused later the edit is still kept. The note's own value stays either way.
+- This replaces int3's rule that a conflict doesn't hold a switch.
+
+**Blocker 2, a peer reloading with a focused date outside the barrier.** A window that isn't active keeps its field focused, and a date is written only on leaving it, which happened in `beforeunload`, after the last preservation.
+
+**What changed (`vaultSwitch.ts`, `shell/vaultSwitcher.ts`, `main.ts`):**
+- Each window leaves a focused date before it flushes, and a peer waits up to 1.5 s for that write. If the save fails, the peer refuses, and the starter's notice names the cell.
+- The edit gate shuts, leaving the focused field, for each window's last check: a peer at CONFIRM, the starter once the new vault is open. A date left then refuses the switch and is saved in the old vault. Typing during a slow open still works (S1208 SP). A peer's gate opens again after 10 s if neither RELOAD nor THAW comes.
+- Right before its reload each window checks again for cell work or failed saves. If there is any, the page stays; a peer says so in a notice.
+- A peer sends its queue when a switch is called off. A write queued while it was sealed was sent by nothing, so it stayed off disk and that window refused every later switch. The browser script found this in the first version of the fix.
+
+**Tests:**
+- `cells.test.ts` (6): the two int3 conflict tests now go through `commitVaultSwitch` (no one to ask, stay, given up but the open refused, given up). Four are new: a focused date in a peer with its read failing, then working; a date typed in a peer, and in the starter, while the new vault opens; a write started after the last acknowledgement.
+- `test-s1208-ry.mjs` (5 new), with real typing and the app's own barrier and dialog. The other window's side is sent as its messages, and the reload is a stand-in.
+- On 9b947979's source all 6 and all 5 fail (the script run with `CHECK_SOFT=1`, so past its first failure).
+- Seven mutants each fail: retryable failures only, no date left before the flush, no gate at CONFIRM, none in the starter, no last check in the peer, none in the starter, no flush on THAW (this one only in the browser script). The earlier rounds' mutants were not rerun.
+
+**Limits:**
+- A failed edit is still in page memory only, so a crash loses it.
+- A peer can't give a failed edit up from the starter's window: it is set again in its own window, or that window is closed, which asks.
+- A page kept at the reload shows the old vault while the backend serves the new one, and can't save. Its notice says to copy what is needed and close it.
+- No run switched vaults with two real windows. The real-app script doesn't cover a switch.
+
+**Full run:** tsc, `vitest run` (155 files, 2592 tests), `test-s1208-ry.mjs` (68 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.z86n4D`) pass.
+- Of the 153 test and posttest commands, five failed. Four are known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The fifth was the chain's `vitest run`: `editor/config.test.ts`, "Enter with several carets" (carets 2,000 lines apart), in code this round doesn't touch. The same tree passed whole before and after it, and that file alone 10 of 10. It looks like the parser's time limit under load, but that wasn't confirmed.
+- A misquoted scratch script once ran `npx vitest` in the home folder, outside gheavy. npx refreshed its cached vitest from the npm registry (`~/.npm/_npx/69c381f8ad94b576`, left as is). Nothing in this tree uses it.
+- The review's nit stands: no menu hover timing check, and no dotted property in the real-app script.
+- Screenshots the runs rewrote were restored.

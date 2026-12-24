@@ -740,6 +740,122 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       await run(() => { window.__ryFail = null; });
       check(gone.asked === 1 && gone.destroyed && gone.due === '2026-12-15', `16 typed there, its read failing again, and "Close without saving" chosen: the window goes, the 15th still on disk (${JSON.stringify(gone)})`);
     }
+    // Integration review int4: a vault switch, with this window's own part in it (main.ts's, only its reload
+    // replaced). First as the window another one starts the switch from: 15 typed in a date cell, still focused.
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      const { createVaultCoordinator, commitVaultSwitch, localSaveBus, savesPending } = await import('/src/vaultSwitch.ts');
+      const { sealWrites, unsealWrites, writesSealed } = await import('/src/saveSeal.ts');
+      const { pageVault, backendRoot } = await import('/src/vaultRoot.ts');
+      const switching = await import('/src/shell/vaultSwitcher.ts');
+      let reloads = 0;
+      const mine = { ...(switching.saveBarrier?.(ws) ?? { flushNotes: () => ws.editors.flush(), dirty: () => savesPending(ws.editors) }), reload: () => { reloads++; } };
+      const bus = localSaveBus();
+      await createVaultCoordinator({ seal: sealWrites, unseal: unsealWrites, sealed: writesSealed }).install(mine, { bus, self: 'here' });
+      const root = pageVault() || backendRoot();
+      const due = async (path) => (await api.readNote(path)).match(/^due:(.*)$/m)?.[1].trim();
+      const ask = (event, reply, id) => new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ ok: null }), 4000);
+        void bus.listen(reply, (body) => { if (body.id === id) { clearTimeout(timer); resolve({ ok: body.ok, failed: body.failed }); } }).then(() => bus.emit(event, { id, from: 'other' }));
+      });
+      window.__rySwitch = {
+        barrier: (id) => ask('grove-save-barrier', 'grove-save-ack', id),
+        confirm: (id) => ask('grove-save-confirm', 'grove-save-confirm-ack', id),
+        thaw: (id) => bus.emit('grove-save-thaw', { id, from: 'other' }),
+        reload: async (id) => { await bus.emit('grove-save-reload', { id, from: 'other', vault: root }); const n = reloads; reloads = 0; return n; },
+        // The switch started here, asking as the app does.
+        start: () => {
+          const out = { opened: 0, reloaded: 0, warned: [] };
+          window.__ryStarted = commitVaultSwitch('/ry-other', false, { ...mine, discard: switching.askDiscard, vault: () => root, open: async (path) => { if (path === '/ry-other') out.opened++; return { path, name: '' }; }, reload: () => { out.reloaded++; }, warn: (message) => { out.warned.push(message); } }, { bus: localSaveBus(), others: [], self: 'here' }).then((ok) => ({ ...out, ok }));
+        },
+        // Back to the old vault after a switch that went through (the page would be gone).
+        back: async () => {
+          const { setBackendRoot } = await import('/src/vaultRoot.ts');
+          const { resetVaultSwitchForTests } = await import('/src/vaultSwitch.ts');
+          const { resetEditGateForTests } = await import('/src/editGate.ts');
+          setBackendRoot(root); resetVaultSwitchForTests(); resetEditGateForTests(); unsealWrites();
+        },
+        due,
+      };
+      for (const name of ['SwitchSaved', 'SwitchFails', 'SwitchClash']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      await ws.vault.refreshFiles();
+    });
+    const typeDue = async (name, day) => {
+      const date = cell(name, 'due');
+      for (let i = 0; i < 60 && !(await state(date)); i++) await sleep(50);
+      r = await rect(date);
+      await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+      await type(day);
+      await sleep(150);
+      return state(date);
+    };
+    const dueOf = (path) => run((path) => window.__rySwitch.due(path), path);
+    {
+      const typed = await typeDue('SwitchSaved', '15');
+      const agreed = await run(() => window.__rySwitch.barrier('ry-1'));
+      const due = await dueOf('RYB/SwitchSaved.md');
+      check(typed.focused && typed.shows === '2026-12-15' && agreed.ok === true && due === '2026-12-15',
+        `another window switches vaults with 15 typed in a date cell here, still focused: on disk before this window agrees (typed: ${JSON.stringify(typed)}, answer: ${JSON.stringify(agreed)}, saved: ${due})`);
+      // Typing goes on while the new vault opens; at the last check the field is left, its write holds the switch,
+      // and it is saved once the switch is off.
+      const later = await typeDue('SwitchSaved', '16');
+      const confirmed = await run(() => window.__rySwitch.confirm('ry-1'));
+      await run(() => window.__rySwitch.thaw('ry-1'));
+      const saved16 = await saved('RYB/SwitchSaved.md', 'due', '2026-12-16');
+      check(later.focused && later.shows === '2026-12-16' && confirmed.ok === false && saved16 === '2026-12-16',
+        `16 typed there after it agreed, still focused at the last check: this window refuses, and the 16th is saved (typed: ${JSON.stringify(later)}, answer: ${JSON.stringify(confirmed)}, saved: ${saved16})`);
+      // Agreed for good: nothing typed from then to the reload is taken, so nothing is lost with the page.
+      await run(() => window.__rySwitch.barrier('ry-2'));
+      await sleep(500);
+      const last = await run(() => window.__rySwitch.confirm('ry-2'));
+      const shut = await typeDue('SwitchSaved', '17');
+      const reloads = await run(() => window.__rySwitch.reload('ry-2'));
+      await run(() => window.__rySwitch.thaw('ry-2'));
+      const after = await typeDue('SwitchSaved', '18');
+      await tap({ x: 900, y: 600 });
+      const saved18 = await saved('RYB/SwitchSaved.md', 'due', '2026-12-18');
+      check(last.ok === true && shut.shows === '2026-12-16' && !shut.focused && reloads === 1 && after.shows === '2026-12-18' && saved18 === '2026-12-18',
+        `17 typed after this window's last agreement: not taken, and it reloads; with the gate open again 18 is (answer: ${JSON.stringify(last)}, after 17: ${JSON.stringify(shut)}, reloads: ${reloads}, after 18: ${JSON.stringify(after)}, saved: ${saved18})`);
+    }
+    {
+      const path = 'RYB/SwitchFails.md';
+      const typed = await typeDue('SwitchFails', '15');
+      await run((path) => { window.__ryFail = { how: 'read', path, times: 0 }; }, path);
+      const refused = await run(() => window.__rySwitch.barrier('ry-3'));
+      await run(() => window.__rySwitch.thaw('ry-3'));
+      await run(() => { window.__ryFail = null; });
+      const before = await dueOf(path);
+      const agreed = await run(() => window.__rySwitch.barrier('ry-4'));
+      await run(() => window.__rySwitch.thaw('ry-4'));
+      const due = await dueOf(path);
+      check(typed.focused && refused.ok === false && refused.failed?.[0] === '“due” in SwitchFails.md could not be saved' && before === '2026-12-02' && agreed.ok === true && due === '2026-12-15',
+        `the same with the note's read failing: this window refuses and names the cell; once it can be read, the 15th is saved before it agrees (refused: ${JSON.stringify(refused)}, on disk: ${before}, then: ${JSON.stringify(agreed)}, saved: ${due})`);
+    }
+    // Then the window that starts it: 15 typed, its read failing, the note changed to the 20th by another program
+    // meanwhile. The switch asks, in the app's own dialog; staying keeps the vault, and only giving the 15th up goes.
+    {
+      const path = 'RYB/SwitchClash.md';
+      await typeDue('SwitchClash', '15');
+      await run((path) => { window.__ryFail = { how: 'read', path, times: 0 }; }, path);
+      await tap({ x: 900, y: 600 });
+      await sleep(300);
+      await run(async (path) => { window.__ryFail = null; const { api } = await import('/src/api.ts'); await api.writeNote(path, '---\ndue: 2026-12-20\n---\nSwitchClash\n'); }, path);
+      const answers = [];
+      for (const button of ['Stay in this vault', 'Switch without saving']) {
+        await run(() => window.__rySwitch.start());
+        const find = (label) => { const b = [...document.querySelectorAll('.mod-confirm button')].find((b) => b.textContent === label); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, says: b.closest('.modal').querySelector('.modal-content').textContent }; };
+        let at = null;
+        for (let i = 0; i < 40 && !(at = await run(find, button)); i++) await sleep(50);
+        await sleep(300);
+        if (at) { at = await run(find, button); await tap({ x: at.x, y: at.y }); }
+        answers.push({ says: at?.says, ...(await run(() => window.__ryStarted)), due: await dueOf(path) });
+        await sleep(400);
+      }
+      await run(() => window.__rySwitch.back());
+      const [stay, go] = answers;
+      check(stay.says?.includes('was changed elsewhere meanwhile') && !stay.ok && !stay.opened && !stay.reloaded && go.says && go.ok && go.opened === 1 && go.reloaded === 1 && stay.due === '2026-12-20' && go.due === '2026-12-20',
+        `15 typed, its read failing, the note changed to the 20th meanwhile, then a vault switch: it asks; "Stay in this vault" opens and reloads nothing, "Switch without saving" goes; the 20th stays (${JSON.stringify(answers)})`);
+    }
     // Review r24: in another row whose note isn't open, Pair, 15 typed in the date's day and a pause, then a
     // click on the row's checkbox. Leaving the date starts its write, whose read of the note is held; the
     // checkbox's write waits its turn, so it reads the note with the date written. Released during a close,

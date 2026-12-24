@@ -16,6 +16,7 @@ import { bumpPathGen, resetBackendRootForTests, setBackendRoot, setPageVault } f
 import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendingNote, preserveAccepted, queuedNote, resetHandoffForTests, retargetHandoff, setConflictCopier, commitObsidianLane, obsidianDurable, obsidianPending, stageObsidianEdits, writeVaultNote } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import { failedSaves, pendingWork, resetEditGateForTests, retryFailedSaves } from "../editGate";
+import { commitVaultSwitch, createVaultCoordinator, localSaveBus, type SaveBarrier, type VaultSwitchDeps } from "../vaultSwitch";
 import { cellTarget, commitCell, writeCell } from "./cells";
 
 vi.mock("../api", () => ({
@@ -607,7 +608,7 @@ async function failedDate(how: "read" | "write", value = "2026-12-15"): Promise<
   vi.mocked(how === "read" ? api.readNote : api.writeNote).mockRejectedValueOnce(new Error("Input/output error (os error 5)"));
   await expect(commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"]))).rejects.toThrow("os error 5");
   expect(pendingWork()).toEqual([]);
-  expect(failedSaves(true)).toEqual([DUE]);
+  expect(failedSaves()).toEqual([DUE]);
   expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
 }
 const FIFTEENTH = PAIR("Body of A.").replace("2026-12-02", "2026-12-15");
@@ -623,18 +624,126 @@ for (const how of ["read", "write"] as const) {
     expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
   });
 
-  test(`a cell edit whose note's ${how} failed, the property changed since: trying again keeps the change, and the edit is still told as unsaved`, async () => {
+  test(`a cell edit whose note's ${how} failed, the property changed since: a vault switch keeps the change and goes on only once the edit is given up`, async () => {
     await failedDate(how);
     const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
     put(A, "Pair.md", theirs);
-    await retryFailedSaves();
+    // Trying again finds the conflict. With no one to ask, the switch is refused and says so.
+    const alone = switcher();
+    await expect(alone.change()).resolves.toBe(false);
+    expect(alone.warn.mock.calls.map(([message]) => message)).toEqual([`Could not open vault: ${CONFLICT}`]);
+    // Asked: staying keeps the edit, and says nothing more.
+    const stay = switcher(false);
+    await expect(stay.change()).resolves.toBe(false);
+    expect(stay.discard).toHaveBeenCalledWith([CONFLICT]);
+    expect(stay.warn).not.toHaveBeenCalled();
+    for (const { open, reload } of [alone, stay]) {
+      expect(open).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+    }
+    // Given up for a switch the backend then refuses: still kept, and asked about again by the next one.
+    const refused = switcher(true);
+    refused.open.mockRejectedValueOnce(new Error("not a folder"));
+    await expect(refused.change()).resolves.toBe(false);
     expect(failedSaves()).toEqual([DUE]);
-    // Trying again can't save it, so a vault switch isn't held by it.
-    expect(failedSaves(true)).toEqual([]);
-    await retryFailedSaves();
+    await expect(refused.change()).resolves.toBe(true);
+    expect(refused.discard).toHaveBeenCalledTimes(2);
+    expect(refused.reload).toHaveBeenCalledTimes(1);
     expect(disks[A].get("Pair.md")).toBe(theirs);
   });
 }
+
+const CONFLICT = "“due” in Pair.md was changed elsewhere meanwhile: yours wasn't saved over it";
+/** A switch to B started in this window. `answer`: to the question about failed saves; none to ask without it. */
+function switcher(answer?: boolean, more: Partial<VaultSwitchDeps> = {}) {
+  const open = vi.fn(async (path: string) => { serving = path; return { path, name: "" }; });
+  const reload = vi.fn(), warn = vi.fn(), discard = vi.fn(async (_problems: string[]) => !!answer);
+  const deps: VaultSwitchDeps = { flushNotes: async () => true, dirty: () => false, vault: () => A, open, reload, warn, ...(answer === undefined ? {} : { discard }), ...more };
+  return { open, reload, warn, discard, change: () => commitVaultSwitch(B, false, deps, { bus: localSaveBus(), others: [], self: "main" }) };
+}
+
+/** The 15th left in Pair's date cell, as leaving its field does. */
+const leaveCell = () => { void commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"])).catch(() => {}); };
+/**
+ * This window as the peer of a switch to B started in another one. Its date cell is `focused` with the 15th
+ * typed: leaving the field, for the flush or as the gate shuts, starts the write. The starter's side has no
+ * work of its own here (both share this page's modules), so its checks see the peer's too.
+ */
+async function peerSwitch(focused: boolean, during: Partial<Record<"open" | "confirmed", () => void>> = {}) {
+  const cell = { focused, frozen: 0 };
+  const leave = () => { if (cell.focused) { cell.focused = false; leaveCell(); } };
+  const bus = localSaveBus(), reload = vi.fn(), warn = vi.fn(), starterReload = vi.fn(), starterWarn = vi.fn();
+  const peer = createVaultCoordinator({ seal: sealWrites, unseal: unsealWrites, sealed: () => false });
+  const deps: SaveBarrier = {
+    flushNotes: async () => true, dirty: () => false, reload, warn, finishDates: leave,
+    freeze: () => { leave(); cell.frozen++; return () => { cell.frozen--; }; },
+  };
+  await peer.install(deps, { bus, self: "note-1" });
+  // After the peer's last acknowledgement has gone out: just before the starter's RELOAD reaches it.
+  const starterBus = { listen: bus.listen, emit: async (event: string, payload?: unknown) => { if (event === "grove-save-reload") during.confirmed?.(); await bus.emit(event, payload); } };
+  const starter = createVaultCoordinator({ seal() {}, unseal() {}, sealed: () => false });
+  const open = vi.fn(async (path: string) => { serving = path; if (path === B) during.open?.(); return { path, name: "" }; });
+  const change = () => starter.commit(B, false, { flushNotes: async () => true, dirty: () => false, vault: () => A, open, reload: starterReload, warn: starterWarn }, { bus: starterBus, others: ["note-1"], self: "main" });
+  return { cell, open, reload, warn, starterReload, starterWarn, change };
+}
+
+test("a switch started in another window: a focused date is saved before this one agrees, or, its note's read failing, holds the switch", async () => {
+  const at = await peerSwitch(true);
+  vi.mocked(api.readNote).mockRejectedValue(new Error("Input/output error (os error 5)"));
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.starterWarn.mock.calls[0]?.[0]).toBe("Could not switch vaults: in another window, “due” in Pair.md could not be saved. Set it again there, or close that window to discard it");
+  expect(at.open).not.toHaveBeenCalled();
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(failedSaves()).toEqual([DUE]);
+  vi.mocked(api.readNote).mockImplementation(async (path: string) => disks[serving].get(path)!);
+  await expect(at.change()).resolves.toBe(true);
+  expect(at.reload).toHaveBeenCalledTimes(1);
+  expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+});
+
+test("a date typed in another window while the new vault opens puts the old one back and is saved there", async () => {
+  const at = await peerSwitch(false, { open: () => { at.cell.focused = true; } });
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.open).toHaveBeenLastCalledWith(A, false);
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(at.starterReload).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(disks[A].get("Pair.md")).toBe(FIFTEENTH));
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+  expect(at.cell.frozen).toBe(0);
+});
+
+test("a cell's write started after a window's last acknowledgement keeps that window's page, and says so", async () => {
+  const at = await peerSwitch(false, { confirmed: leaveCell });
+  // The starter shares the page here, so the late write keeps its page as well.
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(at.starterReload).not.toHaveBeenCalled();
+  expect(at.warn.mock.calls[0]?.[0]).toContain("“due” in Pair.md could not be saved before the vault changed");
+  expect(at.cell.frozen).toBe(0);
+  expect(pendingWork()).toEqual([DUE]);
+  // The edit is still this page's: with its vault served again, it is written there, not to the new one.
+  serving = A;
+  setBackendRoot(A);
+  unsealWrites();
+  await vi.waitFor(() => expect(disks[A].get("Pair.md")).toBe(FIFTEENTH));
+  expect(disks[B].get("Pair.md")).toBe(PAIR("Body of B."));
+});
+
+test("the window that starts a switch: a date typed while the new vault opens puts the old one back and is saved there", async () => {
+  let typed = false, frozen = 0;
+  const at = switcher(undefined, { freeze: () => { if (typed) { typed = false; leaveCell(); } frozen++; return () => { frozen--; }; } });
+  at.open.mockImplementationOnce(async (path: string) => { serving = path; typed = true; return { path, name: "" }; });
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.open).toHaveBeenLastCalledWith(A, false);
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(frozen).toBe(0);
+  await vi.waitFor(() => expect(disks[A].get("Pair.md")).toBe(FIFTEENTH));
+  // With nothing typed it goes, and the gate stays shut until the page is gone.
+  await expect(at.change()).resolves.toBe(true);
+  expect(at.reload).toHaveBeenCalledTimes(1);
+  expect(frozen).toBe(1);
+});
 
 test("a failed cell edit ends with a newer edit of the cell, whether that one lands or fails", async () => {
   await failedDate("read");

@@ -70,6 +70,7 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { saveBarrier } from "./shell/vaultSwitcher";
 import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
 import { fileName, noteName, parentDir, trimSlashes } from "./paths";
@@ -591,11 +592,7 @@ if (isTauri) {
     }
   })();
   // Pop-outs share the backend vault. A switch in either window waits for both.
-  void installVaultSwitch({
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
-    reload: () => location.reload(),
-  }).catch((err) => console.error("Could not coordinate vault switches", err));
+  void installVaultSwitch(saveBarrier(ws)).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     hold(under) {
       ws.editors.hold(under);

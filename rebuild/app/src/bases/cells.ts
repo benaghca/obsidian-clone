@@ -55,7 +55,7 @@ async function writeEdit(edit: CellEdit, again: boolean): Promise<void> {
     if (!edit.target.deleted) {
       failed.set(edit, keepFailedSave({
         label: () => cellLabel(edit.key, edit.target.path),
-        ...(err instanceof NotSaved ? {} : { retry: () => inTurn(edit.target, () => writeEdit(edit, true)) }),
+        ...(err instanceof NotSaved ? { reason: err.message } : { retry: () => inTurn(edit.target, () => writeEdit(edit, true)) }),
       }));
     }
     throw err;

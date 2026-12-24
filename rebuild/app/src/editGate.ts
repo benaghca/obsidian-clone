@@ -62,10 +62,11 @@ export async function workSettled(): Promise<void> {
  * A save of an accepted edit that failed and that nothing else holds (S1208 RY integration review
  * int3): a Bases cell's write to a note that isn't open has no editor to stay unsaved in, and no
  * record in the handoff queue. Until it is saved, replaced or dropped, a close is not clean and
- * nothing is claimed kept: it tries again, then asks. `retry` is left out for one that trying again
- * can't save (the property was changed elsewhere meanwhile).
+ * nothing is claimed kept: it tries again, then asks, and so does a vault switch, whose reload would
+ * drop it. `retry` is left out for one that trying again can't save (the property was changed
+ * elsewhere meanwhile); `reason` then says why (review int4).
  */
-export interface FailedSave { label(): string; retry?(): Promise<unknown> }
+export interface FailedSave { label(): string; reason?: string; retry?(): Promise<unknown> }
 const failures = new Map<FailedSave, Promise<void> | null>();
 
 /** Keep a failed save; the returned function ends it (saved, replaced by a newer edit, or its note deleted). */
@@ -74,9 +75,14 @@ export function keepFailedSave(failure: FailedSave): () => void {
   return () => { failures.delete(failure); };
 }
 
-/** The labels of the failed saves kept; `retryable`: only those that trying again could save. */
-export function failedSaves(retryable = false): string[] {
-  return [...failures.keys()].filter((failure) => !retryable || failure.retry).map((failure) => failure.label());
+/** The labels of the failed saves kept. */
+export function failedSaves(): string[] {
+  return [...failures.keys()].map((failure) => failure.label());
+}
+
+/** The failed saves themselves: a switch's question covers the ones it named, not one kept since. */
+export function keptFailures(): FailedSave[] {
+  return [...failures.keys()];
 }
 
 /** Try every failed save again, once each at a time. One that fails again stays (or is kept anew). */
