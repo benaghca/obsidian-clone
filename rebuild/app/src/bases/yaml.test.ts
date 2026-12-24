@@ -200,6 +200,22 @@ it.each([
   expect(views(added)).toEqual([view, { type: "table", name: "Two" }]);
 });
 
+// S1208 TD review r9: it was written beside the first view's "type: table", and a key twice is no base.
+it("a layout chosen first is the first view's only type, however the empty views are written", () => {
+  const cases = [["views: []", "views:"], ["views: [ ] # mine", "views: # mine"], ["views: null  # none: []", "views:  # none: []"], ["views: ~", "views:"], ["", "views:"]];
+  for (const eol of ["\n", "\r\n"]) for (const [line, header] of cases) {
+    const top = `# top${eol}a: 1 # one${eol}`, end = line && `# end${eol}`;
+    for (const type of ["cards", "list", "table"]) {
+      const out = writeView(top + (line && line + eol) + end, "type", type);
+      expect(out).toBe(`${top}${header}${eol}  - type: ${type}${eol}    name: View${eol}${end}`);
+      expect(readYaml(out)).toEqual({ a: 1, views: [{ type, name: "View" }] });
+      // The next change is to that view.
+      expect(readYaml(writeView(out, "name", "Mine")).views).toEqual([{ type, name: "Mine" }]);
+    }
+    expect(readYaml(writeView(top + (line && line + eol) + end, "name", "Mine")).views).toEqual([{ type: "table", name: "Mine" }]);
+  }
+});
+
 it("fills views that are empty, however that is written, and keeps the comment there", () => {
   for (const [value, comment] of [["[]", " # mine: []"], ["[ ]", ""], ["null", "  # none yet"], ["~", ""]]) {
     const source = `a: 1\nviews: ${value}${comment}\n# end\n`, table = { type: "table", name: "View" };

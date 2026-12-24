@@ -60,7 +60,9 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
     if (viewIndex) throw Error("View does not exist");
     const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("");
     const suffix = views < 0 ? "" : lines.slice(views + 1).join("");
-    return prefix + `${header}${eol}  - type: table${eol}` + (key==="name"?"":`    name: View${eol}`) + block(4) + suffix;
+    // The first view: a table named View, unless the key written is one of those two.
+    const type = key === "type" ? block(4) : `    type: table${eol}`, name = key === "name" ? block(4) : `    name: View${eol}`;
+    return prefix + `${header}${eol}  - ${(type + name).slice(4)}` + (key === "type" || key === "name" ? "" : block(4)) + suffix;
   }
   let end = views + 1;
   while (end < lines.length && (!content(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;

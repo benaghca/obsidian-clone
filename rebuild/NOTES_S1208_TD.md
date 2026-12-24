@@ -196,3 +196,17 @@ The rest of the `test` list was not run again, and the real app was not opened f
 The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fix:** source without tests, +15/−4 (net +11).
+
+## Review r9 fixes
+
+**Layout as the first change to a base with no views.** `writeView` in `src/bases/write.ts` wrote its default `type: table` and then the chosen type, and a file with two `type` keys can't be read again. The chosen layout is now the first view's only `type`. A `name` as the first change takes the place of `name: View` in the same way.
+
+**Not changed:** a bare `views:` with nothing after it still answers "View does not exist" when a setting of the view is changed. The file is left as it was, and adding a view works.
+
+**Tests:** in `yaml.test.ts`, a type (cards, list, table) as the first change for `[]`, `[ ]`, `null`, `~` and no `views`, with both line ends. The text is compared exactly, comments included, and read back as one view named `View`; then the view is renamed. In the browser, Configure view → Layout → Cards for the same five forms: the saved file is compared, the tab closed, and the file opened again until its cards show.
+
+**Old code against the new tests (source of 160efac6):** the unit test and 10 browser checks fail, for each of the five forms the saved file and the reopening.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2433 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6, `test-bases-card-links` among them. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fix:** source without tests, +3/−1 (net +2).
