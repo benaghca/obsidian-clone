@@ -46,7 +46,7 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
     sync();
   };
   const written: string[] = [];
-  typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
+  const cancel = typeDates(input as unknown as HTMLInputElement, () => written.push(input.value), () => today);
   sync();
   const filled = (kind: (typeof ORDER)[number]) => buffer.length >= WIDTH[kind] || +buffer * 10 > MOST[kind];
   const set = () => {
@@ -109,6 +109,7 @@ function field(value: string, engine: "webkitgtk" | "chromium", { quiet = false,
       fire("blur");
       focused = input.value;
     },
+    cancel: () => (cancel(), sync()),
     /** A key pressed and not yet let go. */
     hold: (key: string) => {
       let prevented = false;
@@ -1536,6 +1537,34 @@ describe("typing a date as digits", () => {
     f.blur();
     expect([f.input.value, f.written]).toEqual(["", []]);
   });
+
+  for (const engine of ["webkitgtk", "chromium"] as const)
+    test(`an edit cancelled after a saved one goes back to the saved date, and leaving writes nothing more (${engine}, S1208 RY int7)`, () => {
+      const edits: [string, (f: ReturnType<typeof field>) => void][] = [
+        ["nothing typed", () => {}],
+        ["a day typed", (f) => (f.click(1), f.type("19"))],
+        ["one digit, its key still down", (f) => (f.click(1), f.hold("1"))],
+        ["a month that doesn't fit", (f) => (f.click(0), f.type("13"))],
+        ["half a date, typed on from the month", (f) => (f.click(0), f.type("110"))],
+        ["a part cleared", (f) => (f.click(1), f.press({ key: "Backspace" }))],
+      ];
+      for (const [name, edit] of edits) {
+        const f = field("2026-12-17", engine);
+        f.click(1);
+        f.type("18");
+        f.blur();
+        edit(f);
+        f.cancel();
+        expect([name, f.input.value, f.partial()]).toEqual([name, "2026-12-18", false]);
+        f.blur();
+        expect([name, f.input.value, f.written]).toEqual([name, "2026-12-18", ["2026-12-18"]]);
+        // The field takes the next edit as usual.
+        f.click(1);
+        f.type("20");
+        f.blur();
+        expect([name, f.written]).toEqual([name, ["2026-12-18", "2026-12-20"]]);
+      }
+    });
 
   test("keys with Ctrl, Enter and Escape are left to the field, even while it fills the parts", () => {
     const f = field("2026-12-02", "webkitgtk");

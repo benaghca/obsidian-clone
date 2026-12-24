@@ -132,8 +132,12 @@ function tabAway(from: HTMLElement, back: boolean) {
   else from.blur();
 }
 
-/** Follow typing in a date or datetime-local `input`; `commit` writes its value (and nothing else does). */
-export function typeDates(input: HTMLInputElement, commit: () => void, now = () => new Date()) {
+/**
+ * Follow typing in a date or datetime-local `input`; `commit` writes its value (and nothing else does).
+ * Returns what cancels the edit: the field shows the value last committed (or, with none, the one it was
+ * made with) and leaving it then writes nothing (S1208 RY integration review int7).
+ */
+export function typeDates(input: HTMLInputElement, commit: () => void, now = () => new Date()): () => void {
   const time = input.type === "datetime-local";
   let order: ReturnType<typeof partOrder> | null = null;
   // parts: what this fills (null while the field moves itself); at: the part it is on; typed: the
@@ -241,6 +245,13 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
       if (parts) held = true;
       save();
     }
+    bad.clear();
+    reset();
+    marks.clear();
+  };
+  const cancel = () => {
+    input.value = seen = saved;
+    picked = false;
     bad.clear();
     reset();
     marks.clear();
@@ -782,4 +793,5 @@ export function typeDates(input: HTMLInputElement, commit: () => void, now = () 
     took = e.key;
     show();
   });
+  return cancel;
 }

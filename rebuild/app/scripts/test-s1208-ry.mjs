@@ -885,6 +885,37 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       check(own === '2026-12-18' && drawnOnce && typed.focused && typed.shows === '2026-12-19' && failed.length === 1 && kept === '2026-12-17' && due === '2026-12-18' && !left.length,
         `18 saved from a date cell gone back to at once, the 17th put back elsewhere, then 19 typed there: refused, the 17th kept; 18 typed over it is saved (first: ${own}, same field: ${drawnOnce}, typed: ${JSON.stringify(typed)}, failed: ${JSON.stringify(failed)}, on disk: ${kept}, then: ${due}, left failed: ${JSON.stringify(left)})`);
     }
+    // Integration review int7: 18 typed over the 17th, the field left and gone back to at once (the table isn't drawn
+    // again), then Escape: before the 18th is saved, after it, and after typing 19 over it. Nothing more is written.
+    {
+      const names = { EscSoon: 'at once', EscSaved: 'once the 18th is saved', EscTyped: 'after 19 typed over the saved 18th' };
+      await run(async (names) => {
+        const { api } = await import('/src/api.ts');
+        for (const name of names) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-17\n---\n${name}\n`);
+        await ws.vault.refreshFiles();
+        window.__ryWrites = [];
+        const write = api.writeNote;
+        api.writeNote = (path, text, ...rest) => { window.__ryWrites.push(`${path} ${/^due: (.*)$/m.exec(text)?.[1]}`); return write(path, text, ...rest); };
+        window.__ryUnwatch = () => { api.writeNote = write; };
+      }, Object.keys(names));
+      for (const [name, when] of Object.entries(names)) {
+        const path = `RYB/${name}.md`, date = cell(name, 'due');
+        const drawn = await typeDue(name, '18');
+        await run((selector) => { const i = document.querySelector(selector); window.__ryCell = i; i.blur(); i.focus(); }, date);
+        if (name !== 'EscSoon') { await saved(path, 'due', '2026-12-18'); await sleep(300); }
+        const typed = name === 'EscTyped' ? await typeDue(name, '19') : await state(date);
+        const again = await run((selector) => document.querySelector(selector) === window.__ryCell, date);
+        await press('Escape');
+        const after = await state(date);
+        await sleep(800);
+        const due = await saved(path, 'due', '2026-12-18'), shown = await state(date);
+        const writes = await run((path) => window.__ryWrites.filter((w) => w.startsWith(path)), path);
+        const failed = await run(async () => (await import('/src/editGate.ts')).failedSaves());
+        check(drawn.shows === '2026-12-18' && again && typed.focused && typed.shows === (name === 'EscTyped' ? '2026-12-19' : '2026-12-18') && after.shows === '2026-12-18' && !after.focused && shown.shows === '2026-12-18' && due === '2026-12-18' && writes.length === 1 && !failed.length,
+          `18 typed over the 17th in a date cell gone back to at once, then Escape ${when}: the 18th stays, written once (same field: ${again}, before Escape: ${JSON.stringify(typed)}, after: ${JSON.stringify(after)}, then: ${JSON.stringify(shown)}, saved: ${due}, writes: ${JSON.stringify(writes)}, failed: ${JSON.stringify(failed)})`);
+      }
+      await run(() => window.__ryUnwatch());
+    }
     // Integration review int6: this window saves the 20th itself; elsewhere the 2nd is put back, and the table reads
     // it (as the app does when its watcher tells it); 15 typed over that, still focused, when the 20th is saved
     // elsewhere again. The window's own 20th is older than the row, so it doesn't excuse writing over this one.

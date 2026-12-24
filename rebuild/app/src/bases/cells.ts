@@ -5,7 +5,7 @@ import { onBackendRootChange, sourceVault } from "../vaultRoot";
 import { keepFailedSave, TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
 import { addProperty, asType, fits, readFrontmatter, sameName, setValue, type Property, type PropertyType } from "../editor/frontmatter";
-import { propertyValue } from "../editor/properties";
+import { cancelDate, propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
 import { notice } from "../shell/notice";
 import { countLanding, landingCount } from "../shell/propertyIndex";
@@ -348,12 +348,15 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   const p: Property = prop ?? { key, type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
   const type = fits(p, kind) ? kind : p.type;
   let value = fits(p, kind) ? asType(p, kind) : p.value;
+  // The value last entered in the field, which can take another edit before the table is drawn again (S1208 RY int7).
+  let entered = value;
   // Serialize rapid checkbox/list edits, reading the latest text for each write.
   let writing = Promise.resolve();
   // The note's property as this cell last knew it: as drawn, then as each write left it.
   let known: Shown = { state: stateOf(prop), at: readAt };
   const view = ws.editors.viewOf(group);
   const commit = (next: Property["value"], part: string) => {
+    entered = next;
     writing = commitCell(ws, path, key, type, next, writing, async (target, left) => {
       known = { state: left, at: landingCount() };
       if (part === "add" && el.isConnected) {
@@ -385,7 +388,8 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
     }
     if (e.key === "Escape") {
       const input = e.target as HTMLElement;
-      if (input instanceof HTMLInputElement) input.value = String(value); else if (input.isContentEditable) input.textContent = input.dataset.part === "add" ? "" : String(value);
+      // A date is written on leaving its field, which the focus below does: its edit is ended first.
+      if (input instanceof HTMLInputElement) { if (!cancelDate(input)) input.value = String(entered); } else if (input.isContentEditable) input.textContent = input.dataset.part === "add" ? "" : String(value);
       (el.closest("td") as HTMLElement)?.focus();
     }
   }, true);

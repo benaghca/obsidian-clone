@@ -2213,3 +2213,30 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - Of the 153 test and posttest commands, four fail, all known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
 - The review's nit stands: no two-window desktop test and no menu timing check in the real-app script.
 - Screenshots the runs rewrote were restored.
+
+## Integration review int7 fix (Codex, 4ba9dea7: FAIL)
+
+**Blocker, Escape undid a saved date.** 18 was typed over the 17th in a Base's date cell, and the field left and gone back to before the table was drawn again. Escape put back the value the cell was drawn with, the 17th, and moved the focus to the table cell. Leaving a date field writes it, so the 17th was written over the 18th.
+
+**What changed (`editor/dateTyping.ts`, `editor/properties.ts`, `bases/cells.ts`):**
+- A date field can be cancelled: it shows the value last entered, and what was half typed is dropped, so leaving it writes nothing. A cell's Escape does this before it moves the focus.
+- Beyond the review: Escape in a number cell also goes back to the number last entered, not the one the cell was drawn with. No test covers it.
+- Text cells are as they were. By reading, they don't write on this path: a text field compares with the text it was made with.
+
+**Tests:**
+- `test-s1208-ry.mjs` (3 new), with real typing and a real Escape: at once after going back, once the 18th is saved, and after 19 typed over it. Each checks one write, the 18th shown and on disk, and no failed save.
+- `dateTyping.test.ts` (2 new, one per engine's typing): cancelled with nothing typed, a day, one digit, a month that doesn't fit, half a date, and a part cleared. Then the next edit is written as usual.
+- On 4ba9dea7's source all 3 browser checks fail, the 17th written second. The unit tests call the new cancel, so they don't apply there.
+- Five mutants each fail: Escape not using the cancel (only in the browser), a wrong part kept, a draft kept, the value not put back, the entered value not remembered.
+
+**Limits:**
+- Escape in a date cell was checked in Chromium only. The real-app script presses Escape for the calendar, not to cancel an edit.
+- Escape doesn't cancel a date in a note's own Properties block; it never did.
+- The earlier rounds' limits stand: failed edits in page memory only, and no switch with two real windows.
+
+**Full run:** tsc, `vitest run` (155 files, 2600 tests), `test-s1208-ry.mjs` (75 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.bOz22T`) pass.
+- Of the 153 test and posttest commands, six failed. Four are known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The chain's `vitest run`: `editor/config.test.ts`, "Enter with several carets", which int5 showed depends on load. Two full runs after it pass.
+- `test-bases-card-links`: a card to scroll to wasn't on the page, a script known to be flaky. Rerun alone it passed 3 of 3 (112 checks each).
+- The review's nit stands: no menu timing check and no two-window desktop test.
+- Screenshots the runs rewrote were restored.

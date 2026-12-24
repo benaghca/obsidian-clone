@@ -173,6 +173,14 @@ export function openAlias(view: EditorView): boolean {
 
 // Date fields by the editor whose note they write (see leaveDate).
 const dateViews = new WeakMap<HTMLInputElement, EditorView>();
+const dateCancels = new WeakMap<HTMLElement, () => void>();
+
+/** Cancel what is typed in a date field: it shows its last committed value, and leaving it writes nothing. False for any other field. */
+export function cancelDate(field: HTMLElement): boolean {
+  const cancel = dateCancels.get(field);
+  cancel?.();
+  return !!cancel;
+}
 
 /**
  * Leave a date field of `view`'s note that has focus, while `view` still shows that note: what was typed
@@ -601,7 +609,7 @@ class Block {
         };
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
         // The field's only writer: typed dates, and the native change (picker, or digits the field took).
-        typeDates(input, commit);
+        dateCancels.set(input, typeDates(input, commit));
         dateViews.set(input, this.view);
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
