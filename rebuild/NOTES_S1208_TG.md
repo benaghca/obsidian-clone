@@ -350,3 +350,38 @@ All through gheavy.
 - Also run: `test-s1208-si` (72), `test-s1208-tc` (63), `test-calendar` (28), `test-daily-notes` (11), `test-settings-import` (14), `test-pdf` (15), `test-search-commands` (10), `test-tabs`,
   `test-startup-chunk`, `test-r2-s1-reload` (39), `test-r27q` (74): pass.
 - **Not run on the merge:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2 and without TE and TF).
+
+# Integration review int1 fixes (`FIX_TG_int1.md`, `REVIEW_TG_int1.md`)
+
+Both findings held up and are fixed. No Rust file changed.
+
+- **What was wrong.** "Bookmark heading under cursor" took its heading from the syntax tree, and a jump looked for a line that starts with `#`. A heading underlined with `---` or `===`
+  was saved and then not found, or a later `## ` of the same text was opened.
+- **Now** (`editor/headings.ts`, `headingTargets`): one list of a note's headings and their #targets, read from the tree. The command saves from it and `headingPos` jumps by it.
+  `headingPos` takes the editor's state in place of its text. `[[Note#Heading]]` links use the same jump, so they reach these headings too.
+- **More of the kind, found on the way and fixed:**
+  - A `# ` line inside code took the jump from the heading below it. An indented heading was not found.
+  - A heading underlined below two lines was saved by its first line only; its target is now both lines.
+  - A `#` in a heading's text (`C# notes`) divided the target. It is a space in one now: the bookmark is `#C notes`.
+  - The `---` that ends the properties made their last line a heading for the command. The Outline already left it out.
+- **Nit:** part 12 of `test-s1208-tg` opens the restored group "Shut" and looks for "inside".
+
+## Known limits of int1
+- Of two headings with the same text a bookmark or link goes to the first, as before.
+- An embed of an underlined heading's section (`![[Note#Budget]]`) is still not found: `embedSection` reads `#` lines. Link completion offers a heading of two lines by its first line,
+  which the jump does not know. Neither worked before; completion is TE's.
+
+## Tests of int1
+All through gheavy.
+- **New part 13 of `test-s1208-tg`** (7 checks): the command run below a heading, the caret moved away, the bookmark clicked, and the line the caret is on. An underlined heading with a later `## ` of
+  the same text, one with `===`, one of two lines, one below code with the same line, an indented one, `C# notes`; and no bookmark from properties alone.
+- **On db22b74e's source** all 7 fail: the first goes to the `## Budget` further down. The new check of part 12 passes there, as the fold was right.
+- **New unit tests** (6) in `headings.test.ts`: the targets of each kind, and that each leads back to its line. Older tests of `headingPos` pass a state; so does `test-links-embeds-edge.mjs`.
+- `tsc`: pass. `vitest`: 2509 of 2509. `test-s1208-tg`: 93 checks pass. `test-s1208-tf`: 103. `audit:offline`: pass.
+- **Failed on the way:** the first run stopped on two test files not yet changed for the new `headingPos` (`searchPropsEdge.test.ts`, `test-links-embeds-edge.mjs`); no app source changed after it.
+  In the second, "sorts 10,000 rows inside the 50ms ceiling" (`bases/edge.test.ts`) took 57 ms; it passed alone and in the whole suite after that.
+- Also run, as links use the jump: `test-s1208-te` (91), `test-links-embeds-edge` (144), `test-links-embeds-edge-browser` (49), `test-link-subpaths` (47), `test-startup-chunk`: pass.
+- **Not run:** the rest of the `npm test` list, the real app, and `cargo test`, as no Rust file changed.
+
+## Net change with int1
+App source without tests, against db22b74e: +32 −27 over 4 files.

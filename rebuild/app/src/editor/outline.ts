@@ -13,21 +13,22 @@ export interface Heading {
   from: number;
 }
 
-export function headingsFromTree(tree: Tree, doc: Text): Heading[] {
-  const out: Heading[] = [];
+/** `source`: its markdown on one line, without the `#`s or the underline. A link's or bookmark's #target is made from it. */
+export function headingsFromTree(tree: Tree, doc: Text): (Heading & { source: string })[] {
+  const out: (Heading & { source: string })[] = [];
   const cursor = tree.cursor();
   if (!cursor.firstChild()) return out;
   do {
     const name = cursor.name;
     if (name.startsWith("ATXHeading") || name.startsWith("SetextHeading")) {
-      const node = cursor.node;
-      out.push({ level: Number(name.slice(-1)), text: headingText(doc, node), from: node.from });
+      const node = cursor.node, source = headingSource(doc, node);
+      out.push({ level: Number(name.slice(-1)), text: plainText(source), source, from: node.from });
     }
   } while (cursor.nextSibling());
   return out;
 }
 
-function headingText(doc: Text, node: SyntaxNode): string {
+function headingSource(doc: Text, node: SyntaxNode): string {
   let raw: string;
   if (node.name.startsWith("ATXHeading")) {
     raw = doc.sliceString(node.from, node.to).replace(/^#{1,6}[ \t]*/, "").replace(/[ \t]+#+[ \t]*$/, "");
@@ -35,7 +36,7 @@ function headingText(doc: Text, node: SyntaxNode): string {
     const underline = node.getChild("HeaderMark");
     raw = doc.sliceString(node.from, underline ? underline.from : node.to);
   }
-  return plainText(raw);
+  return raw.replace(/\s+/g, " ").trim();
 }
 
 /** Markdown inline syntax reduced to the text a reader sees. */

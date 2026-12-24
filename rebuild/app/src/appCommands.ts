@@ -6,7 +6,6 @@
 
 import { startCompletion } from "@codemirror/autocomplete";
 import { addCursorAbove, addCursorBelow, deleteLine, moveLineDown, moveLineUp } from "@codemirror/commands";
-import { syntaxTree } from "@codemirror/language";
 import type { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
@@ -22,13 +21,12 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
-import { headingLabel, headingTarget } from "./editor/headings";
+import { headingTargets } from "./editor/headings";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
 import { cellInsertion, guardEffects } from "./editor/tables";
-import { headingsFromTree } from "./editor/outline";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -362,9 +360,8 @@ export function registerAppCommands(parts: AppParts) {
   /** The heading of the section the caret is in, as a link writes it ("" outside any). */
   const headingAtCaret = () => {
     if (!hasNote()) return "";
-    const { doc, selection } = ws.view.state;
-    const heading = headingsFromTree(syntaxTree(ws.view.state), doc).findLast((it) => it.from <= selection.main.head);
-    return heading ? headingTarget(headingLabel(doc.lineAt(heading.from).text)) : "";
+    const { state } = ws.view, { head } = state.selection.main;
+    return headingTargets(state, state.doc.lineAt(head).to).findLast((it) => it.from <= head)?.target ?? "";
   };
 
   const action = (id: string, name: string, icon: IconName | undefined, run: Command["run"], hotkeys?: Command["hotkeys"]): Command =>

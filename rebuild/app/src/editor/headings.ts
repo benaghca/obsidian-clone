@@ -1,15 +1,30 @@
 // Find a heading by its visible text, for links that carry #heading, or a
 // block by its id, for links that carry #^id.
 
-import type { Text } from "@codemirror/state";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import type { EditorState, Text } from "@codemirror/state";
+import { frontmatterField } from "./frontmatter";
+import { headingsFromTree } from "./outline";
 
 /** Heading source without ATX markers or a trailing block ID. */
 export const headingLabel = (text: string) => text.replace(/^#{1,6}[ \t]*/, "").replace(/[ \t]+\^[a-zA-Z0-9-]+[ \t]*$/, "").replace(/[ \t]+#+[ \t]*$/, "").trim();
-/** Obsidian drops pipes and collapses spaces in heading link targets. */
-export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/\s+/g, " ").trim();
+/** Obsidian drops pipes and collapses spaces in heading link targets. A # would divide the target ("A#B" is B under A), so it is a space in one. */
+export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/[\s#]+/g, " ").trim();
 
 /** Whether a link's "#..." target names a block ("^id", or "A#^id") rather than a heading. */
 export const isBlockTarget = (heading: string) => headingTarget(heading.split("#").pop()!).startsWith("^");
+
+/**
+ * The headings down to `to`, as #targets, with the start of each one's line. What is bookmarked and what a target
+ * jumps to are both read here, so that they are the same heading: `#` lines and underlined ones, not a line of code,
+ * nor the properties, whose closing --- is an underline to the parser.
+ */
+export function headingTargets(state: EditorState, to = state.doc.length): { target: string; from: number }[] {
+  const body = state.field(frontmatterField, false)?.end ?? 0;
+  return headingsFromTree(ensureSyntaxTree(state, to, 1000) ?? syntaxTree(state), state.doc)
+    .filter((h) => h.from >= body)
+    .map((h) => ({ target: headingTarget(headingLabel(h.source)), from: state.doc.lineAt(h.from).from }));
+}
 
 /**
  * Start of the first heading line whose text matches (case-insensitively);
@@ -18,19 +33,11 @@ export const isBlockTarget = (heading: string) => headingTarget(heading.split("#
  * there; blank lines above an id are skipped, and with no block above it
  * the id does not resolve.
  */
-export function headingPos(doc: Text, heading: string): number | null {
+export function headingPos(state: EditorState, heading: string): number | null {
   const want = headingTarget(heading.split("#").pop()!).toLowerCase();
   if (!want || want === "^") return null;
-  if (isBlockTarget(heading)) return blockPos(doc, want);
-  let pos = 0;
-  for (const text of doc.iterLines()) {
-    if (text.startsWith("#")) {
-      const m = /^#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(text);
-      if (m && headingTarget(headingLabel(text)).toLowerCase() === want) return pos;
-    }
-    pos += text.length + 1;
-  }
-  return null;
+  if (isBlockTarget(heading)) return blockPos(state.doc, want);
+  return headingTargets(state).find((h) => h.target.toLowerCase() === want)?.from ?? null;
 }
 
 /**

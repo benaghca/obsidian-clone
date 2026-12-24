@@ -707,7 +707,7 @@ export class Workspace {
     const view = this.editors.viewOf(group);
     const doc = view.state.doc;
     const line = opts.line ? doc.line(Math.min(opts.line, doc.lines)) : null;
-    const pos = line ? line.from : opts.heading ? headingPos(doc, opts.heading) : null;
+    const pos = line ? line.from : opts.heading ? headingPos(view.state, opts.heading) : null;
     if (pos === null) {
       view.focus();
       return;

@@ -17,6 +17,7 @@
 // script Grove puts in WebKit's PDF viewer (run here in a stand-in for it), and the calendar over New Year.
 // With S1208 TE and TF merged in: a bookmark group asked for while the app starts, with the sidebar left closed on
 // another view; and the Bookmarks view, a bookmarked search and "Bookmark current search" with TF's saved sidebar.
+// After integration review int1: "Bookmark heading under cursor" and a click on what it made end at the same heading.
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -525,11 +526,46 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     await reload();
     const back = await rows();
     check(await run(() => !!document.querySelector('.bookmarks-list')?.offsetParent) && back.includes('Shut') && !back.some((r) => r.trim() === 'inside'), `after a restart the sidebar is on Bookmarks, and the closed group is closed (${JSON.stringify(back)})`);
+    await clickText('.bookmarks-list .tree-item-inner', 'Shut'); await sleep(200);
+    check((await rows()).includes('  inside'), `and opened, it still has what was in it (${JSON.stringify(await rows())})`);
 
     const searches = () => run(() => settings.bookmarks.filter((i) => i.type === 'search').map((i) => i.query));
     const before = await searches();
     await run(() => { grove.run('bookmarks:bookmark-current-search'); });
     check(JSON.stringify(await searches()) === JSON.stringify([...before, `${word}s`]), `"Bookmark current search" has the search that came back with the sidebar (${JSON.stringify([before, await searches()])})`);
+  });
+
+  await part('13. a heading bookmarked, and gone back to', async () => {
+    // [what, the note, the text of the heading's line, what the bookmark says]
+    const cases = [
+      ['an underlined heading, with a "## " of the same text further down', 'Start.\n\nBudget\n------\n\nHERE\n\n## Budget\n\nLater.\n', 'Budget', 'Budget'],
+      ['one underlined with "="', 'Start.\n\nPlan\n===\n\nHERE\n', 'Plan', 'Plan'],
+      ['an underlined one of two lines', 'Start.\n\nCosts and\nincome\n---\n\nHERE\n', 'Costs and', 'Costs and income'],
+      ['one below code with the same line in it', 'Start.\n\n```sh\n# Setup\n```\n\n# Setup\n\nHERE\n', '# Setup', 'Setup', 7],
+      ['an indented one', 'Start.\n\n  ## Inset\n\nHERE\n', '  ## Inset', 'Inset'],
+      ['one with a # in it', 'Start.\n\n## C# notes\n\nHERE\n', '## C# notes', 'C notes'],
+    ];
+    await run(() => { grove.run('bookmarks:open'); });
+    for (const [n, [what, text, line, label, number]] of cases.entries()) {
+      const name = `Head ${n}`;
+      await note(`TG/${name}.md`, text);
+      const caret = () => run(() => { const at = ws.view.state.doc.lineAt(ws.view.state.selection.main.head); return { path: ws.active.path, line: at.number, text: at.text }; });
+      const want = number ?? text.split('\n').indexOf(line) + 1;
+      await run((at) => { ws.view.dispatch({ selection: { anchor: at } }); grove.run('bookmarks:bookmark-current-heading'); }, text.indexOf('HERE'));
+      await sleep(150);
+      const made = (await rows()).at(-1);
+      await run(() => ws.view.dispatch({ selection: { anchor: 0 } }));
+      await run((sel) => { [...document.querySelectorAll(sel)].at(-1).scrollIntoView({ block: 'nearest' }); }, BM);
+      await clickText(BM, made); await sleep(400);
+      const at = await caret();
+      check(made === `${name}#${label}` && at.path === `TG/${name}.md` && at.line === want && at.text === line, `${what}: a click on its bookmark goes to it (${made}, line ${at.line} of ${want}: ${JSON.stringify(at.text)})`);
+    }
+    // The line that ends the properties underlines the one above it, but that is no heading.
+    await note('TG/Head props.md', '---\ntitle: x\n---\n\nHERE\n');
+    const before = (await rows()).length;
+    await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); grove.run('bookmarks:bookmark-current-heading'); });
+    await sleep(150);
+    check((await rows()).length === before, `with no heading above, the properties are not taken for one (${(await rows()).at(-1)})`);
   });
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);
