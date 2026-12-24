@@ -22,13 +22,11 @@ No crash, and no text lost from a file. Findings 1 to 6 silently made links open
 
 **Before:** both links were dead. **After, and Obsidian:** `Compost.md` and `diagram-0.png`. Links that still work are not touched. Where the short link would open a note of the same name in the vault folder, `./` is written (review r1).
 
-### 3. A table's `[[Note\|alias]]` does not follow a rename (fixed)
-The index counted these links, so nothing warned. TH has the same one-line fix on its branch. This branch uses TH's line, so the two merge cleanly.
+### 3. A Markdown link with brackets in its text does not follow a rename (fixed)
+Such as `[![pic](a.png)](Note.md)`. The same happens to a table's `[[Note\|alias]]`, which is TH's: see "Logged, not fixed".
 
-A Markdown link with brackets in its text was missed as well, such as `[![pic](a.png)](Note.md)`. Also fixed.
-
-### 4. A rename rewrites code in lists and quotes (fixed)
-A fence indented in a list item, or after `>`, was not seen as code, so `[[Orion plan]]` inside it was changed. Obsidian leaves it alone. **After:** so does Grove, and an unclosed fence ends with its list item or quote.
+### 4. A rename rewrites code in lists (fixed)
+A fence indented in a list item was not seen as code, so `[[Orion plan]]` inside it was changed. Obsidian leaves it alone. **After:** so does Grove, and an unclosed fence ends with its list item. Code in quotes is TH's: see "Logged, not fixed".
 
 ### 5. Renaming a note to "Issue #12" breaks every link to it for good (fixed)
 **Before:** no warning. All links became `[[Issue #12]]`, which opens a note "Issue". Renaming the note back did not repair them.
@@ -82,9 +80,11 @@ TE logged this. Obsidian closes the note. Here it stays, because its text may be
 
 ## Logged, not fixed
 
+- **A table's `[[Note\|alias]]` does not follow a rename (TH's area: tables).** The rename reads the target as `Note\`, finds no note and changes nothing. The index counts the link, so nothing warns. A link that another note takes over is not repaired there either. TH has a one-line fix on its branch (`WIKILINK` in `src/links/internal.ts`). This branch had the same line until review r4.
+- **A rename rewrites `[[links]]` in fenced code inside a quote (TH's area: blockquotes).** Steps: put `[[Orion plan]]` in fenced code whose lines all start with `>`, then rename `Orion plan`. The code is changed; Obsidian leaves it alone. This branch had a fix until review r4, in `fenceReader` (`src/links/internal.ts`, commit ce412ca0), which TH can take. TH's branch has none at 4bd0d89d.
 - **F2 after clicking a folder in the explorer renames the open note**, not the folder (TG's area).
-- **Links in an indented code block (four spaces, no fence) are still rewritten.** Earlier tests ask for this. A quote inside a list item is not followed when looking for code either.
-- **The backlinks index counts links in fenced code inside lists and quotes** (Rust `index/parse.rs`). They are listed as backlinks (TD's area), but no longer changed.
+- **Links in an indented code block (four spaces, no fence) are still rewritten.** Earlier tests ask for this.
+- **The backlinks index counts links in fenced code inside lists and quotes** (Rust `index/parse.rs`). They are listed as backlinks (TD's area).
 - **Ctrl+Z in a find or replace field does not undo typing** in WebKitGTK.
 - **Links are not updated after a rename made outside Grove.** Obsidian does not either.
 

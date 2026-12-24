@@ -454,8 +454,8 @@ const outsideHolds = new Map<readonly string[], () => void>();
 const OUTSIDE_HOLD_MS = 10_000;
 /**
  * Open and renamed files, by their old path, that the last file list had neither there nor at `to`, where the renames so
- * far took them, or that a change still to be followed takes on from `to`, where another file may be by now: a later batch
- * says where they are (S1208 TI review r2, r3). Saves to them wait.
+ * far took them, or that a change still to be followed takes from `to`, where another file may be by now: a later batch
+ * says where they are (S1208 TI review r2, r3, r4). Saves to them wait.
  */
 const adrift = new Map<string, { to: string; end: () => void }>();
 
@@ -512,8 +512,8 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: r
     }
     return path;
   };
-  /** Whether a rename still to be followed takes the file at `path` on: what the list has there may be another one. */
-  const leaves = (path: string) => coming.some(({ kind, paths: [from, to] }) => kind === "rename" && !!from && !!to && isUnder(path, from));
+  /** Whether a change still to be followed takes the file at `path` on, deletes it or puts another in its place: the list may have that one there. */
+  const leaves = (path: string) => coming.some(({ kind, paths }) => (kind === "remove" || (kind === "rename" && paths.length > 1)) && paths.some((p) => isUnder(path, p)));
   const known = new Map<string, string>();
   /** The path a tab, a buffer or a bookmark at `path` goes on with. Asked again after the move, it answers as before it. */
   const swap = (path: string): string => {

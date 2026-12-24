@@ -348,31 +348,24 @@ test("a rename follows Markdown links in angle brackets, with parentheses in the
 
 const vaultOf = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
 
-test("a rename follows links in table cells, and around pictures or brackets (S1208 TI)", () => {
+test("a rename follows links around pictures or brackets (S1208 TI)", () => {
   const rewrite = (text: string) => rewriteLinks(text, "Home.md", "Plan.md", "Road map.md", vaultOf("Home.md", "Plan.md"), vaultOf("Home.md", "Road map.md"), { format: "shortest", wikilinks: true });
-  expect(rewrite("| [[Plan\\|the plan]] | [[Plan#Goals\\|goals]] | ![[Plan\\|300]] | [[Plan]] |")).toEqual({
-    text: "| [[Road map\\|the plan]] | [[Road map#Goals\\|goals]] | ![[Road map\\|300]] | [[Road map]] |",
-    count: 4,
-  });
   expect(rewrite("[![pic](a.png)](Plan.md) [see [1] here](Plan.md#A) [![[Plan]]](Plan.md)").text).toBe("[![pic](a.png)](Road%20map.md) [see [1] here](Road%20map.md#A) [![[Road map]]](Road%20map.md)");
   // Not links: no opening bracket, and a wikilink followed by brackets.
   expect(rewrite("a](Plan.md) [[x]](Plan.md)").count).toBe(0);
 });
 
-test("a rename leaves fenced code in lists and quotes alone, and ends the fence with them (S1208 TI)", () => {
+test("a rename leaves fenced code in lists alone, and ends the fence with them (S1208 TI)", () => {
   const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
   const code = [
     ["- item", "    ```", "    [[Old]]", "    ```"],
     ["- ```", "  [[Old]]", "  ```"],
     ["1. one", "   - two", "     ~~~js", "     [[Old]]", "", "     [[Old]]", "     ~~~"],
-    ["> ```", "> [[Old]]", "> ```"],
-    ["> - x", ">   ```", ">   [[Old]]", ">   ```"],
     ["- [ ] task", "\t```", "\t[[Old]]", "\t```"],
     ["```", "> [[Old]]", "- [[Old]]", "```"],
   ];
   for (const lines of code) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
-  // A fence nobody closed ends where its quote or list item does.
-  expect(rewrite(["> ```", "> [[Old]]", "[[Old]]"])).toEqual(["> ```", "> [[Old]]", "[[New]]"]);
+  // A fence nobody closed ends where its list item does.
   expect(rewrite(["- ```", "  [[Old]]", "- [[Old]]"])).toEqual(["- ```", "  [[Old]]", "- [[New]]"]);
   // Links in ordinary list items and quotes still follow.
   expect(rewrite(["- [[Old]]", "    - [[Old]]", "> [[Old]]", "> - [[Old]]"])).toEqual(["- [[New]]", "    - [[New]]", "> [[New]]", "> - [[New]]"]);

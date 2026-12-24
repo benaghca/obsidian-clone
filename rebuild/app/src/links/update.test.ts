@@ -604,7 +604,7 @@ const collision = async (text: string, folder = "O'Brien") => {
   const failed = vi.fn();
   await updateLinks(ws, "Z", "0", before, ["Home.md"], style, null, failed);
   const written = vi.mocked(updateNoteText).mock.calls[0]?.[2] ?? null;
-  const props = (note: string) => Object.fromEntries((readFrontmatter(Text.of(note.split(/\r?\n/)))!.props ?? []).map((p) => [p.key, p.type === "unknown" ? null : p.value]));
+  const props = (note: string) => Object.fromEntries((readFrontmatter(Text.of(note.split(/\r?\n/)))?.props ?? []).map((p) => [p.key, p.type === "unknown" ? null : p.value]));
   return { written, props: props(written ?? text), failed: failed.mock.calls[0]?.[0] ?? null };
 };
 
@@ -637,4 +637,23 @@ test("a link the properties' YAML can't hold is left, and its note reported (S12
   expect(written).toBeNull();
   expect(failed).toEqual(["Home.md"]);
   expect((await collision("---\nrelated: [[Plan]]\n---\n")).written).toBe("---\nrelated: [[O'Brien/Plan]]\n---\n");
+});
+
+test("a link right after a quoted name in the properties' brackets is escaped as well (S1208 TI review r4)", async () => {
+  const { written, failed } = await collision(`---\nmeta: {"related":'[[Plan]]'}\n---\n`);
+  expect(failed).toBeNull();
+  expect(written).toBe(`---\nmeta: {"related":'[[O''Brien/Plan]]'}\n---\n`);
+});
+
+test("properties too long or not YAML are left when the link needs care there, and the note reported (S1208 TI review r4)", async () => {
+  const long = `---\nrelated: '[[Plan]]'\n${Array.from({ length: 2000 }, (_, i) => `k${i}: ${i}\n`).join("")}---\n[[Plan]]\n`;
+  const broken = "---\nrelated: '[[Plan]]'\nother: 'a' b\n---\n[[Plan]]\n";
+  for (const note of [long, broken]) {
+    vi.mocked(updateNoteText).mockClear();
+    const { written, failed } = await collision(note);
+    expect(written).toBeNull();
+    expect(failed).toEqual(["Home.md"]);
+    // A name that needs no care anywhere is still followed.
+    expect((await collision(note, "M")).written).toBe(note.replaceAll("[[Plan]]", "[[M/Plan]]"));
+  }
 });

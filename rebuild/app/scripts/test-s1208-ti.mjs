@@ -2,7 +2,7 @@
 // (rebuild/S1208_TI_FINDINGS.md). Real keys, clicks and drags in headless Chromium.
 //
 // 1. A rename or move left links on the wrong file: a note that took another's name took its [[links]], a moved note's
-//    own "../" links broke, a table's [[Note\|alias]] kept the old name, and code in lists and quotes was rewritten.
+//    own "../" links broke, and code in lists was rewritten.
 //    A name no link can hold ("Issue #12") broke every link to the note for good.
 // 2. A note renamed outside Grove kept its tab on the old name, and the next key wrote a second note there. One deleted
 //    outside looked untouched.
@@ -59,7 +59,7 @@ await withBrowser(async ({ send, run, press, click, double, move, check }) => {
     'TI/Ideas/Soil.md': '# Soil\n',
     'TI/Ideas/Quiet hours.md': '# Quiet\n',
     'TI/Draft.md': 'a draft\n',
-    'TI/Status.md': '| a | [[Orion plan\\|the plan]] |\n| - | - |\n| b | [[Orion plan#Orion\\|goals]] |\n\n[[Orion plan]] `[[Orion plan]]`\n\n- code\n    ```\n    [[Orion plan]]\n    ```\n\n> ```\n> [[Orion plan]]\n> ```\n',
+    'TI/Status.md': '[[Orion plan|the plan]] [[Orion plan#Orion|goals]]\n\n[[Orion plan]] `[[Orion plan]]`\n\n- code\n    ```\n    [[Orion plan]]\n    ```\n',
     'TI/Linker.md': 'See [[Quiet hours]] and [[Rainy day list]].\n',
     'TI/Find.md': 'Greek $\\theta$ here\nfoo1 foo22\n',
     'TI/Props.md': '---\ntitle: One\ncount: 3\npeople:\n  - Ann\n  - Ben\n---\nBody\n',
@@ -81,8 +81,8 @@ await withBrowser(async ({ send, run, press, click, double, move, check }) => {
 
   // --- 1. Links.
   await rename('TI/Work/Orion plan.md', 'Orion map');
-  let [ok, got] = await settled('TI/Status.md', '| a | [[Orion map\\|the plan]] |\n| - | - |\n| b | [[Orion map#Orion\\|goals]] |\n\n[[Orion map]] `[[Orion plan]]`\n\n- code\n    ```\n    [[Orion plan]]\n    ```\n\n> ```\n> [[Orion plan]]\n> ```\n');
-  check(ok, `a rename updates links in table cells, and no code (${got})`);
+  let [ok, got] = await settled('TI/Status.md', '[[Orion map|the plan]] [[Orion map#Orion|goals]]\n\n[[Orion map]] `[[Orion plan]]`\n\n- code\n    ```\n    [[Orion plan]]\n    ```\n');
+  check(ok, `a rename updates links, and no code (${got})`);
   await rename('TI/Draft.md', 'Quiet hours');
   [ok, got] = await settled('TI/Linker.md', 'See [[TI/Ideas/Quiet hours]] and [[Rainy day list]].\n');
   check(ok, `a note taking the name of another leaves that one's links on it (${got})`);

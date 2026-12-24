@@ -256,8 +256,7 @@ export function linkTargets(files: readonly { path: string; is_dir: boolean }[],
   };
 }
 
-/** In a table the "|" is written "\|" (`[[Note\|alias]]`, `![[pic.png\|300]]`): its backslash is no part of the target (S1208 TH). */
-const WIKILINK = /(!?)\[\[([^\]|#\n]*?)(#[^\]|\n]*?)?(\\?\|[^\]\n]*)?\]\]/g;
+const WIKILINK = /(!?)\[\[([^\]|#\n]*)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]/g;
 /**
  * A Markdown link from the end of its text: "](", then its destination, in `<angle brackets>` (group 1, spaces allowed) or
  * not (group 2, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them
@@ -274,7 +273,7 @@ function linkText(line: string, close: number): "link" | "embed" | null {
   }
   return null;
 }
-/** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the quote or list item it is in. */
+/** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the list item it is in. */
 const FENCE = /^(`{3,}|~{3,})(.*)$/;
 const LIST_MARK = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
 
@@ -285,36 +284,23 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
   return { indent: column, rest: text.slice(i) };
 }
 
-/** `line` without its leading `>` marks, `most` at most, and how many there were. */
-function unquoted(line: string, most = Infinity): { quotes: number; text: string } {
-  let quotes = 0;
-  for (let m; quotes < most && (m = /^ {0,3}> ?/.exec(line)); quotes++) line = line.slice(m[0].length);
-  return { quotes, text: line };
-}
-
 /**
- * Tells, line by line, which lines of a note are fenced code (the fences included). A fence in a quote or a list
- * item is indented with it, and ends with it. Not every CommonMark container is followed: a quote inside a list
- * item is read as text.
+ * Tells, line by line, which lines of a note are fenced code (the fences included). A fence in a list item
+ * is indented with it, and ends with it. A quote is read as text (round TH's area).
  */
 function fenceReader(): (line: string) => boolean {
-  let fence: { marker: string; len: number; quotes: number; indent: number } | null = null;
-  let items: number[] = [], depth = 0; // where the text of each open list item starts
+  let fence: { marker: string; len: number; indent: number } | null = null;
+  const items: number[] = []; // where the text of each open list item starts
   return (line) => {
+    let { indent, rest } = indentOf(line);
     if (fence) {
-      const { quotes, text } = unquoted(line, fence.quotes);
-      const { indent, rest } = indentOf(text);
-      if (quotes === fence.quotes && (!rest || indent >= fence.indent)) {
+      if (!rest || indent >= fence.indent) {
         const f = FENCE.exec(rest);
         if (f && indent - fence.indent <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) fence = null;
         return true;
       }
-      fence = null; // its quote or list item ended
+      fence = null; // its list item ended
     }
-    const { quotes, text } = unquoted(line);
-    if (quotes !== depth) items = [];
-    depth = quotes;
-    let { indent, rest } = indentOf(text);
     if (!rest) return false;
     while (items.length && indent < items[items.length - 1]) items.pop();
     const within = () => indent - (items[items.length - 1] ?? 0) <= 3;
@@ -326,7 +312,7 @@ function fenceReader(): (line: string) => boolean {
     }
     const f = within() ? FENCE.exec(rest) : null;
     if (!f || (f[1][0] === "`" && f[2].includes("`"))) return false;
-    fence = { marker: f[1][0], len: f[1].length, quotes, indent: items[items.length - 1] ?? 0 };
+    fence = { marker: f[1][0], len: f[1].length, indent: items[items.length - 1] ?? 0 };
     return true;
   };
 }
@@ -514,7 +500,7 @@ export function rewriteLinks(
         steps ||= 1;
       }
       if (!steps) continue;
-      const text = toYaml(target, kind);
+      const text = toYaml(target, kind, line.slice(start, end));
       written?.({ wiki: true, embed, target, to: dest, ...(text === null && { unwritable: true }) });
       if (text !== null) edits.push({ at: start, end, text, steps });
     }
@@ -550,7 +536,7 @@ export function rewriteLinks(
         steps ||= 1;
       }
       if (!steps) continue;
-      const text = toYaml(dest, kind);
+      const text = toYaml(dest, kind, line.slice(start, end));
       written?.({ wiki: false, embed, target: dest, to: moved, ...(text === null && { unwritable: true }) });
       if (text !== null) edits.push({ at: start, end, text, steps });
     }

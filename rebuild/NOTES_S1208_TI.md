@@ -11,7 +11,7 @@ A day in the real app on ab4e78d8, weighted on the quick switcher, renames and l
 ## What changed
 
 ### Renames and links
-- **`src/links/internal.ts`:** `rewriteLinks` takes an optional `keep`: the files before and after the move. A link that no move takes is rewritten when it would now open another file, or none. `WIKILINK` is TH's line, for `\|` in tables. `MDLINK` starts at `](`, so a link's text may hold brackets. `fenceReader` finds fences in lists and quotes.
+- **`src/links/internal.ts`:** `rewriteLinks` takes an optional `keep`: the files before and after the move. A link that no move takes is rewritten when it would now open another file, or none. `MDLINK` starts at `](`, so a link's text may hold brackets. `fenceReader` finds fences in lists.
 - **`src/links/update.ts`:** `moveReach` adds the notes to read: those that link to a file whose name is taken, and moved notes that link to something that stays. `misread` also refuses a note name no link can hold (`# [ ] |`).
 - **`src/fileOps.ts`:** a rename uses both, and shows a notice for such a name.
 
@@ -72,12 +72,14 @@ These are the results for bf718846, before review r1. Its section below has the 
 - After a selection of several lines fills the find field, editing that field makes its `\n` two plain characters.
 - After a rename outside Grove, links to the note are not updated. Obsidian does not do it either.
 - Until the link index is read, a folder move reads every note in the folder, not only those that link out.
-- A quote inside a list item is not followed when looking for fenced code.
+- Links in a table with `\|`, and code in quotes: left to TH since review r4 (see the findings).
+- In properties longer than 2,000 lines, or that Grove can't follow, a link whose old or new path has a character YAML may read as its own (`'`, `"`, `,`, `: `, ` #`, brackets) is not written, and the note is named in the notice. One already written with doubled apostrophes there is not recognized as a link to that file, and nothing says so.
+- A file that replaces a renamed one is only told apart if the watcher's event for it has come by the time the file list is in.
 - Links in an indented code block without a fence are still rewritten; earlier tests ask for this.
 
 ## Merging with the other rounds
 
-- **TH** has the same `WIKILINK` line. **TD** exports `bareTarget` from the same file.
+- **TH** changes the `WIKILINK` line, which is as on main here since review r4. **TD** exports `bareTarget` from the same file.
 - **TG** changes imports and Enter in `editor.ts`, and adds `typedItems` in `frontmatter.ts`.
 - **RY** changes `properties.ts` (date fields, `render`, `dispatch`), as this round does. That merge needs the most care.
 
@@ -196,3 +198,31 @@ The binary from the r1 re-check (no Rust changed since) with this branch's r3 fr
 | The same, 0.1 to 0.3 s | **the tab stays on the name in between** (see Known gaps: the safe-save rule) |
 
 The order in the review (the second rename comes while the list is being read) could not be made to happen by hand. Only the unit test covers it.
+
+## Review r4 fixes
+
+Review: `REVIEW_TI_r4.md` (FAIL on ce412ca0).
+
+### What changed
+1. **A repair could still break quoted YAML (blocker).** `yamlText.ts` now follows a value right after the colon of a quoted name in brackets (`{"related":'[[Plan]]'}`), brackets by kind, and values that start on a later line. When a line is not YAML, uses something it does not follow (a `?` key), or the properties are longer than 2,000 lines, everything in them is "unsure". There a link is written only if the old and the new one consist of characters that mean the same in quotes, without them and in brackets. Otherwise the note is left as it is and named in the notice. An escape in double quotes that is not read here, and a control character, are refused too.
+2. **A pending deletion or replacement could still take a note's typing (blocker).** `followChanges` also waits when a change that has come since the file list was asked for deletes the destination, or renames something onto it, or does so with a folder it is in. The next batch then decides as it would have in one: the tab stays on the old name, and unsaved text is saved there again.
+3. **Overlap with TH.** The fixes for `\|` in tables and for fenced code in quotes are taken out, with their tests and their part of the browser script. Both are logged for TH in the findings. The `WIKILINK` line is as on ab4e78d8 again.
+
+### Tests
+All through `gheavy`, except the comparison with Ruby.
+
+| Check | Result |
+|---|---|
+| `tsc` | clean |
+| `vitest`, all | 2450 passed in 158 files |
+| `test-s1208-ti.mjs` | 71 passed |
+| `audit:offline` | passed |
+| 35 nearby browser scripts | passed |
+| `followOutside.test.ts` once more, after its new test was split into five | 17 passed, `tsc` clean |
+
+- **On ce412ca0's source:** in `update.test.ts` both new tests fail (`'[[O'Brien/Plan]]'` is written). In `yamlText.test.ts` the new test and the extended r3 one fail. In `followOutside.test.ts` all five new cases fail, each in the split delivery, where the tab moves to the replacement. They stop there, so their later checks (undo, saved files, both deliveries alike) only ran here.
+- After the split, only that file and `tsc` were run again, not all of `vitest`.
+- **First run:** 2 of 112 tests failed, both through mistakes in the tests (a marker that YAML reserves, and a helper that could not read a note without properties).
+- `test-s1208-ti.mjs` lost TH's cases and gained none. It passes on ce412ca0 too, so it says nothing about the two blockers.
+- **Scratch check, not on the branch:** 42,000 made-up properties went through `rewriteLinks` for seven folder names (`O'Brien`, `Smith, John`, `a: b` and so on), and Ruby's YAML parser read them before and after. 26,147 rewritten ones that were valid before were compared. All stayed valid, and every text was as before apart from the links. In 328 of them a link in a nested list (`[[["[[Plan]]"`) was not followed: `WIKILINK` starts at the first `[[`. Not compared: Markdown links into a folder with `#` in its name, which `misread` refuses later.
+- **Not run:** the real app for r4, the other steps of the full browser suite, `cargo test` (no Rust changed), and any comparison with Obsidian.

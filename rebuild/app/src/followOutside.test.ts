@@ -262,6 +262,56 @@ test("a new file under a name the note only passed through does not get its typi
   }
 });
 
+type Change = Parameters<typeof emit>[0];
+const renamed = (from: string, to: string): Change => ({ kind: "rename", paths: [from, to] });
+const replaced: [what: string, a: string, b: string, first: Change, then: Change[]][] = [
+  ["deleted and made again", "A.md", "B.md", renamed("A.md", "B.md"), [{ kind: "remove", paths: ["B.md"] }, { kind: "create", paths: ["B.md"] }]],
+  ["replaced by another file", "A.md", "B.md", renamed("A.md", "B.md"), [renamed("D.md", "B.md")]],
+  // The same with the folder it is in.
+  ["its folder deleted and made again", "Box/A.md", "Crate/A.md", renamed("Box", "Crate"), [{ kind: "remove", paths: ["Crate"] }, { kind: "create", paths: ["Crate", "Crate/A.md"] }]],
+  ["its folder replaced by another", "Box/A.md", "Crate/A.md", renamed("Box", "Crate"), [renamed("Other", "Crate")]],
+  ["replaced in its renamed folder", "Box/A.md", "Crate/A.md", renamed("Box", "Crate"), [renamed("D.md", "Crate/A.md")]],
+];
+test.each(replaced)("a file put where a renamed note just went does not get its typing (S1208 TI review r4): %s", async (_, a, b, first, then) => {
+  const ends: unknown[] = [];
+  for (const split of [false, true]) {
+    const what = split ? "two batches" : "one batch";
+    const { tab, type, undoLast, text } = await opened(a, { [a]: "one" });
+    const waiting = lateReads();
+    type(" two");
+    disk = new Map([[b, "one"]]); // the replacement has the same text, so no conflict would stop a save
+    emit(first);
+    if (split) await settle(100);
+    for (const change of then) emit(change);
+    if (!split) await settle(100);
+    expect(waiting, what).toHaveLength(1);
+    waiting.shift()!();
+    await settle(100);
+    expect(tab.path, what).toBe(a);
+    expect(disk.get(b), what).toBe("one");
+    if (split) {
+      // Which file is there is not settled yet: nothing is saved.
+      await settle(3000);
+      expect([...disk], what).toEqual([[b, "one"]]);
+      waiting.shift()!();
+    }
+    await settle(3000);
+    expect(tab.path, what).toBe(a);
+    expect(text(), what).toBe("one two");
+    expect([...disk], what).toEqual([[b, "one"], [a, "one two"]]);
+    expect(undoLast(), what).toBe(true);
+    expect(text(), what).toBe("one");
+    type(" three");
+    await settle(3000);
+    expect([...disk], what).toEqual([[b, "one"], [a, "one three"]]);
+    ends.push([tab.path, text(), [...disk], vi.mocked(notice).mock.calls.length]);
+    disk = new Map();
+    vi.mocked(notice).mockClear();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+  expect(ends[1]).toEqual(ends[0]);
+});
+
 test("a note renamed in a folder whose rename was followed already goes on from there (S1208 TI review r2)", async () => {
   const { tab, type } = await opened("Box/A.md", { "Box/A.md": "one", "Box/Other.md": "x" });
   type(" two");
