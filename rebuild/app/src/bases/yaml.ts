@@ -38,7 +38,7 @@ function scalar(raw: string): Yaml {
     while (rest.trim()) { const comma = boundary(rest, ","); out.push(scalar(comma < 0 ? rest : rest.slice(0, comma))); if (comma < 0) break; rest = rest.slice(comma + 1); }
     return out;
   }
-  if (v === "{}") return {};
+  if (/^\{\s*\}$/.test(v)) return {};
   if (/^[\[\]{}&*!|>%@`]/.test(v) || boundary(v, ":") >= 0) throw Error("Unsupported YAML value");
   if (!v || /^(null|~)$/i.test(v)) return null;
   if (/^(true|false)$/i.test(v)) return v.toLowerCase() === "true";
@@ -72,6 +72,8 @@ export function emptied(line: string): string | null {
   const read = scalar(value);
   return read === null || Array.isArray(read) && !read.length ? text.slice(0, colon + 1) + bare.slice(text.length) : null;
 }
+/** A list item's line without the empty mapping or null it holds (`- {} # mine`), for keys to go under; any other line as it is. */
+export const openedItem = (line: string) => line.replace(/^( *-)\s+(?:\{\s*\}|null|~)(?=\s*$|\s+#)/i, "$1");
 /**
  * Which of a file's lines are the text of a block scalar, where `#` starts no comment and a blank line may count:
  * the blank lines at its end are the value's only under `|+` and `>+`.

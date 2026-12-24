@@ -216,6 +216,30 @@ it("a layout chosen first is the first view's only type, however the empty views
   }
 });
 
+// S1208 TD review r10: the key went under `- {}`, which holds none, and the base no longer opened.
+it("a view that is an empty mapping or null is opened up for its first key", () => {
+  const groupBy = { property: "note.a", direction: "ASC" }, keep = { type: "table", name: "Keep" };
+  for (const eol of ["\n", "\r\n"]) for (const pad of ["", "  "]) for (const [item, dash] of [["- {} # mine", "- # mine"], ["- {}", "-"], ["-   { }  # a: {}", "-  # a: {}"], ["- null # none", "- # none"], ["- ~", "-"]]) {
+    const kept = `${pad}- type: table # its own${eol}${pad}  name: Keep${eol}# end${eol}`, column = pad + " ".repeat(/^-\s+/.exec(item)![0].length);
+    for (const first of [true, false]) {
+      const [before, after] = first ? ["", `${pad}# next${eol}${kept}`] : [kept.replace(`# end${eol}`, ""), ""], index = first ? 0 : 1;
+      const source = `# top${eol}views:${eol}${before}${pad}${item}${eol}${after}`, start = `# top${eol}views:${eol}${before}${pad}${dash}${eol}${column}`;
+      const views = (text: string) => readYaml(text).views, both = (view: object) => first ? [view, keep] : [keep, view];
+      const typed = writeView(source, "type", "cards", index), grouped = writeViewSetting(source, "groupBy", groupBy, index);
+      expect(typed).toBe(`${start}type: cards${eol}${after}`);
+      expect(views(typed)).toEqual(both({ type: "cards" }));
+      expect(grouped).toBe(`${start}groupBy:${eol}${column}  property: note.a${eol}${column}  direction: ASC${eol}${after}`);
+      expect(views(grouped)).toEqual(both({ groupBy }));
+      // The next changes go to that view too; a change to the other one, and taking away what isn't there, leave the item.
+      expect(views(writeViewSetting(writeView(typed, "name", "Mine", index), "groupBy", groupBy, index))).toEqual(both({ type: "cards", name: "Mine", groupBy }));
+      expect(writeView(source, "name", "New", 1 - index)).toBe(source.replace("Keep", "New"));
+      expect(writeView(source, "limit", undefined, index)).toBe(source);
+    }
+  }
+  // At the end of a file without a last line break.
+  expect(writeView("views:\n- {}", "type", "cards")).toBe("views:\n-\n  type: cards\n");
+});
+
 it("fills views that are empty, however that is written, and keeps the comment there", () => {
   for (const [value, comment] of [["[]", " # mine: []"], ["[ ]", ""], ["null", "  # none yet"], ["~", ""]]) {
     const source = `a: 1\nviews: ${value}${comment}\n# end\n`, table = { type: "table", name: "View" };

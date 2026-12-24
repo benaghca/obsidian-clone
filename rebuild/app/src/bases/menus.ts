@@ -10,7 +10,7 @@ import { filterMenu } from "./filterMenu";
 import { drag, dropSlot, reordered } from "./drag";
 import { resultsMenu, type ShownTable } from "./results";
 import { newRow, rowSeed } from "./newRow";
-import { mapping, type Yaml } from "./yaml";
+import { mapping, readYaml, type Yaml } from "./yaml";
 import { menuInputEscape } from "./menuInput";
 import { configureView } from "./config";
 import { writeViewSetting } from "./groups";
@@ -30,7 +30,11 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
     const index = current().viewIndex;
     writing = writing.then(async () => {
       const source = await file.read(), base = baseModel(source, index), next = change(source, base);
-      if (next !== source) await file.write(next);
+      if (next !== source) {
+        // Text Grove couldn't read again is never written: the base would not open.
+        try { readYaml(next); } catch (e) { throw Error(`This change can't be saved in this base: ${e instanceof Error ? e.message : String(e)}`); }
+        await file.write(next);
+      }
       if (!gone) { await changed(select?.(base)); done?.(); }
     }).catch(error);
     return writing;

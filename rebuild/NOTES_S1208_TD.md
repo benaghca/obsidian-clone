@@ -210,3 +210,22 @@ The rest of the `test` list was not run again, and the real app was not opened f
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2433 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6, `test-bases-card-links` among them. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fix:** source without tests, +3/−1 (net +2).
+
+## Review r10 fixes
+
+**Changing a view that is an empty mapping.** Under `- {} # mine` a new key was written beneath the `{}`, and the base no longer opened. `writeView` and `writeViewSetting` (grouping, summaries) now take the `{}` off the line before the first key goes under its dash: `- # mine`, then the key. The comment, the column and the other views stay. `openedItem` in `src/bases/yaml.ts` does it for both.
+
+**A check before saving.** All toolbar and menu changes to a base go through one `save` in `src/bases/menus.ts`, for a `.base` file and for a block in a note. It now reads the new text first. If Grove couldn't read it again, nothing is written and the base shows "This change can't be saved in this base: …" with the reason.
+
+**Fixed along with them, outside the review:**
+
+- `- null` and `- ~` open as a view too and broke in the same way. They are opened up like `{}`.
+- `{ }` with a space is read as an empty mapping. A base with one did not open before.
+
+**Tests:** in `yaml.test.ts`, `{}`, `{ }`, `null` and `~` as the first and as the second view, at both indentations, with both line ends, with and without comments, beside a view `Keep`. Layout and grouping are compared exactly and read back, then a second change is made. `menus.test.ts` (new) gives the save two texts that can't be read: neither is written, and the next good change is. In the browser, Layout → Cards on `- {} # mine` at both indentations: the saved file, the cards after closing and reopening, and `Keep` still in the view menu and opening as a table.
+
+**Old code against the new tests (source of def0a66d):** both new unit tests fail. In the browser the saved file and the reopening fail for the first of the two bases. The run stops there, as a base that doesn't open has no view menu, so the second was not reached on the old code.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2435 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fixes:** source without tests, +13/−5 (net +8).

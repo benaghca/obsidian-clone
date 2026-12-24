@@ -501,8 +501,12 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   await sleep(150);
   check(await layout() === 'cards' && !(await shown()), "and not among a card view's");
   const baseShown = selector => run(selector => [...document.querySelectorAll(selector)].some(e => e.getClientRects().length), selector);
-  // The layout as the first change to a base without views: its first view has that one alone, and the file opens again.
-  for (const [i, [line, header]] of [['views: [ ] # mine\n', 'views: # mine\n'], ['views: []\n', 'views:\n'], ['views: null # none\n', 'views: # none\n'], ['views: ~\n', 'views:\n'], ['', 'views:\n']].entries()) {
+  // The layout as the first change to a base without views, or to a view that is an empty mapping: it is written once, and the file opens again.
+  const firstView = '  - type: cards\n    name: View\n', keep = pad => `${pad}- type: table # its own\n${pad}  name: Keep\n`;
+  for (const [i, [line, written, names]] of [
+    ['views: [ ] # mine\n', `views: # mine\n${firstView}`], ['views: []\n', `views:\n${firstView}`], ['views: null # none\n', `views: # none\n${firstView}`], ['views: ~\n', `views:\n${firstView}`], ['', `views:\n${firstView}`],
+    ...['', '  '].map(pad => [`views:\n${pad}- {} # mine\n${keep(pad)}`, `views:\n${pad}- # mine\n${pad}  type: cards\n${keep(pad)}`, 'View,Keep']),
+  ].entries()) {
     const path = `TD/First ${i}.base`;
     await add({ [path]: `# top\n${line}` });
     await run(path => ws.open(path), path);
@@ -515,13 +519,19 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     // Its next option, with the keyboard.
     await run(() => document.querySelector('.bases-config [aria-label="Layout"]').focus());
     await press('ArrowDown');
-    const want = `# top\n${header}  - type: cards\n    name: View\n`;
-    check(await wait(async () => await saved(path) === want, 3000), `Layout set to Cards on "${line.trim()}" writes one type (${JSON.stringify(await saved(path))})`);
+    const want = `# top\n${written}`;
+    check(await wait(async () => await saved(path) === want, 3000), `Layout set to Cards on ${JSON.stringify(line)} writes one type (${JSON.stringify(await saved(path))})`);
     await press('Escape'); await press('Escape');
     await run(async () => { ws.closeTab(ws.active); await ws.open('TD/Alias note.md'); });
     const gone = await wait(async () => !(await baseShown('.bases-view')), 2000);
     await run(path => ws.open(path), path);
     check(gone && await wait(async () => await run(() => ws.active.viewFile) === path && await baseShown('.bases-cards .bases-card'), 4000), 'and closed and opened again it shows its cards');
+    if (!names) continue;
+    await click('.bases-view-name');
+    const listed = await run(() => [...document.querySelectorAll('.bases-view-option .menu-item-title')].map(e => e.textContent).join());
+    await click('.bases-view-option:not(.is-current-view) .menu-item-title');
+    check(listed === names && await wait(async () => await run(() => [...document.querySelectorAll('.bases-view-name')].find(e => e.getClientRects().length)?.textContent) === 'Keep' && await baseShown('.bases-table') && !(await baseShown('.bases-card')), 3000), `and its other view is there, a table (${listed})`);
+    check(await saved(path) === want, 'and the file is as it was saved');
   }
   // A list that doubles 30 times would be a billion items written out: the base opens and says so.
   const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";

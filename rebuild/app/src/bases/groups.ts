@@ -3,7 +3,7 @@ import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, Formu
 import { parseDate } from "./dates";
 import type { Row } from "./model";
 import { DASH, keyLevel, unchanged, writeFilters, writesKey } from "./write";
-import { blockLines, emptied, keyOf, type Yaml } from "./yaml";
+import { blockLines, emptied, keyOf, openedItem, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Workspace } from "../workspace";
@@ -232,6 +232,7 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
   }
   if (value === undefined) return source;
   while (end > start + 1 && !significant(end - 1)) end--;
+  lines[start] = openedItem(lines[start]);
   const prefix = lines.slice(0, end).join("");
   return prefix + (prefix.endsWith("\n") ? "" : eol) + block(level) + lines.slice(end).join("");
 }

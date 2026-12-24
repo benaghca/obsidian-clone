@@ -1,6 +1,6 @@
 // Replace only an edited YAML block; never reserialize the file.
 import { yamlString } from "../editor/frontmatter";
-import { blockLines, emptied, keyOf, readYaml, type Yaml } from "./yaml";
+import { blockLines, emptied, keyOf, openedItem, readYaml, type Yaml } from "./yaml";
 
 /** Deep equality for parsed YAML. Key order does not matter; list order does. */
 export function yamlEqual(a: Yaml | undefined, b: Yaml | undefined): boolean {
@@ -91,6 +91,7 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   if (value === undefined) return source;
   // Insert before trailing comments/blank lines so they remain byte-identical.
   while (end > start + 1 && !content(end - 1)) end--;
+  lines[start] = openedItem(lines[start]);
   const prefix = lines.slice(0, end).join("");
   return prefix + (prefix.endsWith("\n") ? "" : eol) + block(level) + lines.slice(end).join("");
 
