@@ -29,7 +29,7 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 16 | A long table keeps the cell in view instead of jumping to its end (review r2) | `editor/tables.ts` (`cellInView`) |
 | 17 | A recording in a table can be played (review r2) | `editor/tables.ts`, `styles/blocks.css` |
 
-Net source change, reviews r1 to r6 included: +673 −198 in 16 files (+475), comments included; about 33 of the added lines are TD's hunks. Tests add +851 −2: 800 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, reviews r1 to r7 included: +687 −199 in 16 files (+488), comments included; about 33 of the added lines are TD's hunks. Tests add +883 −2: 832 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -50,7 +50,7 @@ Net source change, reviews r1 to r6 included: +673 −198 in 16 files (+475), co
 
 `format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 144 checks now; the 25 of review r4 were run on 52521456 the 21 of review r5 on 535b0431, and the 2 of review r6 on 4815a136 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 160 checks now; the 25 of review r4 were run on 52521456 the 21 of review r5 on 535b0431, the 2 of review r6 on 4815a136, and the 16 of review r7 on 9e429b45 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
 | Commit | Pass | Fail | What fails there that the next commit fixed |
 |---|---|---|---|
@@ -69,7 +69,8 @@ The real Tauri debug build in the private headless sway, by the revision last ch
 
 | Revision | Checked |
 |---|---|
-| Now (r6) | The menu of a table embedded at the end of a short note, and Paste as plain text there |
+| Now (r7) | The menu of a table in an embed in a callout, Paste as plain text there, and one undo |
+| r6 | The menu of a table embedded at the end of a short note, and Paste as plain text there |
 | r5 | Paste as plain text in a callout's table, in a cell its row is too short for, with and without a closing pipe, and one undo |
 | r4 | The menu of a cell its row is too short for, with and without a closing pipe: opening it, Paste, one undo, typing, leaving. A held Cut and paste answered after another cell was right-clicked |
 | r3 | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
@@ -239,6 +240,25 @@ The two: the menu opens in the short note with no page error and the caret at th
 | cf9a999f | 10 of 25 | the same two, and other speed limits |
 
 The runs on main came first and may have met a busier machine, so this says only that these failures are not this branch's. The first is finding I.
+
+## Review r7 fixes
+
+**A table in an embed that is in a callout.** Another file's table has its place at the embed, and that place was asked of the editor. The editor drew the callout and knows only that, so it gave the callout's start: Paste made `ZZ> [!note] Keep`, and the callout was one no more.
+- `hostPos` in `editor/render.ts` goes outward from the table to the first thing drawn from this note's own text, which its painter has the place of: the embed. Only when nothing around it was painted (an embed straight in the note) is the editor asked, whose answer is the embed then.
+- The same holds in a nested callout, for an embed that itself embeds the file with the table, and for a table in a callout of the other file.
+- **A left click** in such a table had the same fallback, so what was typed next went before the callout's `>`. It uses `hostPos` too.
+- Left as it was: that table's "Edit this block" button puts the caret at the callout's start.
+
+**Tests.** 16 new checks, 160 in all: for each of the four, the menu with no page error and the caret at the embed; the whole note after Paste, and the other file; one undo; a left click. `tsc` is clean.
+
+| Version | Pass | Fail |
+|---|---|---|
+| 9e429b45 | 148 | 12 |
+| Now | 160 | 0 |
+
+The four undo checks pass on 9e429b45 too: one undo took the paste back, wherever it went.
+
+`npm run audit:offline` passes. The full `npm test` chain: 135 of 139 parts pass, vitest 2393/2393. The four failures are those known on main.
 
 ## Merging
 

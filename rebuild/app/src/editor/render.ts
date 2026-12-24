@@ -244,6 +244,19 @@ export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): 
   return toNote(dom, 0, length, (el) => view.posAtDOM(el));
 }
 
+/**
+ * The place in `view`'s note of what `dom` is drawn in: its own, or that of the nearest thing around it which is the
+ * note's (the embed, for what another file's text drew). The editor alone would give the start of the block it drew
+ * itself: a callout's first line, for an embed in it (S1208 TH review r7).
+ */
+export function hostPos(view: EditorView, dom: HTMLElement): number {
+  for (let el: HTMLElement | null = dom; el && el !== view.contentDOM; el = el.parentElement) {
+    const span = paintedAt.has(el) ? sourceSpan(view, el, 0) : null;
+    if (span) return span.from;
+  }
+  return view.posAtDOM(dom);
+}
+
 /** Where a run of painted text is in `view`'s note, as `sourceSpan`. `start` gives a widget's place in the note. */
 export function textSpan(node: Text, start: (dom: HTMLElement) => number): { from: number; to: number } | null {
   const run = textAt.get(node);

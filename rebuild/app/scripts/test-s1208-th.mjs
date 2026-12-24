@@ -313,6 +313,38 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   const still = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
   check(await doc() === TINY.replace('![[', 'ZZ![[') && still === '| a | b | c |\n| --- | --- | --- |\n| one | two\n', `and Paste goes right before the embed, that file as it was (${JSON.stringify([await doc(), still])})`);
   await press('Escape');
+  // The embed inside a callout: the editor's own place for it is the callout's start, ahead of its ">".
+  const OTHER = '| a | b | c |\n| --- | --- | --- |\n| one | two\n';
+  await open('TH/Middle.md', '![[Other table]]\n', 300);
+  await open('TH/Boxed table.md', `> [!tip] Theirs\n${OTHER.replace(/^(?=.)/gm, '> ')}`, 300);
+  for (const [how, embed, host] of [
+    ['a callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> ![[Other table]]\n'],
+    ['a nested callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> Words\n>\n> > [!tip] Inner\n> > ![[Other table]]\n'],
+    ['an embed of its own in a callout', '![[Middle]]', 'Above\n\n> [!note] Keep\n> ![[Middle]]\n'],
+    ["a callout of the other file, that embedded in one here", '![[Boxed table]]', 'Above\n\n> [!note] Keep\n> ![[Boxed table]]\n'],
+  ]) {
+    await open(`TH/Embed in ${how}.md`, host, 900);
+    await click(await at('Above', 2));
+    await run(() => { window.__thrown = []; });
+    await click(await cellPoint(1, 2), 'right');
+    await sleep(150);
+    now = await editor();
+    const seen = await run(() => ({ menu: !!document.querySelector('.menu .menu-item'), thrown: window.__thrown }));
+    check(seen.menu && !seen.thrown?.length && now.doc === host && now.from === host.indexOf(embed) && now.to === now.from, `a right-click in a table embedded in ${how} opens the menu, its place at the embed (${JSON.stringify([seen, now.from, now.to, host.indexOf(embed)])})`);
+    await choose('Paste as plain text');
+    await sleep(200);
+    const file = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
+    check(await doc() === host.replace(embed, `ZZ${embed}`) && file === OTHER, `Paste goes right before the embed in ${how}, that file as it was (${JSON.stringify([await doc(), file])})`);
+    await chord('z');
+    await sleep(200);
+    check(await doc() === host, `and one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+    await click(await at('Above', 2));
+    await sleep(500);
+    await click(await cellPoint(1, 2));
+    await sleep(150);
+    now = await editor();
+    check(now.doc === host && now.from === host.indexOf(embed) && now.to === now.from, `a left click there goes to the embed too (${JSON.stringify([now.from, now.to, host.indexOf(embed)])})`);
+  }
   await open('TH/Short column.md', 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two\n| x | y | z |\n', 400);
   await click(await run(() => { const r = document.querySelectorAll('.cm-table-widget tr')[1].lastElementChild.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }), 'right');
   await sleep(150);

@@ -14,7 +14,7 @@ import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan, textPosAt } from "./render";
+import { BlockWidget, decorate, editAt, editButton, hostPos, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan, textPosAt } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -693,10 +693,10 @@ export class TableWidget extends BlockWidget {
       const col = td.cellIndex;
       if (!direct()) {
         const lacks = missingCell(widget.text.split("\n")[row === 0 ? 0 : row + 1], col);
-        if (!lacks) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
+        if (!lacks) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? hostPos(view, dom)); return; }
         // A cell the row is too short for (the caret went into the cell before it): the row gets it, in the quoted line.
         const end = quotedRow(row)?.to;
-        if (end === undefined) { editAt(view, start()); return; }
+        if (end === undefined) { editAt(view, hostPos(view, dom)); return; }
         view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table" });
         view.focus();
         return;
@@ -729,7 +729,7 @@ export class TableWidget extends BlockWidget {
       const own = !td || direct();
       const quoted = own ? null : quotedRow(row);
       const base = own ? start() : quoted ? quoted.from - quoted.offset : null;
-      let pos = td && base !== null ? base + cellOffset(td) : start();
+      let pos = td && base !== null ? base + cellOffset(td) : td ? hostPos(view, dom) : start();
       let at = { x: e.clientX, y: e.clientY };
       // The Menu key and Shift+F10 come with no press; WebKitGTK gives them the right button all the same.
       const keyboard = !pressed;
