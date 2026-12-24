@@ -38,6 +38,8 @@ import {
   frontmatterField,
   type Property,
   type PropertyType,
+  moveProperty,
+  numberText,
   readProperties,
   removeProperty,
   renameKey,
@@ -46,6 +48,7 @@ import {
   setValue,
   STORED_TYPES,
   withItem,
+  withItemAt,
   withoutItem,
 } from "./frontmatter";
 import { editorHost, type PropertyHost } from "./host";
@@ -220,6 +223,8 @@ class PropertiesWidget extends WidgetType {
 }
 
 const blocks = new WeakMap<HTMLElement, Block>();
+/** How a list's item is edited in place (`Block.list`), for its context menu. */
+const itemEdits = new WeakMap<HTMLElement, () => void>();
 /** Folded blocks, per pane's editor. */
 const folded = new WeakSet<EditorView>();
 
@@ -423,7 +428,7 @@ class Block {
       { class: "property-icon", title: p.type === "unknown" ? "Grove can't edit this value here" : undefined },
       icon(TYPE_ICONS[shown.want ?? p.type]),
     );
-    iconEl.addEventListener("click", () => showMenu(this.menu(p), iconEl));
+    this.dragged(iconEl, key, () => showMenu(this.menu(p), iconEl));
     const input = keyInput(key, this.names, (next) => {
       const at = this.current(key);
       if (!at || !next || next === key || at.fm.props!.some((q) => q !== at.p && sameName(q.key, next))) input.value = key;
@@ -451,16 +456,89 @@ class Block {
       const t = e.target as HTMLElement;
       if (t.closest("input") || t.isContentEditable) return;
       e.preventDefault();
-      showMenu(this.menu(p), { x: e.clientX, y: e.clientY });
+      const edit = itemEdits.get(t.closest<HTMLElement>(".property-pill")!);
+      const own: MenuItems = edit ? [{ title: "Edit item", icon: "pencil", action: edit }, SEPARATOR] : [];
+      showMenu([...own, ...this.menu(p)], { x: e.clientX, y: e.clientY });
     });
     row.addEventListener("keydown", (e) => {
       if (e.target !== row) return;
       if (e.key === "Delete" || e.key === "Backspace") this.remove(key);
       else if (e.key === "Enter") valueField(row)?.focus();
+      else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) this.step(key, e.key === "ArrowUp" ? -1 : 1);
       else return;
       e.preventDefault();
     });
     return row;
+  }
+
+  /** Move a property before the one called `before` (null: to the end), its row keeping the focus. */
+  private move(key: string, before: string | null) {
+    const at = this.current(key);
+    const change = at && moveProperty(at.fm, at.p, before === null ? null : (this.current(before)?.p ?? at.p));
+    if (change) this.dispatch(change, { key, part: "row" });
+  }
+
+  /** Alt+Up and Alt+Down on a row. */
+  private step(key: string, by: 1 | -1) {
+    const props = this.fm?.props ?? [], at = props.findIndex((p) => p.key === key);
+    if (at + by >= 0 && at + by < props.length) this.move(key, props[at + (by < 0 ? -1 : 2)]?.key ?? null);
+  }
+
+  /** A row's icon: a click runs `click`, a drag moves the row, as in Obsidian. A line shows where it goes; Escape calls it off. */
+  private dragged(handle: HTMLElement, key: string, click: () => void) {
+    let dragging = false;
+    handle.addEventListener("click", () => !dragging && click()); // a drag let go over its own icon clicks it too
+    // The press takes the focus to the row, as before, without starting a text selection that a drag would spread.
+    handle.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      handle.closest<HTMLElement>(".property")?.focus();
+    });
+    handle.addEventListener("pointerdown", (down) => {
+      dragging = false;
+      if (down.button !== 0) return;
+      let before: string | null | undefined;
+      let marked: Element | null = null;
+      const mark = (row: Element | null, side = "") => {
+        marked?.classList.remove("is-drop-before", "is-drop-after");
+        row?.classList.add(side);
+        marked = row;
+      };
+      const moved = (e: PointerEvent) => {
+        if (!dragging && Math.abs(e.clientY - down.clientY) < 5) return;
+        dragging = true;
+        document.body.classList.add("is-dragging-property");
+        const rows = [...this.rows.querySelectorAll<HTMLElement>(":scope > .property[data-sig]")];
+        const next = rows.find((row) => { const r = row.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; });
+        before = next?.dataset.key ?? null;
+        if (next) mark(next, "is-drop-before");
+        else mark(rows[rows.length - 1] ?? null, "is-drop-after");
+      };
+      const stop = () => {
+        mark(null);
+        document.body.classList.remove("is-dragging-property");
+        window.removeEventListener("pointermove", moved);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", stop);
+        window.removeEventListener("blur", stop);
+        window.removeEventListener("keydown", escape, true);
+      };
+      const up = () => {
+        stop();
+        if (before !== undefined) this.move(key, before);
+      };
+      const escape = (e: KeyboardEvent) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopPropagation();
+        stop();
+      };
+      window.addEventListener("pointermove", moved);
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", stop);
+      window.addEventListener("blur", stop);
+      window.addEventListener("keydown", escape, true);
+    });
   }
 
   private remove(key: string) {
@@ -548,7 +626,12 @@ class Block {
       case "number": {
         const input = h("input", { class: "property-input", type: "number", value: value as string, placeholder: "Empty", "data-part": "value" });
         input.step = "any";
-        input.addEventListener("change", () => input.validity.valid && set(input.value, "value"));
+        input.addEventListener("change", () => {
+          if (!input.validity.valid) return;
+          const text = numberText(input.value);
+          input.value = text ?? (value as string); // one it can't write: the note's own again
+          if (text !== null) set(text, "value");
+        });
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
         box.append(input);
         break;
@@ -573,7 +656,7 @@ class Block {
       case "list":
       case "tags":
       case "aliases":
-        this.list(box, key, type, value as string[], set);
+        this.list(box, key, type, value as string[], set, !write);
         break;
       case "unknown":
         box.append(h("span", { class: "property-unknown", "data-part": "value", tabindex: "0" }, value as string));
@@ -589,8 +672,12 @@ class Block {
     return box;
   }
 
-  /** Items as pills (× removes one), and a field that adds one on Enter. */
-  private list(box: HTMLElement, key: string, type: PropertyType, items: string[], set: (value: Property["value"], part: string) => void) {
+  /**
+   * Items as pills (× removes one), and a field that adds one on Enter (a tag also on a comma: any other item may
+   * hold one, "Smith, John"). `inPlace`: a double-click on an item, or "Edit item" in its menu, edits it.
+   */
+  private list(box: HTMLElement, key: string, type: PropertyType, items: string[], set: (value: Property["value"], part: string) => void, inPlace: boolean) {
+    const clean = (text: string) => (type === "tags" ? text.trim().replace(/^#/, "") : text.trim());
     const host = this.view.state.facet(editorHost);
     items.forEach((item, i) => {
       const link = /^\[\[([^\]|#]+)[^\]|]*(?:\|([^\]]*))?\]\]$/.exec(item);
@@ -598,11 +685,31 @@ class Block {
       if (link) label.addEventListener("click", (e) => host?.openLink(link[1].trim(), e.ctrlKey || e.metaKey ? "tab" : false, this.view));
       const remove = h("span", { class: "property-pill-remove", "aria-label": "Remove" }, icon("x"));
       remove.addEventListener("click", () => set(withoutItem(items, i), "add"));
-      box.append(h("span", { class: `property-pill${type === "tags" ? " is-tag" : ""}` }, label, remove));
+      const pill = h("span", { class: `property-pill${type === "tags" ? " is-tag" : ""}` }, label, remove);
+      box.append(pill);
+      if (!inPlace) return;
+      const edit = () => {
+        const change = (text: string) => {
+          const next = clean(text);
+          if (next !== item) set(next ? withItemAt(items, i, next) : withoutItem(items, i), "add");
+        };
+        const field = editable(item, change, (el) => el.closest<HTMLElement>(".property")?.focus(), () => this.values(key, items));
+        field.dataset.part = "item";
+        pill.classList.add("is-editing");
+        pill.replaceChildren(field);
+        // After the field's own listener, which writes the change.
+        field.addEventListener("blur", () => {
+          pill.classList.remove("is-editing");
+          pill.replaceChildren(label, remove);
+        });
+        field.focus();
+        getSelection()?.selectAllChildren(field);
+      };
+      itemEdits.set(pill, edit);
+      if (!link) label.addEventListener("dblclick", edit);
     });
     const commit = () => {
-      let item = add.textContent!.trim();
-      if (type === "tags") item = item.replace(/^#/, "");
+      const item = clean(add.textContent!);
       add.textContent = "";
       if (item) set(withItem(items, item), "add");
     };
@@ -612,7 +719,7 @@ class Block {
     });
     add.dataset.part = "add";
     add.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === ",") {
+      if (e.key === "Enter" || (e.key === "," && type === "tags")) {
         e.preventDefault();
         commit();
       } else if (e.key === "Backspace" && !add.textContent && items.length) set(withoutItem(items, items.length - 1), "add");

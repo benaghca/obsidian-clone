@@ -17,8 +17,8 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
-import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
-import { wrongRewrite } from "./links/update";
+import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
+import { moveReach, wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -272,7 +272,11 @@ export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
   const { to } = renameTarget(ws, path, newName);
-  if (to) await relocate(ws, path, to);
+  if (!to) return;
+  await relocate(ws, path, to);
+  // A note may have such a name, as in Obsidian ("Issue #12"), but its links stay as they are (links/update.ts).
+  const unlinkable = /[#[\]|]/;
+  if (isNoteFile(to) && unlinkable.test(fileName(to)) && !unlinkable.test(fileName(path))) notice([LINK_CHARS], 8000);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */
@@ -368,7 +372,9 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     const before = ws.vault.fileRefs();
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
-    const sources = targets.length ? await api.linkSources(targets) : [];
+    const { rivals, movers } = moveReach(before, from, to, ws.vault.links, (path) => !!ws.editors.doc(path));
+    const linkers = targets.length ? await api.linkSources([...targets, ...rivals]) : [];
+    const sources = [...new Set([...linkers, ...movers])];
     const switched = () => {
       if (!staleRoot(vault)) return false;
       releaseSaves(ws, under);
@@ -378,7 +384,7 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (switched()) return false;
     // With the same files and linking notes the update will use: a link it would write to a moved
     // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
-    const wrong = await wrongRewrite(ws, from, to, before, sources);
+    const wrong = await wrongRewrite(ws, from, to, before, linkers);
     // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
     if (switched()) return false;
     if (wrong) {
@@ -434,6 +440,41 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (!moved) releaseSaves(ws, under);
     throw err;
   }
+}
+
+/** The part of a path a move outside must keep for Grove to take it as the same file: a note stays a note. */
+const extensionOf = (path: string) => (/\.[^./]+$/.exec(path)?.[0] ?? "").toLowerCase();
+
+/**
+ * Changes made outside Grove, once the file list shows them (S1208 TI). A file or folder renamed there takes its open
+ * tabs, unsaved text, history and bookmarks with it. Before, the tab stayed on the old name, and the next key wrote a
+ * second note there. Links are left as they are: whoever renamed the file may be updating them too. A note that was
+ * deleted stays open with its text, which may be the only copy left, and a notice says so.
+ */
+export function followOutside(ws: Workspace, batch: readonly { kind: string; paths: string[] }[]) {
+  const vault = sourceVault();
+  if (staleRoot(vault)) return;
+  for (const { kind, paths: [from, to] } of batch) {
+    // Only a finished move: "Note.md" set aside and written again (a safe save, a sync) is still where it was.
+    if (kind !== "rename" || !from || !to || ws.vault.entry(from) || !ws.vault.entry(to)) continue;
+    if (!ws.vault.isFolder(to) && extensionOf(from) !== extensionOf(to)) continue;
+    const under = (p: string) => isUnder(p, from), swap = (p: string) => movedPath(p, from, to);
+    // It took the place of a note that is open too: that tab shows what is there now, and this one's file is gone.
+    if (ws.vault.fileRefs().some((f) => isUnder(f.path, to) && ws.editors.isLoaded(f.path) && ws.editors.isLoaded(from + f.path.slice(to.length)))) continue;
+    ws.editors.move(under, swap);
+    retargetCanvases(under, swap);
+    followBoardMove(from, to);
+    retargetDrawings(under, swap);
+    retargetHandoff(vault, under, swap);
+    void track(moving, ws.followMove(swap)).catch((err) => console.warn(`Could not follow ${from} to ${to}`, err));
+  }
+  const removed = batch.filter((change) => change.kind === "remove").flatMap((change) => change.paths);
+  if (!removed.length) return;
+  const gone = new Set(ws.layout.tabs().flatMap(({ path }) => (path && removed.some((p) => isUnder(path, p)) && !ws.vault.entry(path) && !ws.editors.recoveryStatus(path).dirty ? [path] : [])));
+  if (!gone.size) return;
+  const names = [...gone].map((path) => `“${noteName(path)}”`), one = names.length === 1;
+  const shown = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+  notice([`${shown} ${one ? "was" : "were"} deleted outside Grove.`, `${one ? "It is" : "They are"} still open here. Typing in ${one ? "it" : "one"} saves it again.`], 12000);
 }
 
 let boardQueue: Promise<void> = Promise.resolve();

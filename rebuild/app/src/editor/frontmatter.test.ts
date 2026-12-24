@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, shownTexts, withItem, withoutItem, yamlString } from "./frontmatter";
+import { addLines, addProperty, aliasEdit, asType, type Change, fits, type Frontmatter, moveProperty, numberText, type Property, readFrontmatter, removeProperty, renameKey, rewriteProperty, setValue, shownTexts, withItem, withItemAt, withoutItem, yamlString } from "./frontmatter";
 
 const NOTE = `---
 title: Hello world
@@ -268,4 +268,30 @@ test("each value a property shows is at its own scalar in the note, or nowhere (
   expect(at("---\nitems: {alpha: 1}\n---\n")).toEqual([["{alpha: 1}", 0]]);
   expect(at("---\nitems:\n  alpha: 1\n  b: 2\n---\n")).toEqual([["alpha: 1\n  b: 2", 0]]);
   expect(at("---\nitems:\n---\n")).toEqual([]);
+});
+
+test("a number is written the way every YAML reader reads it, or not at all (S1208 TI)", () => {
+  expect(["1e5", ".5", "007.50", "-0.25", "42", "", "1.20", "-1E3"].map(numberText)).toEqual(["100000", "0.5", "7.5", "-0.25", "42", "", "1.20", "-1000"]);
+  expect(["1e300", "1e-9", "x"].map(numberText)).toEqual([null, null, null]);
+});
+
+test("a property moves with its own lines only, up, down and to the end (S1208 TI)", () => {
+  const note = "---\ntitle: A\n# a comment\ntags:\n  - x\n  - y\n\ncount: 3\ndone: true\n---\nBody\n";
+  const move = (key: string, before: string | null) => {
+    const doc = Text.of(note.split("\n")), fm = readFrontmatter(doc)!;
+    const find = (k: string | null) => fm.props!.find((p) => p.key === k) ?? null;
+    const c = moveProperty(fm, find(key)!, find(before));
+    return c && doc.replace(c.from, c.to, Text.of(c.insert.split("\n"))).toString();
+  };
+  expect(move("tags", "title")).toBe("---\ntags:\n  - x\n  - y\ntitle: A\n# a comment\n\ncount: 3\ndone: true\n---\nBody\n");
+  expect(move("title", "count")).toBe("---\n# a comment\ntags:\n  - x\n  - y\n\ntitle: A\ncount: 3\ndone: true\n---\nBody\n");
+  expect(move("tags", null)).toBe("---\ntitle: A\n# a comment\n\ncount: 3\ndone: true\ntags:\n  - x\n  - y\n---\nBody\n");
+  // Where it is already.
+  for (const [key, before] of [["tags", "tags"], ["tags", "count"], ["done", null]] as const) expect(move(key, before)).toBeNull();
+});
+
+test("an item edited in place is text, and the others keep their kind (S1208 TI)", () => {
+  const doc = Text.of("---\nn: [1, 2.5, \"x\"]\n---\n".split("\n")), fm = readFrontmatter(doc)!, p = fm.props![0];
+  expect(setValue(fm, p, withItemAt(p.value as string[], 2, "a, b")).insert).toBe("n:\n  - 1\n  - 2.5\n  - a, b");
+  expect(setValue(fm, p, withItemAt(p.value as string[], 0, "7")).insert).toBe('n:\n  - "7"\n  - 2.5\n  - x');
 });

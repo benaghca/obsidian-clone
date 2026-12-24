@@ -287,6 +287,9 @@ export class Vault {
   private diskChanges = listeners<[string, readonly string[]]>();
   /** Each change on disk that is not ours (the watcher's kind and paths), as it arrives, before any batching. */
   readonly onDiskChange = this.diskChanges.on;
+  private outside = listeners<[readonly { kind: string; paths: string[] }[]]>();
+  /** One batch of changes on disk that are not ours, once the file list shows them and before open notes are read again. */
+  readonly onOutside = this.outside.on;
   /**
    * An audio, video, or PDF path was created, removed, or renamed in one disk batch.
    * Fired once per path after that batch's file list is installed, or when that read is
@@ -715,6 +718,7 @@ export class Vault {
       const structureId = structure.length ? ++this.nextStructure : 0;
       if (refresh) await this.refreshFiles(structure, structureId);
       if (wave !== this.wave || !pageOwnsDisk()) return;
+      this.outside.emit(batch);
       const touched = new Set(touch);
       for (const path of touch) this.touch(path);
       // The list read may have been discarded. The id still names this batch when

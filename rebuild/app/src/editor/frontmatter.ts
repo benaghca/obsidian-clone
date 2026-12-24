@@ -106,6 +106,17 @@ const NUMBERISH = /^[-+]?(?:(?:\.\d+|\d[\d_]*(?:\.[\d_]*)?)(?:e[-+]?\d+)?|0[xob]
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
 
+/**
+ * A number as a number field takes it (`1e5`, `.5`, `007`), as one every YAML reader reads the same way: `100000`, `0.5`,
+ * `7`. Null for one that has no such form (`1e300`). Obsidian writes them this way too.
+ */
+export function numberText(typed: string): string | null {
+  const text = typed.trim();
+  if (!text || NUMBER.test(text)) return text;
+  const n = String(Number(text));
+  return NUMBER.test(n) ? n : null;
+}
+
 type Scalar = { kind: "string" | "number" | "bool" | "null" | "date" | "datetime"; text: string };
 
 /** One YAML scalar on one line, or null if it is anything more (a map, a block, an anchor, a comment). */
@@ -427,6 +438,8 @@ function edited(items: string[], from: number[]): string[] {
 }
 /** `items` without item `i`. The others are remembered as the same items, not only the same text: `[1, "1"]` shows two alike. */
 export const withoutItem = (items: readonly string[], i: number) => edited(items.toSpliced(i, 1), items.map((_, k) => k).toSpliced(i, 1));
+/** `items` with item `i` written anew, as text. The others are remembered as the same items. */
+export const withItemAt = (items: readonly string[], i: number, text: string) => edited(items.with(i, text), items.map((_, k) => (k === i ? -1 : k)));
 /** `items` with a new item, text, at the end. */
 export const withItem = (items: readonly string[], text: string) => edited([...items, text], [...items.map((_, k) => k), -1]);
 
@@ -469,6 +482,20 @@ export function renameKey(fm: Frontmatter, p: Property, key: string): Change {
 export function removeProperty(fm: Frontmatter, p: Property): Change {
   const next = p.line + p.count;
   return { from: fm.starts[p.line], to: next < fm.lines.length ? fm.starts[next] : fm.closeFrom, insert: "" };
+}
+
+/**
+ * Move a property to just before `before` (null: after the last one), as dragging its row does. Only its own lines move:
+ * blank lines and comments between properties stay where they are. Null when it is there already.
+ */
+export function moveProperty(fm: Frontmatter, p: Property, before: Property | null): Change | null {
+  const props = fm.props ?? [], at = props.indexOf(p), last = props[props.length - 1];
+  if (at < 0 || before === p || before === (props[at + 1] ?? null)) return null;
+  const own = fm.lines.slice(p.line, p.line + p.count);
+  const to = before ? before.line : last.line + last.count;
+  const [first, end] = to <= p.line ? [to, p.line + p.count] : [p.line, to];
+  const others = to <= p.line ? fm.lines.slice(to, p.line) : fm.lines.slice(p.line + p.count, to);
+  return { from: fm.starts[first], to: fm.starts[end - 1] + fm.lines[end - 1].length, insert: (to <= p.line ? [...own, ...others] : [...others, ...own]).join("\n") };
 }
 
 /**

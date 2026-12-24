@@ -2,7 +2,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { updateNoteText } from "../fileOps";
 import type { Workspace } from "../workspace";
 import { resolveLink, rewriteLinks } from "./internal";
-import { updateLinks, wrongRewrite } from "./update";
+import { moveReach, updateLinks, wrongRewrite } from "./update";
 
 vi.mock("../fileOps", () => ({ updateNoteText: vi.fn().mockResolvedValue(undefined), isMoving: () => false, movesSettled: async () => {} }));
 /** A workspace with only what a test sets, plus no moves, no saves and no loaded notes. */
@@ -235,16 +235,35 @@ test("folder, subfolder, note and image moves write what the per-pair code wrote
     // The update writes the same, except a note where that would write a link to a moved file that the
     // lookup reads as another file: it is left as it is and reported (S1208 SV r5). With relative links a
     // note in the moved folder gets ![[photo.png]] for its own picture, which opens the vault's "photo.png".
-    for (const [path, text] of written) expect(text, `${what}: ${path}`).toBe(ref.get(path)?.text);
+    // It also keeps links to files that stay on those files (S1208 TI): `[[../Note 12]]` in a moved note. Only such
+    // links differ, each one opening another file, or none, as the per-pair code left it.
+    const targets = /(?<=\[\[)[^\]|#\n]*|(?<=\]\()(?:\\.|\([^()\s]*\)|[^\\()\s])+/g;
+    const at = files.map((f) => ({ name: swap(f.path).split("/").pop()!.replace(/\.md$/, ""), path: swap(f.path) }));
+    const [notesBefore, notesNow] = [files, at].map((list) => list.filter((n) => n.path.endsWith(".md")));
+    const srcOf = new Map([...texts.keys()].map((src) => [swap(src), src]));
+    const repaired = new Map<string, number>();
+    for (const [path, text] of written) {
+      const src = srcOf.get(path)!, old = ref.get(path)?.text ?? texts.get(src)!;
+      expect(text.replace(targets, "@"), `${what}: ${path}`).toBe(old.replace(targets, "@"));
+      const [first, was, now] = [texts.get(src)!, old, text].map((t) => t.match(targets)!);
+      now.forEach((target, i) => {
+        if (target === was[i]) return;
+        repaired.set(path, (repaired.get(path) ?? 0) + 1);
+        const file = resolveLink(first[i], src, notesBefore) ?? resolveLink(first[i], src, files);
+        const opens = (t: string) => resolveLink(t, path, notesNow) ?? resolveLink(t, path, at);
+        expect(file && swap(file), `${what}: ${path}: ${first[i]}`).toBe(file);
+        expect(opens(was[i]), `${what}: ${path}: ${was[i]}`).not.toBe(file);
+        expect(opens(target), `${what}: ${path}: ${target}`).toBe(file);
+      });
+    }
     expect([...skipped].sort(), what).toEqual([...ref.keys()].filter((path) => !written.has(path)).sort());
-    const filesAfter = files.map((f) => ({ name: swap(f.path).split("/").pop()!.replace(/\.md$/, ""), path: swap(f.path) }));
     for (const path of skipped) {
       const { text, src } = ref.get(path)!;
       const was = [...texts.get(src)!.matchAll(/\[\[([^\]|#\n]*)/g)].map((m) => resolveLink(m[1], src, files));
-      const now = [...text.matchAll(/\[\[([^\]|#\n]*)/g)].map((m) => resolveLink(m[1], path, filesAfter));
+      const now = [...text.matchAll(/\[\[([^\]|#\n]*)/g)].map((m) => resolveLink(m[1], path, at));
       expect(was.some((hit, i) => hit && !hit.endsWith(".md") && swap(hit) !== hit && now[i] !== swap(hit)), `${what}: ${path}`).toBe(true);
     }
-    expect(links, what).toBe([...written.keys()].reduce((n, path) => n + ref.get(path)!.count, 0));
+    expect(links, what).toBe([...written.keys()].reduce((n, path) => n + (ref.get(path)?.count ?? 0) + (repaired.get(path) ?? 0), 0));
   }
   // 30 moves, each run through the updater and the per-pair reference: about 4.3 s alone, so the 5 s
   // default ran out once under the full suite's load (S1208 SV r6).
@@ -481,4 +500,41 @@ test("a destination removed while Update is asked: the link would open nothing, 
   expect(await updateLinks(ws, "pic.png", "plan.png", before7, ["Gallery.md"], style, ask, failed)).toBe(0);
   expect(updateNoteText).not.toHaveBeenCalled();
   expect(failed).toHaveBeenCalledWith(["Gallery.md"]);
+});
+
+test("the reach of a move: files whose name it takes, and moved notes that link to what stays (S1208 TI)", () => {
+  const before = ["Inbox/Draft.md", "Notes/Deep work.md", "Work/Plan.md", "Work/Loose.md", "Work/Sub/Inner.md"].map((path) => ({ path, name: path.replace(/^.*\//, "").slice(0, -3) }));
+  const links = { outgoing: { "Work/Plan.md": ["Notes/Deep work.md"], "Work/Sub/Inner.md": ["Work/Plan.md"] }, markdown: {} };
+  expect(moveReach(before, "Inbox/Draft.md", "Inbox/deep work.md", links, () => false)).toEqual({ rivals: ["Notes/Deep work.md"], movers: [] });
+  expect(moveReach(before, "Work", "Archive/Work", links, () => false)).toEqual({ rivals: [], movers: ["Work/Plan.md"] });
+  expect(moveReach(before, "Work", "Archive/Work", links, (path) => path === "Work/Loose.md").movers).toEqual(["Work/Plan.md", "Work/Loose.md"]);
+  // The index was not read yet: every moved note is.
+  expect(moveReach(before, "Work", "Archive/Work", { outgoing: {} }, () => false).movers).toHaveLength(3);
+});
+
+test("a moved note's own links are updated, and a link that would open the moved note keeps its file (S1208 TI)", async () => {
+  // With two notes of a name, the one nearer the vault folder opens: the moved one, after the move.
+  const before = ["Inbox/Week/Draft.md", "Notes/Old/Deep work.md", "Inbox/Plan.md", "Daily.md"].map((path) => ({ path, name: path.replace(/^.*\//, "").slice(0, -3) }));
+  const texts: Record<string, string> = { "Daily.md": "[[Deep work]]", "Work/Deep work.md": "[a](../Plan.md)" };
+  const ws = fake({
+    vault: { notes: before.map((n) => (n.path === "Inbox/Week/Draft.md" ? { path: "Work/Deep work.md", name: "Deep work" } : n)) },
+    editors: { text: async (path: string) => texts[path] },
+  });
+  expect(await updateLinks(ws, "Inbox/Week/Draft.md", "Work/Deep work.md", before, ["Daily.md", "Inbox/Week/Draft.md"], style, null)).toBe(2);
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Daily.md", "[[Notes/Old/Deep work]]", "[[Deep work]]", "tracked.links");
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Work/Deep work.md", "[a](Plan.md)", "[a](../Plan.md)", "tracked.links");
+});
+
+test("links to a note whose new name no link can hold stay on the old name, and are reported (S1208 TI)", async () => {
+  const before = ["Habit.md", "A.md", "B.md", "C.md"].map((path) => ({ path, name: path.slice(0, -3) }));
+  const texts: Record<string, string> = { "A.md": "[[Habit]]", "B.md": "[h](Habit.md#Top)", "C.md": "[[B]]" };
+  const run = async (to: string) => {
+    const failed = vi.fn();
+    const ws = fake({ vault: { notes: before.map((n) => (n.path === "Habit.md" ? { path: to, name: to.slice(0, -3) } : n)) }, editors: { text: async (path: string) => texts[path] } });
+    const count = await updateLinks(ws, "Habit.md", to, before, ["A.md", "B.md", "C.md"], style, null, failed);
+    return [count, failed.mock.calls[0]?.[0] ?? null];
+  };
+  expect(await run("Issue #12.md")).toEqual([0, ["A.md", "B.md"]]);
+  expect(await run("Plan [x].md")).toEqual([1, ["A.md"]]); // a Markdown link can
+  expect(await run("Issue 12.md")).toEqual([2, null]);
 });

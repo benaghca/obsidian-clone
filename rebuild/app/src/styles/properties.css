@@ -98,6 +98,19 @@
   padding-left: 4px;
   color: var(--text-muted);
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* A row dragged by its icon goes where the line is, in the gap between two rows. */
+.property.is-drop-before {
+  box-shadow: 0 -2px 0 var(--interactive-accent);
+}
+.property.is-drop-after {
+  box-shadow: 0 2px 0 var(--interactive-accent);
+}
+.is-dragging-property,
+.is-dragging-property * {
+  cursor: grabbing !important;
 }
 .property-key-input,
 .property-input {
@@ -258,6 +271,10 @@
   gap: 2px;
   line-height: 21px;
   border-radius: 28px;
+}
+.property-pill.is-editing > .property-text {
+  min-width: 24px;
+  padding: 0 2px;
 }
 .property-pill.is-tag {
   padding: 0 4px 0 9px;

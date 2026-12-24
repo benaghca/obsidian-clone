@@ -4,13 +4,14 @@
 // ![[photo.png]], not only notes. With the setting off, Grove asks first, as
 // Obsidian does.
 
+import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
 import { writesSealed } from "../saveSeal";
-import { isNoteFile, isUnder, movedPath, noteName } from "../paths";
+import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
 import type { Workspace } from "../workspace";
-import { type LinkMoves, type LinkStyle, type NoteLike, type WrittenLink, resolveLink, rewriteLinks } from "./internal";
+import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, type WrittenLink, resolveLink, rewriteLinks } from "./internal";
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
 
@@ -23,17 +24,46 @@ function movesFor(pairs: readonly MovePair[], before: NoteRef[], notesAfter: Not
   return out;
 }
 
+/** The files after the move, in the order of `before`. */
+const moveFiles = (before: readonly NoteRef[], from: string, to: string): NoteRef[] =>
+  before.map((n) => (isUnder(n.path, from) ? { name: noteName(movedPath(n.path, from, to)), path: movedPath(n.path, from, to) } : n));
+
+/**
+ * What a move of `from` to `to` can change besides the links to the moved files (S1208 TI), as arguments for
+ * `linkSources` and as notes to read: files that share a name a moved file gets, whose `[[name]]` links would open
+ * the moved one, and the moved notes themselves when they change folder, whose own `../` links are read from there.
+ * Of those, only the ones that link to something that stays behind: by `links`, the page's link index, or when it
+ * can't tell (no index yet, a note open in the editor).
+ */
+export function moveReach(before: readonly NoteRef[], from: string, to: string, links: LinkIndex | undefined, open: (path: string) => boolean): { rivals: string[]; movers: string[] } {
+  const known = !!links && Object.keys(links.outgoing).length > 0;
+  const linksOut = (path: string) =>
+    !known || open(path) || [...(links.outgoing[path] ?? []), ...(links.markdown?.[path] ?? [])].some((target) => !isUnder(target, from));
+  const names = new Set<string>(), movers: string[] = [];
+  for (const { path } of before) {
+    if (!isUnder(path, from)) continue;
+    const now = movedPath(path, from, to);
+    names.add(noteName(now).toLowerCase());
+    if (isNoteFile(path) && parentDir(path) !== parentDir(now) && linksOut(path)) movers.push(path);
+  }
+  return { rivals: before.filter((n) => !isUnder(n.path, from) && names.has(noteName(n.path).toLowerCase())).map((n) => n.path), movers };
+}
+
 type Misread = { to: string; target: string; lands: string | null };
 
 /**
  * A link `rewriteLinks` wrote from the note at `from` that would not open its file among `files`
- * (as they are after the move), or null. Links to notes are not checked. A wikilink fails if its
+ * (as they are after the move), or null. A link to a note is only checked for a name no link can hold ("Issue #12",
+ * S1208 TI): left on the old name it works again once the note is renamed back. A wikilink fails if its
  * target holds `[ ] | #`, which end or split the link; any link fails if the lookup finds another
  * file or none: a folder named "Site%20A" is read as "Site A", and "plan.png" finds the note
  * "plan.png.md" first (S1208 SV review r3, r4).
  */
 function misread(link: WrittenLink, from: string, files: NoteLike[]): Misread | null {
-  if (isNoteFile(link.to)) return null;
+  if (isNoteFile(link.to)) {
+    const broken = link.wiki ? /[[\]|#]/.test(link.target) : (link.target.includes("/") ? link.to : fileName(link.to)).includes("#");
+    return broken ? { to: link.to, target: link.target, lands: null } : null;
+  }
   const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : resolveLink(link.target, from, files);
   return lands === link.to ? null : { to: link.to, target: link.target, lands };
 }
@@ -51,7 +81,7 @@ export async function wrongRewrite(
   const swap = (p: string) => movedPath(p, from, to);
   const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
   if (!pairs.some((p) => !p.note) || !sources.length) return null;
-  const filesAfter = before.map((n) => (isUnder(n.path, from) ? { name: noteName(swap(n.path)), path: swap(n.path) } : n));
+  const filesAfter = moveFiles(before, from, to);
   const moves = movesFor(pairs, before, filesAfter.filter((n) => isNoteFile(n.path)), filesAfter);
   const style = ws.linkStyle();
   for (const src of new Set(sources)) {
@@ -59,7 +89,7 @@ export async function wrongRewrite(
     if (text === null) text = await ws.editors.text(src).catch(() => null);
     if (text === null) continue; // the update reports a note it cannot read
     let wrong: Misread | null = null;
-    rewriteLinks(text, src, moves, style, swap(src), (link) => void (wrong ??= misread(link, swap(src), filesAfter)));
+    rewriteLinks(text, src, moves, style, swap(src), (link) => void (isNoteFile(link.to) || (wrong ??= misread(link, swap(src), filesAfter))), { before, after: filesAfter });
     if (wrong) return wrong;
   }
   return null;
@@ -113,9 +143,10 @@ export async function updateLinks(
   // other files among every file, which after the move are the same files, moved.
   // Each move keeps its place in `before`: a link that both groups resolve takes the earlier move, as before.
   let notesAfter: NoteRef[] = ws.vault.notes;
-  let filesAfter = pairs.some((p) => !p.note) ? before.map((n) => (isUnder(n.path, from) ? { name: noteName(swap(n.path)), path: swap(n.path) } : n)) : [];
+  let filesAfter = moveFiles(before, from, to);
   const build = () => movesFor(pairs, before, notesAfter, filesAfter);
   let moves = build();
+  const kept = (): KeptFiles => ({ before, after: filesAfter });
   // Sources were collected before the rename, so a note that moved with the
   // folder is still named by its old path: links resolve from `src`, and
   // `path` is where the note is now.
@@ -159,7 +190,7 @@ export async function updateLinks(
     n.read = text;
     n.generation = generation;
     n.links = [];
-    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void n.links.push(link));
+    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void n.links.push(link), kept());
     return (n.result = unsafe(n) ? { text, count: 0, unsafe: true } : r);
   };
 
