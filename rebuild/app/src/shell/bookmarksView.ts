@@ -52,11 +52,24 @@ export function bookmarkDrop(row: Pick<Row, "node" | "parent" | "at" | "siblings
   return { into, before: siblings[at + 1]?.ref ?? null, mark: "after" };
 }
 
+const groupsOf = (nodes: readonly BookmarkNode[]): BookmarkNode[] => nodes.flatMap((n) => (n.children ? [n, ...groupsOf(n.children)] : []));
+
+/** What each group's fold is kept by: when the group was made, so a rename or a move keeps it closed. Those made at the same moment, as an import can leave them, are numbered. */
+export function foldIds(tree: readonly BookmarkNode[]): Map<BookmarkNode, string> {
+  const seen = new Map<string, number>();
+  return new Map(groupsOf(tree).map((group) => {
+    const made = /\["ctime",(\d+)\]/.exec(group.ref.sig)?.[1] ?? group.ref.sig;
+    const nth = seen.get(made) ?? 0;
+    seen.set(made, nth + 1);
+    return [group, nth ? `${made}#${nth}` : made];
+  }));
+}
+
 export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: () => Menus, revealFolder: (path: string) => void, searchFor: (query: string) => void) {
   const list = h("div", { class: "nav-files-container bookmarks-list" });
   const line = h("div", { class: "bookmark-drop-line" });
   let rows: Row[] = [];
-  /** Closed groups, by when each was made: a rename keeps a group closed. */
+  /** Closed groups, by their `foldIds`. */
   let folded = new Set<string>();
   let foldsVault = "";
   let tree: BookmarkNode[] = [];
@@ -66,12 +79,12 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
   let held = false;
   let redrawLater = false;
 
-  // Made at the same moment is as good as the same group here: at worst two groups fold together.
-  const foldId = (node: BookmarkNode) => /\["ctime",(\d+)\]/.exec(node.ref.sig)?.[1] ?? node.ref.sig;
+  /** By node, those of an older tree too: a group a new one was just made in is one. */
+  const ids = new WeakMap<BookmarkNode, string>();
+  const foldId = (node: BookmarkNode) => ids.get(node)!;
   const isOpen = (node: BookmarkNode) => !folded.has(foldId(node));
   const saveFolds = () => store(foldKey(ws.vault.path), [...folded]);
   const countShown = (node: BookmarkNode): number => (node.children ?? []).reduce((n, child) => n + 1 + countShown(child), 0);
-  const groupsOf = (nodes: BookmarkNode[]): BookmarkNode[] => nodes.flatMap((n) => (n.children ? [n, ...groupsOf(n.children)] : []));
 
   /** What the active tab shows, if it is a file. */
   const activeFile = () => ws.active.path ?? ws.active.viewFile ?? null;
@@ -256,6 +269,7 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
       folded = new Set(Array.isArray(saved) ? saved.filter((id): id is string => typeof id === "string") : []);
     }
     tree = bookmarks.tree();
+    for (const [group, id] of foldIds(tree)) ids.set(group, id);
     rows = [];
     const draw = (nodes: BookmarkNode[], parent: BookmarkNode | null, depth: number) => nodes.forEach((node, at) => {
       const row: Row = { node, parent, at, siblings: nodes, el: null! };

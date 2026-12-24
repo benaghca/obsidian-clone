@@ -116,7 +116,17 @@ function formatToken(d: Date, tok: string): string {
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
-const patterns = new Map<string, { parse(name: string): number | null }>();
+interface NamePattern {
+  /** The day a name is the note of, or null. */
+  parse(name: string): number | null;
+  /**
+   * What stands against the name the format writes for `date` being that day's: another day it writes the same
+   * name for; "undated" when the name has a time but not the day; null when nothing does. Days a format gives one
+   * name on purpose (a month's note, `YYYY-MM`) are no doubt.
+   */
+  doubt(date: Date): Date | "undated" | null;
+}
+const patterns = new Map<string, NamePattern>();
 
 /**
  * How a token is written: its text, and the fewest and most characters. Padded
@@ -168,7 +178,7 @@ const MOST_READINGS = 5000;
  * with a leading zero or another time zone's hour. When they still name
  * different days, the name is no day's: a note must not stand in for another's.
  */
-export function dateNamePattern(format: string): { parse(name: string): number | null } {
+export function dateNamePattern(format: string): NamePattern {
   let pattern = patterns.get(format);
   if (!pattern) {
     if (patterns.size > 32) patterns.clear();
@@ -177,7 +187,7 @@ export function dateNamePattern(format: string): { parse(name: string): number |
   return pattern;
 }
 
-function buildPattern(written: string): { parse(name: string): number | null } {
+function buildPattern(written: string): NamePattern {
   const format = expand(written);
   // The tokens in order, and the format's pieces: a token's place among them, or text kept as it is.
   const tokens: string[] = [];
@@ -204,7 +214,7 @@ function buildPattern(written: string): { parse(name: string): number | null } {
   const stampAt = at(STAMP);
   const timed = at(TIME_TOKEN) >= 0;
   // A month's note with a time in its name is not the first of the month's. (Without a time its one path is found as it is.)
-  if (stampAt < 0 && (yearAt < 0 || (timed && yearDayAt < 0 && (monthAt < 0 || dayAt < 0)))) return { parse: () => null };
+  const namesDays = stampAt >= 0 || (yearAt >= 0 && (!timed || yearDayAt >= 0 || (monthAt >= 0 && dayAt >= 0)));
   // What else has to agree with the day: a repeat of the year, month or day
   // token must be the same value; anything else is written out and compared.
   // The year, month and day themselves are proven by the calendar check below,
@@ -219,34 +229,68 @@ function buildPattern(written: string): { parse(name: string): number | null } {
     checks.push([i, first < i && (first === yearAt || first === monthAt || first === dayAt) ? first : -1]);
   });
 
-  return {
-    parse(name) {
-      if (!whole.test(name)) return null;
-      const exact = new Set<number>(), near = new Set<number>();
-      let left = MOST_READINGS;
-      const got: string[] = [];
-      const read = (piece: number, from: number) => {
-        if (--left < 0) return;
-        if (piece === pieces.length) {
-          const day = from === name.length ? dayOf(got) : null;
-          if (day) (formatDate(momentOf(got, day), written) === name ? exact : near).add(day.getTime());
-          return;
-        }
-        const p = pieces[piece];
-        if (typeof p === "string") {
-          if (name.startsWith(p, from)) read(piece + 1, from + p.length);
-          return;
-        }
-        for (let n = texts[p][1]; n <= texts[p][2] && from + n <= name.length; n++) {
-          got[p] = name.slice(from, from + n);
-          if (single[p].test(got[p])) read(piece + 1, from + n);
-        }
-      };
-      read(0, 0);
-      const days = exact.size ? exact : near;
-      return left < 0 || days.size !== 1 ? null : [...days][0];
-    },
-  };
+  return { parse, doubt };
+
+  /** Every way to share out the characters of a name among the tokens, one after the other. False when there were too many to look at. */
+  function readings(name: string, visit: (got: string[]) => void): boolean {
+    let left = MOST_READINGS;
+    const got: string[] = [];
+    const read = (piece: number, from: number) => {
+      if (--left < 0) return;
+      if (piece === pieces.length) {
+        if (from === name.length) visit(got);
+        return;
+      }
+      const p = pieces[piece];
+      if (typeof p === "string") {
+        if (name.startsWith(p, from)) read(piece + 1, from + p.length);
+        return;
+      }
+      for (let n = texts[p][1]; n <= texts[p][2] && from + n <= name.length; n++) {
+        got[p] = name.slice(from, from + n);
+        if (single[p].test(got[p])) read(piece + 1, from + n);
+      }
+    };
+    read(0, 0);
+    return left >= 0;
+  }
+
+  function parse(name: string): number | null {
+    if (!namesDays || !whole.test(name)) return null;
+    const exact = new Set<number>(), near = new Set<number>();
+    const all = readings(name, (got) => {
+      const day = dayOf(got);
+      if (day) (formatDate(momentOf(got, day), written) === name ? exact : near).add(day.getTime());
+    });
+    const days = exact.size ? exact : near;
+    return all && days.size === 1 ? [...days][0] : null;
+  }
+
+  function doubt(date: Date): Date | "undated" | null {
+    const name = formatDate(date, written);
+    /** `day` writes every date token as `got` has it. */
+    const writes = (day: Date, got: string[]) =>
+      tokens.every((tok, i) => TIME_TOKEN.test(tok) || (STAMP.test(tok) ? stampDay(got[i], tok)?.toDateString() === day.toDateString() : formatToken(day, tok) === got[i]));
+    let other: Date | null = null;
+    const all = readings(name, (got) => {
+      // Read as this day's own date it is this day's, and that of any day the format does not tell from it.
+      if (other || writes(date, got)) return;
+      other = daysNear(got, date).find((day) => writes(day, got) && formatDate(momentOf(got, day), written) === name) ?? null;
+    });
+    if (other) return other;
+    const own = tokens.map((tok) => formatToken(date, tok));
+    // Within the year: the same date in another year (`MM-DD HHmm`) is what the format says.
+    const undated = timed && stampAt < 0 && daysNear(own, date).some((day) => day.toDateString() !== date.toDateString() && Math.abs(day.getTime() - date.getTime()) < 300 * 86400000 && writes(day, own));
+    return !all || undated ? "undated" : null;
+  }
+
+  /** The days one reading can be about: its stamp's, or all of its year and the weeks around it, in `date`'s century or year where it does not say. */
+  function daysNear(got: string[], date: Date): Date[] {
+    if (stampAt >= 0) return [stampDay(got[stampAt], tokens[stampAt])].filter((day) => day !== null);
+    const yearOf = [YEAR_TOKEN, /^(?:GGGG|gggg)$/, /^(?:YY|GG|gg)$/].map(at).find((i) => i >= 0);
+    const year = yearOf === undefined ? date.getFullYear() : Number(got[yearOf]) + (got[yearOf].length === 2 ? Math.floor(date.getFullYear() / 100) * 100 : 0);
+    return Array.from({ length: 380 }, (_, i) => new Date(year, 0, i - 6));
+  }
 
   /** The day one reading names, or null when its parts do not agree. */
   function dayOf(got: string[]): Date | null {
@@ -346,15 +390,32 @@ export function adjacentDailyNote(list: readonly { path: string }[], path: strin
 /**
  * A daily note for `date` already among `paths`. The path Grove would write
  * wins; otherwise a name the format still reads (a leading zero on M, D, W or w).
- * Null when that day has no note yet, and the caller writes the strict path.
+ * Null when that day has no note yet, and the caller writes the strict path,
+ * if `dailyNoteClash` has nothing against it: a file there that may be another
+ * day's is not returned.
  */
 export function existingDailyNote(paths: Iterable<string>, date: Date, daily: { folder: string; format: string }): string | null {
   const all = [...paths];
   const strict = dailyNotePath(date, daily).toLowerCase();
   const exact = all.find((path) => path.toLowerCase() === strict);
-  if (exact) return exact;
+  if (exact && !dailyNoteClash(all, date, daily)) return exact;
   const day = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
   return dailyNoteList(all, daily).find((n) => n.time === day)?.path ?? null;
+}
+
+/**
+ * Why the path `date`'s note would have can't be opened or made as that day's:
+ * the format writes it for an `other` day too (`2026-12134` in `YYYY-DDDHmm` is
+ * 12 January 1:34 and 1 January 21:34), whether a file is there or not; or one
+ * is there (`paths`) and its name has a time but no day. Null when it can.
+ */
+export function dailyNoteClash(paths: Iterable<string>, date: Date, daily: { folder: string; format: string }): { path: string; other: Date | null } | null {
+  const doubt = dateNamePattern(dailyParts(daily.folder, daily.format).format).doubt(date);
+  if (!doubt) return null;
+  const path = dailyNotePath(date, daily);
+  if (doubt !== "undated") return { path, other: doubt };
+  for (const there of paths) if (there.toLowerCase() === path.toLowerCase()) return { path, other: null };
+  return null;
 }
 
 /**

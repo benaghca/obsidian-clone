@@ -180,6 +180,14 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
       check(JSON.stringify(await rows()) === JSON.stringify(want), `of two alike, the one that is dragged moves (${JSON.stringify(await rows())})`);
     }
 
+    // Two groups an import gave one creation time.
+    const born = (title, path) => ({ type: 'group', ctime: 24, title, items: [{ type: 'file', ctime: 25, path }] });
+    await reset([born('East', 'TG/Two.md'), born('West', 'TG/Three.md')]); await sleep(100);
+    await clickText(BM, 'East');
+    check(JSON.stringify(await rows()) === JSON.stringify(['East', 'West', '  Three']), `one of them folds alone (${JSON.stringify(await rows())})`);
+    await clickText(BM, 'West'); await clickText(BM, 'East');
+    check(JSON.stringify(await rows()) === JSON.stringify(['East', '  Two', 'West']), `and opens alone (${JSON.stringify(await rows())})`);
+
     await reset([{ type: 'file', ctime: 19, path: 'TG/One.md' }, { type: 'file', ctime: 20, path: 'TG/One.md', subpath: '#Tasks' }]); await sleep(100);
     const menu = async (name) => { await clickText(BM, name, 'right'); const items = await run(() => [...document.querySelectorAll('.menu .menu-item')].map((e) => e.textContent.trim())); await press('Escape'); return items; };
     const [whole, heading] = [await menu('One'), await menu('One#Tasks')];
@@ -372,6 +380,34 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     });
     try { await body(); } finally { await run(() => { Object.assign(window, window.realClock); delete window.realClock; delete window.clockOffset; }); }
   };
+  await part('8b. a daily note whose name is another day\'s too', () => withClock(async () => {
+    const clock = (...at) => run((at) => { window.clockOffset = new window.realClock.Date(...at).getTime() - window.realClock.Date.now(); }, at);
+    await run(() => { settings.set('daily-notes.json', 'folder', 'TG daily'); settings.set('daily-notes.json', 'format', 'YYYY-DDDHmm'); });
+    await note('TG daily/2026-12134.md', 'the 12th, 1:34\n');
+    await run(() => ws.open('Welcome.md'));
+    await clock(2026, 0, 12, 21, 34, 5);
+    await run(() => grove.run('daily-notes:open-calendar'));
+    await click('.calendar-head [aria-label="Today"]'); await sleep(100);
+    const pick = async (day) => {
+      const over = await run((day) => { const c = document.querySelector(`.calendar-day[data-day="${day}"]`), r = c.getBoundingClientRect(), e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return c.contains(e) ? null : e?.className ?? 'nothing'; }, day);
+      check(!over, `${day} is under the pointer (${over ?? 'the day'})`);
+      await click(`.calendar-day[data-day="${day}"]`); await sleep(300);
+      return run(() => ({ active: ws.active.path, notes: ws.vault.notes.map((n) => n.path).filter((p) => p.startsWith('TG daily/2026-1')), said: document.querySelector('.notice-container')?.textContent ?? '' }));
+    };
+    const first = await pick('2026-01-01');
+    check(first.active === 'Welcome.md' && first.notes.length === 1 && first.said.includes('2026-12134.md') && first.said.includes('12 January 2026'), `a click on the 1st at 21:34 opens and makes nothing, and says why (${JSON.stringify(first)})`);
+    // It lies over the calendar, as every notice does; a click closes it.
+    await click('.notice'); await sleep(100);
+    check(await run(() => !document.querySelector('.notice') && ws.active.path === 'Welcome.md'), 'a click closes the notice, and nothing else');
+    await clock(2026, 0, 12, 9, 35, 5);
+    const own = await pick('2026-01-01');
+    check(own.active === 'TG daily/2026-1935.md', `at 9:35 the 1st gets a note of its own (${JSON.stringify(own.active)})`);
+    await clock(2026, 0, 12, 21, 34, 5);
+    await run(() => ws.open('Welcome.md'));
+    const again = await pick('2026-01-01');
+    check(again.active === 'TG daily/2026-1935.md', `which opens at 21:34 as well (${JSON.stringify(again.active)})`);
+    await run(() => { settings.set('daily-notes.json', 'format', 'YYYY-MM-DD'); grove.run('outline:open'); });
+  }));
   await part('9. the calendar past midnight', () => withClock(async () => {
     const today = await run(async () => {
       const every = window.setInterval;

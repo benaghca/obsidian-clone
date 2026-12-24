@@ -28,10 +28,11 @@ import { createNote } from "./fileOps";
 import { mediaMime } from "./media";
 import { fileName, isNoteFile, noteName } from "./paths";
 import { baseNotice } from "./bases/notice";
-import { dailyNotePath, existingDailyNote, fillTemplate } from "./settings/dateFormat";
+import { dailyNoteClash, dailyNotePath, existingDailyNote, fillTemplate, formatDate } from "./settings/dateFormat";
 import { settings } from "./settings/store";
 import type { Workspace } from "./workspace";
 import { propertyIndex } from "./shell/propertyIndex";
+import { notice } from "./shell/notice";
 import { recentNotes } from "./shell/switcherItems";
 import type { OpenWhere } from "./tabs";
 
@@ -45,12 +46,15 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 // Daily notes being created, by path, so a second open of the same day while
 // the first is still writing (startup and a click, two clicks) opens that note.
-const creatingDaily = new Map<string, Promise<FileEntry | null>>();
+const creatingDaily = new Map<string, { day: string; made: Promise<FileEntry | null> }>();
 
 /**
  * Open the daily note for `date`, creating it from the daily-notes template
  * when it is missing. A date format with folders (`YYYY/MM/YYYY-MM-DD`) puts
  * the note in them; the backend creates the folders with the note.
+ *
+ * Nothing is opened or made when the name could be another day's: what is
+ * typed would go into that day's note.
  */
 export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere = false): Promise<void> {
   const daily = settings.get("daily-notes.json");
@@ -58,12 +62,27 @@ export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere 
   const key = path.toLowerCase();
   // A migrated note may be "2026-10-03" where this format writes "2026-10-3".
   // Open that note. Create only when the day has none, and then write the short form.
-  const existing = existingDailyNote(ws.vault.notes.map((n) => n.path), date, daily);
+  const paths = ws.vault.notes.map((n) => n.path);
+  const existing = existingDailyNote(paths, date, daily);
   if (existing) {
     await ws.open(existing, { where });
     return;
   }
-  let creating = creatingDaily.get(key);
+  const day = date.toDateString();
+  // One being made for another day is as much in the way as one that is there.
+  const clash = dailyNoteClash([...paths, ...[...creatingDaily].flatMap(([path, by]) => (by.day === day ? [] : [path]))], date, daily);
+  if (clash) {
+    const said = (d: Date) => formatDate(d, "D MMMM YYYY");
+    const format = daily.format.trim();
+    notice([
+      `The daily note for ${said(date)} was not opened.`,
+      clash.other
+        ? `Its file would be “${clash.path}”, and the date format “${format}” gives ${said(clash.other)} the same name. Put a “-” between the parts of the format (Settings → Daily notes).`
+        : `“${clash.path}” is there already, and the date format “${format}” does not say which day it is. Put the month and the day in the format (Settings → Daily notes).`,
+    ], 12000);
+    return;
+  }
+  let creating = creatingDaily.get(key)?.made;
   if (!creating) {
     creating = (async () => {
       const templates = settings.get("templates.json");
@@ -78,7 +97,7 @@ export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere 
       const text = fillTemplate(raw, noteName(path), date, templates.dateFormat || "YYYY-MM-DD", templates.timeFormat || "HH:mm");
       return createNote(ws, path, text);
     })().finally(() => creatingDaily.delete(key));
-    creatingDaily.set(key, creating);
+    creatingDaily.set(key, { day, made: creating });
   }
   const made = await creating;
   if (made) await ws.open(made.path, { where });

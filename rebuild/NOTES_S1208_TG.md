@@ -136,8 +136,7 @@ put what was already in that group at its end. It now stays where it is.
 
 ## Known limits of r2
 - **A format that writes the same name for two days** (`YYYY-DDDHmm`: 12 January 1:34 and 1 January 21:34; `YYYY-MD`: 11 January and 1 November)
-  can't be told apart by any reader. Such a name gets no dot and no previous/next. If today's name is taken by the other day's file, that file is
-  what opens: there is only one place for both.
+  can't be told apart by any reader. Such a name gets no dot and no previous/next. (r2 still opened the file that had the name; since r3 nothing is.)
 - **An edit of an entry that has an exact twin** is dropped when anything else in `bookmarks.json` changed before the save; the view then changes back.
   Entries without a twin are not affected, and Grove makes no twins itself.
 - **A replay on a list that went on changing** can still change the order: something moved to a group's end goes to the end again, after
@@ -159,3 +158,39 @@ All through gheavy, on the committed sources.
 
 ## Net change with r2
 App source without tests, against cf9a999f: +1324 −174 over 34 files; r2 alone, against b9c9e5cf, +159 −83 over 3.
+
+# Review r3 fixes (`FIX_TG_r3.md`, `REVIEW_TG_r3.md`)
+
+Both findings held up, and both are fixed. No Rust file changed.
+
+| # | What was wrong | Now |
+|---|---|---|
+| Blocker | A file at the path a day's note would have was opened without asking whether the name is another day's too: 1 January at 21:34 opened, and was typed into, 12 January's `2026-12134.md` | `dateFormat.ts` `dailyNoteClash`: a second day the format writes the same name for is looked for before anything is opened, made, or shared with a note being made. If there is one, `openDailyNote` does nothing and a notice names the path, both days and the format. A day that has a note only it can have written still opens that one |
+| Nit | Groups with one creation time, as an import leaves them, folded together | `bookmarksView.ts` `foldIds`: the second and later ones are numbered. The first keeps its old key, so folds already kept stay |
+
+## Known limits of r3
+- **A name that is two days' is not made either.** With `YYYY-DDDHmm` most times are fine and some are not; with `YYYY-MD`, 11 January and
+  1 November never get a daily note this way. A note made there could not be opened again. A file that has such a name opens from the explorer.
+- **A name with a time but no day** (`YYYY HHmm`): a file that is there is not opened, as it may be from any day. So a second click in the same
+  minute shows the notice instead of the note just made.
+- **Formats that give many days one note on purpose** (`YYYY-MM`, `GGGG-[W]WW`, `MM-DD`, `[Welcome]`) open it as before.
+- **The notice lies over the calendar's first rows** for 12 seconds, where all of Grove's notices are, or until it is clicked.
+- **Numbered folds** go by the order in the list: when such groups change places, their folds do not go along.
+
+## Tests of r3
+All through gheavy.
+- **`src/dailyNote.test.ts`** (new, 5 tests) goes through `openDailyNote` with a vault that is typed into: both days asked for one after the other and
+  at once, with the file there and not; a day with a note of its own; a time without a day; and a month's note, which must go on working.
+- **On b5347a06's sources** four of these five fail, the first because the 1st's text is in the 12th's note; the month's note passes there, as it should.
+  The two other new unit tests (`dailyNoteClash` in `dateFormat.test.ts`, `foldIds` in `bookmarkTree.test.ts`) can only fail there, as they call functions that did
+  not exist. Their behaviour is seen failing there in the browser: `test-s1208-tg` has a click on 1 January in the calendar opening the 12th's
+  note, and one group folding both.
+- `tsc`: pass. `vitest`: 2438 of 2438. The date and opener tests also pass in UTC, Sao Paulo, New York, Kolkata and Auckland time.
+- `test-s1208-tg`: 76 checks pass. Its first run on the fix failed three: the test clicked on the notice, which lay over the calendar, instead of the day.
+  It now closes the notice with a click first. Only that script changed after the other checks ran, and `tsc` and it were run again.
+- `test-calendar`, `test-daily-notes`, `test-settings-import` and `audit:offline`: pass.
+- **Not run again:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2), and `cargo test`, as no Rust file changed.
+- Main has moved on to ab4e78d8 (TE) since; it is not merged here, and nothing was tested with it.
+
+## Net change with r3
+App source without tests, against cf9a999f: +1429 −185 over 34 files; r3 alone, against b5347a06, +137 −43 over 3.

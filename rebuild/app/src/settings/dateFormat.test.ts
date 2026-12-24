@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { adjacentDailyNote, dailyNoteList, dailyNotePath, dateNamePattern, existingDailyNote, fillTemplate, formatDate } from "./dateFormat";
+import { adjacentDailyNote, dailyNoteClash, dailyNoteList, dailyNotePath, dateNamePattern, existingDailyNote, fillTemplate, formatDate } from "./dateFormat";
 
 const d = new Date(2026, 9, 3, 14, 5, 9); // Saturday 3 October 2026, 14:05:09
 
@@ -326,4 +326,39 @@ test("a time in a daily note's name has the digits its format writes, and is a t
   // Made in another time zone: the stamp's hour is not the one beside it, and the day still is that day.
   const noon = new Date(2026, 9, 3, 12);
   expect(parse("YYYY-MM-DD HHmm X", `2026-10-03 0915 ${formatDate(noon, "X")}`)).toBe(day);
+});
+
+test("a path that another day has too is told from one that is free, and from one that days share on purpose (S1208 TG r3)", () => {
+  const clash = (format: string, date: Date, there = false) => {
+    const daily = { folder: "Daily", format }, path = dailyNotePath(date, daily);
+    const found = dailyNoteClash(there ? [path.toUpperCase()] : [], date, daily);
+    if (found) expect(found.path).toBe(path);
+    if (there) expect(existingDailyNote([path], date, daily), format).toBe(found ? null : path);
+    return found && (found.other ? formatDate(found.other, "YYYY-MM-DD") : "undated");
+  };
+  // The other day is named whether its note is there or not, and either way round.
+  for (const there of [true, false]) {
+    expect(clash("YYYY-DDDHmm", new Date(2026, 0, 1, 21, 34), there)).toBe("2026-01-12");
+    expect(clash("YYYY-DDDHmm", new Date(2026, 0, 12, 1, 34), there)).toBe("2026-01-01");
+    expect(clash("YYYY-MD", new Date(2026, 0, 11), there)).toBe("2026-11-01");
+    expect(clash("YYMD", new Date(2026, 10, 1), there)).toBe("2026-01-11");
+    expect(clash("MDHHmm", new Date(2026, 0, 11, 9, 5), there)).toBe("2026-11-01");
+    // Weeks: Monday of week 1 at 11:34, or of week 11 at 1:34.
+    expect(clash("GGGG-WEHmm", new Date(2025, 11, 29, 11, 34), there)).toBe("2026-03-09");
+    expect(clash("YYYY-DDDHmm", new Date(2026, 0, 12, 9, 35), there)).toBeNull();
+    // One name for a month, a week, or every year's day is what these say.
+    for (const format of ["YYYY-MM", "GGGG-[W]WW", "[Welcome]", "MM-DD", "MM-DD HHmm", "YY-MM-DD", "YYMMDDHHmm", "YYYY-MM-DD", "GGGG-[W]WW-E HHmm", "YYYY/MM/DD", "X", "YYYY-MM-DD HHmm Z"])
+      for (const date of [new Date(2026, 0, 1, 21, 34), new Date(2026, 5, 15, 9, 5), new Date(2025, 11, 28, 0, 0)]) expect(clash(format, date, there), `${format} ${date}`).toBeNull();
+  }
+  // A time and not the day: whose note is there can't be known, and where none is there is nothing against it.
+  for (const format of ["YYYY HHmm", "HHmm", "YYYY-MM HHmmss", "YYYY ddd H", "GGGG-[W]WW LT", "D HHmm"]) for (const date of [new Date(2026, 0, 1, 21, 34), new Date(2025, 11, 31, 9, 5)]) {
+    expect(clash(format, date, true), format).toBe("undated");
+    expect(clash(format, date), format).toBeNull();
+  }
+  // A path that is not doubted is read back as that day's, in every format that names days.
+  for (const format of ["YYYY-DDDHmm", "YYYYMDHm", "YYYY-MMDHm", "YYYYDDDkms", "HDDDYYYY", "XHms", "xs", "DMYYYY", "YYYYWMD", "YYYYMMDD", "YYYY/MM/YYYY-DDDD"]) for (let i = 0; i < 120; i++) {
+    const date = new Date(2026, 0, 1 + ((i * 37) % 365), (i * 7) % 24, (i * 13) % 60, (i * 29) % 60, (i * 131) % 1000);
+    const name = formatDate(date, format);
+    expect(clash(format, date) === null, `${format} ${name}`).toBe(dateNamePattern(format).parse(name) === midnightOf(date));
+  }
 });

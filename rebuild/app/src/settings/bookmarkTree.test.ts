@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { applyTreeOp, type BookmarkRef, type BookmarkTreeOp, type Item, walkBookmarks } from "./bookmarkTree";
 import { applyBookmarkOps } from "./obsidian";
-import { bookmarkDrop } from "../shell/bookmarksView";
+import { bookmarkDrop, foldIds } from "../shell/bookmarksView";
 
 const file = (path: string, ctime = 1, more: Item = {}): Item => ({ type: "file", ctime, path, ...more });
 const group = (title: string, ctime: number, items: unknown[]): Item => ({ type: "group", ctime, title, items });
@@ -243,6 +243,15 @@ test("a new group, named at once, is made once however often that is replayed (S
   expect(applyBookmarkOps(once, both)).toEqual(once);
   // Another group, called the same, is another group.
   expect(applyTreeOp([group("New group", 49, [])], make)).toHaveLength(2);
+});
+
+test("groups made at the same moment each have their own fold, and one made alone keeps its own when it is renamed (S1208 TG r3)", () => {
+  const node = (item: Item, children: unknown[] = []) => { const found: BookmarkRef[] = []; walkBookmarks([item], (_, ref) => found.push(ref)); return { ref: found[0], kind: "group", label: "", name: "", children } as never; };
+  const inner = node(group("In", 2, []));
+  const tree = [node(group("G", 2, [file("A.md")]), [inner]), node(group("G", 2, [file("B.md")])), node(group("Odd", 2, [])), node(group("H", 3, []))];
+  const ids = [...foldIds(tree).values()];
+  expect(new Set(ids).size).toBe(5);
+  expect([...foldIds([node(group("Renamed", 3, []))]).values()]).toEqual([ids[4]]);
 });
 
 test("where a drop on a row goes", () => {
