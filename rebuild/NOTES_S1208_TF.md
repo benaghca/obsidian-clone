@@ -1,6 +1,7 @@
 # S1208 TF notes: a real-app day on search, tabs and layout, and Canvas, Drawing and Graph leftovers
 
-Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (TC and SX) merged in `ec1dc38c`. The findings, ranked and compared with Obsidian, are in
+Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (TC and SX) merged in
+`ec1dc38c` and main ab4e78d8 (TE) after review r2. The findings, ranked and compared with Obsidian, are in
 `S1208_TF_FINDINGS.md`.
 
 ## How the day was run
@@ -54,8 +55,22 @@ Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (T
   `test-s1208-tb.mjs`. `searchView.ts` keeps TC's count label ("N files" when nothing in the text matches) with this
   branch's swapped list.
 - **TD**, not in that main, changes the line that adds up the total in `searchView.ts`; this branch doesn't touch it.
-- **TE**, not in it either, changes the start of `main.ts` and one line of `sidebar.ts`; this branch changes `restoreLayout` and
-  `rememberLayout` there.
+
+### Main ab4e78d8 (TE), after review r2 passed
+
+- **`package.json`** was the one conflict: main's test list, which ends with `test-s1208-te.mjs`, with `test-s1208-tf.mjs`
+  after `test-s1208-tb.mjs`.
+- **`main.ts` and `sidebar.ts`** merged by themselves and were read through. TE put the whole start in a `try` and holds
+  commands until it is over; TF's `restoreLayout` runs inside it, so a command asked for early acts on the restored sidebar.
+  The layout is saved only once it has been restored, so nothing done during a slow start replaces it. In a window with no
+  vault nothing is restored or saved: the sidebar stays open, with TE's "Open a vault" at its foot.
+- **New check** in `test-s1208-tf.mjs`: Ctrl+Shift+F pressed while the file list is still loading, with the sidebar saved
+  closed. The tabs come back, then the search opens with its query and results.
+- **Found, not from the merge and not changed:** Ctrl+Shift+F with the left sidebar closed opens the search but leaves the
+  keyboard in the note, so what is typed next goes into the note. It is the same on cf9a999f. `showLeft` in `appCommands.ts`
+  selects the view, which focuses the field, before it opens the dock, and a closed dock's contents can't take the focus.
+  `searchVault` in `main.ts` has the same order. Since this round a closed sidebar stays closed over a restart, so it can be
+  met there too. Opening the dock first should fix it.
 
 ## Regression tests
 
@@ -91,7 +106,15 @@ The full run stopped in four older scripts because of this round. One was partly
 
 ## Final checks
 
-On `ec1dc38c`, the merged tree with every code change (only these notes and the findings were edited after it), all through
+### After merging main ab4e78d8
+
+Through the gate, on the merged tree: `tsc` clean; `vitest` 2430 of 2430; `test-s1208-tf` 81 of 81; `test-s1208-te` 91 of 91;
+`npm run audit:offline` passed; `cargo test --offline` 447 passed, 8 ignored. Also `test-s1208-tc` (63), `-tb` (92), `-si`
+(72) and `-sp` (85), for the sidebar, tabs and vault switching. The full suite was not run again on this tree.
+
+### Review r1, on main cf9a999f
+
+On `ec1dc38c`, the merged tree with every code change (only these notes and the findings were edited after it, until ab4e78d8 was merged), all through
 the gate:
 
 - `tsc` clean; `vitest` 2413 of 2413; `test-s1208-tf` 77 of 77; `npm run audit:offline` passed;

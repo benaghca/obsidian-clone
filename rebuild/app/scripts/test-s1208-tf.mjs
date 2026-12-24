@@ -518,6 +518,23 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     check(await until(async () => (await results()).files.length > 0), 'opened, it shows the results');
     check((await results()).count === before, `all of them (${(await results()).count} / ${before})`);
 
+    // Search asked for while the app starts, its file list slow (S1208 TE holds commands until then): the layout comes back
+    // first, a closed sidebar too, and the search opens it.
+    await run(async () => (await import('/src/commands.ts')).commands.run('app:toggle-left-sidebar'));
+    await sleep(700);
+    const tabsBefore = await run(() => ws.tabs.map((t) => t.path));
+    await run(() => { sessionStorage.setItem('grove-mock-list-wait', '600'); window.tfStale = true; });
+    await send('Page.reload');
+    check(await until(() => evaluate("!window.tfStale && !!window.ws && !!document.querySelector('.workspace-ribbon')").catch(() => false)), 'the page is starting');
+    await sleep(150);
+    check(await run(() => ws.vault.files.length) === 0, 'and has no file list yet');
+    await press('F', 10); // Ctrl+Shift
+    await sleep(2500);
+    await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
+    const started = await run((sel) => ({ closed: document.querySelector('.is-left-sidebar-collapsed') !== null, query: document.querySelector(sel).value, tabs: ws.tabs.map((t) => t.path) }), field);
+    check(!started.closed && started.query === word && (await results()).count === before, `Ctrl+Shift+F pressed then opens the search with its results (${JSON.stringify(started)}, ${(await results()).count})`);
+    check(JSON.stringify(started.tabs) === JSON.stringify(tabsBefore), `and the tabs are back (${JSON.stringify(tabsBefore)})`);
+
     // The place and zoom of a canvas and a drawing go with the tab, in the saved layout (the mock vault's files do not
     // outlive the page, so the tab is saved and loaded here).
     for (const [name, content, view] of [['Place.canvas', { nodes: [text('a', 0, 0, 'x'), text('b', 900, 700, 'y')], edges: [] }, '.canvas-view'], ['Place.excalidraw', { type: 'excalidraw', version: 2, elements: [shape('s', 'rectangle', 0, 0)], appState: {}, files: {} }, '.drawing-view']]) {

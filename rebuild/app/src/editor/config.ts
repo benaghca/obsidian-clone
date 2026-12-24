@@ -231,22 +231,93 @@ export const keepingOddSpaces = (command: StateCommand, read: (state: EditorStat
 };
 const continueMarkupKeepingText = keepingOddSpaces(continueMarkup, readForMarkup, true);
 /** Parse (at most 100 ms, a note just opened) up to the farthest caret on a line of markup; plain-text carets need no tree. */
-const continueList = (view: EditorView) => {
+const parseMarkup = (view: EditorView) => {
   const { state } = view, heads = state.selection.ranges.map((r) => r.head).filter((h) => MARKUP_LINE.test(state.doc.lineAt(h).text));
   if (heads.length) forceParsing(view, Math.max(...heads), 100);
-  return leaveQuote(view) || continueMarkupKeepingText(view);
+};
+const continueList = (view: EditorView) => {
+  parseMarkup(view);
+  return leaveQuote(view) || nextItem(view) || continueMarkupKeepingText(view);
+};
+
+// Shift+Enter in a list (S1208 TE), as Obsidian has it: the item goes on on a new line, its text
+// under the item's, and Enter there starts the next item. CodeMirror's Shift+Enter put the line at
+// the margin, and the next Enter was then out of the list.
+const BLOCK = /^(?:FencedCode|CodeBlock|HTMLBlock|Table)$/;
+const inBlock = (state: EditorState, pos: number) => {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, -1); n; n = n.parent) if (BLOCK.test(n.name)) return true;
+  return false;
+};
+/** The innermost list item around `pos` whose own text it is in, not code or a table in it. */
+const itemAt = (state: EditorState, pos: number): SyntaxNode | null => {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, -1); n; n = n.parent) {
+    if (BLOCK.test(n.name)) return null;
+    if (n.name === "ListItem") return n;
+  }
+  return null;
+};
+const ITEM_MARK = /^(?:[-+*]|\d+[.)])[ \t]+(?:\[.\][ \t]+)?/;
+const softBreak = (view: EditorView) => {
+  parseMarkup(view);
+  const { state } = view, { main } = state.selection, line = state.doc.lineAt(main.head);
+  if (state.readOnly || !main.empty || state.selection.ranges.length > 1 || !MARKUP_LINE.test(line.text)) return false;
+  const item = itemAt(state, main.head);
+  // A quote's next line is quoted.
+  if (!item) return /^[ \t]*>/.test(line.text) && !inBlock(state, main.head) && continueList(view);
+  let indent = /^[ \t>]*/.exec(line.text)![0];
+  if (item.from >= line.from) {
+    const at = item.from - line.from, mark = ITEM_MARK.exec(line.text.slice(at))?.[0];
+    if (!mark || main.head < item.from + mark.length) return false;
+    indent = (line.text.slice(0, at) + mark.replace(/\S/g, " ")).replace(/[^\s>]/g, " ");
+  } else if (!indent || main.head < line.from + indent.length) return false;
+  view.dispatch(state.update(state.replaceSelection(state.lineBreak + indent), { scrollIntoView: true, userEvent: "input" }));
+  return true;
+};
+/** Enter on a line Shift+Enter began: the item CodeMirror's Enter would start from the item's first line, put here. */
+const nextItem = (view: EditorView) => {
+  const { state } = view, { main } = state.selection, line = state.doc.lineAt(main.head);
+  if (!main.empty || state.selection.ranges.length > 1) return false;
+  const text = /^[ \t>]*[ \t](?=\S)/.exec(line.text)?.[0];
+  if (!text || main.head < line.from + text.length) return false;
+  const item = itemAt(state, main.head), first = item && state.doc.lineAt(item.from);
+  const paragraph = item?.getChild("Paragraph") ?? item?.getChild("Task");
+  // Only the item's first paragraph: a later one is written under the item on purpose.
+  if (!first || first.from >= line.from || !paragraph || paragraph.from > first.to || paragraph.to < line.from) return false;
+  let made: Transaction | null = null;
+  if (!continueMarkup({ state: only(state, EditorSelection.cursor(first.to)), dispatch: (tr) => { made = tr; } }) || !made) return false;
+  const changes: ChangeSpec[] = [];
+  let insert = "";
+  (made as Transaction).changes.iterChanges((from, to, _fromB, _toB, added) => {
+    if (to <= first.to) insert += added.toString();
+    else changes.push({ from, to, insert: added }); // the numbers of the items below
+  });
+  if (!insert) return false;
+  changes.push({ from: main.head, insert });
+  view.dispatch(state.update({ changes, selection: { anchor: main.head + insert.length }, scrollIntoView: true, userEvent: "input" }));
+  return true;
 };
 const smartLists = Prec.high(
   keymap.of([
-    { key: "Enter", run: continueList },
+    { key: "Enter", run: continueList, shift: softBreak },
     { key: "Backspace", run: backspaceList },
   ]),
 );
+
+// The third backtick of a code fence (S1208 TE). CodeMirror pairs it unless the line starts a
+// paragraph, so right under a line of text "```" became "````", and Enter took the stray one along
+// into the code.
+const fenceTick = EditorView.inputHandler.of((view, from, to, text) => {
+  if (text !== "`" || from !== to || view.state.readOnly || view.state.selection.ranges.length > 1) return false;
+  if (view.state.sliceDoc(Math.max(0, from - 2), from) !== "``" || view.state.sliceDoc(from, from + 1) === "`") return false;
+  view.dispatch({ changes: { from, insert: text }, selection: { anchor: from + 1 }, userEvent: "input.type", scrollIntoView: true });
+  return true;
+});
 
 const brackets = (pairBrackets: boolean, pairMarkdown: boolean) => [
   EditorState.languageData.of(() => [{ closeBrackets: { brackets: [
     ...(pairBrackets ? ["(", "[", "{", '\"'] : []), ...(pairMarkdown ? ["`", "*"] : []),
   ] } }]),
+  pairMarkdown ? fenceTick : NONE,
   closeBrackets(),
   keymap.of(closeBracketsKeymap),
 ];
