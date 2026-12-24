@@ -467,26 +467,35 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     check(listed.join() === 'Plan_(draft)' && await wait(() => run(() => ws.active.path === 'TD/Plan_(draft).md'), 1500) && await run(() => ws.vault.notes.length) === files, `Outgoing links lists ${dest} whole and a click opens it (${listed})`);
   }
 
-  // A name of one letter, which a task's box and a callout's type may hold too: only the one in the text is a mention.
-  const boxed = who => `- [Ж] ${who} review Ж\n\n> [!Ж] ${who} title\n`, boxLinked = who => boxed(who).replace('review Ж', 'review [[Stage|Ж]]');
-  await add({ 'TD/Stage.md': '---\naliases: [Ж]\n---\nA stage.\n', 'TD/Shut box.md': boxed('shut'), 'TD/Open box.md': boxed('open') });
-  await open('TD/Out box.md', boxed('out'), 200);
-  await run(() => grove.run('outgoing-links:open'));
-  await wait(async () => (await linkButtons()).length > 0, 3000);
-  check((await linkButtons()).join('/') === '[Ж] out review Ж', `Outgoing links has no mention in a task's box or a callout's type (${JSON.stringify(await linkButtons())})`);
-  await click('.unlinked-mention-link');
-  check(await wait(async () => await saved('TD/Out box.md') === boxLinked('out'), 4000), `and Link keeps the task (${JSON.stringify(await saved('TD/Out box.md'))})`);
-  await run(async () => { await ws.open('TD/Open box.md', { where: 'tab' }); await ws.open('TD/Stage.md', { where: 'tab' }); });
-  await run(() => grove.run('backlink:open')); await sleep(300);
-  if (!(await wait(async () => (await mentions()).length > 0, 3000))) await click('.backlink-view .backlink-section:last-child .backlink-header');
-  await wait(async () => (await mentions()).length > 1, 5000); await sleep(500);
-  check((await mentions()).length === 2 && await hasRow('shut review') && await hasRow('open review'), `nor has Backlinks (${JSON.stringify(await mentions())})`);
-  for (const [who, path] of [['shut', 'TD/Shut box.md'], ['open', 'TD/Open box.md']]) {
-    const isOpen = await run(path => !!ws.editors.doc(path), path);
-    await pressLink(`${who} review`);
-    check(isOpen === (who === 'open') && await wait(async () => await saved(path) === boxLinked(who), 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note keeps the task (${JSON.stringify(await saved(path))})`);
-    await rowGone(`${who} review`);
-    await sleep(1000);
+  // A name that a task's box and a callout's type hold too, or a block's id with any white space after it: only the one
+  // in the text is a mention, and Link leaves the rest of the note as it is, that white space too.
+  const ids = who => ['\u00a0', '\t', ' \u2003', '\u3000', '\ufeff', ''].map((space, i) => `${who} kept ${i} ^Zq${space}\n\n`).join('');
+  for (const [name, alias, what, note] of [
+    ['box', 'Ж', "a task's box or a callout's type", who => `- [Ж] ${who} text Ж\n\n> [!Ж] ${who} title\n`],
+    ['block', 'Zq', "a block's id", who => `${who} text Zq\n\n${ids(who)}`],
+  ]) {
+    const target = `TD/Stage ${name}.md`, file = who => `TD/${who} ${name}.md`, linkedNote = who => note(who).replace(`text ${alias}`, `text [[Stage ${name}|${alias}]]`);
+    await add({ [target]: `---\naliases: [${alias}]\n---\nA stage.\n`, [file('shut')]: note('shut'), [file('ajar')]: note('ajar') });
+    await open(file('out'), note('out'), 200);
+    await run(() => grove.run('outgoing-links:open'));
+    await wait(async () => (await linkButtons()).some(t => t.includes(alias)), 3000);
+    const rows = await linkButtons();
+    check(rows.length === 1 && rows[0].endsWith(`out text ${alias}`), `Outgoing links has no mention in ${what} (${JSON.stringify(rows)})`);
+    await click('.unlinked-mention-link');
+    check(await wait(async () => await saved(file('out')) === linkedNote('out'), 4000), `and Link changes the text alone (${JSON.stringify(await saved(file('out')))})`);
+    await run(async (ajar, target) => { await ws.open(ajar, { where: 'tab' }); await ws.open(target, { where: 'tab' }); }, file('ajar'), target);
+    await run(() => grove.run('backlink:open')); await sleep(300);
+    const found = () => wait(async () => (await mentions()).some(t => t.includes(alias)), 3000);
+    if (!(await found())) { await click('.backlink-view .backlink-section:last-child .backlink-header'); await found(); }
+    await wait(async () => (await mentions()).length > 1, 5000); await sleep(500);
+    check((await mentions()).length === 2 && await hasRow('shut text') && await hasRow('ajar text'), `nor has Backlinks (${JSON.stringify(await mentions())})`);
+    for (const who of ['shut', 'ajar']) {
+      const isOpen = await run(path => !!ws.editors.doc(path), file(who));
+      await pressLink(`${who} text`);
+      check(isOpen === (who === 'ajar') && await wait(async () => await saved(file(who)) === linkedNote(who), 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes the text alone (${JSON.stringify(await saved(file(who)))})`);
+      await rowGone(`${who} text`);
+      await sleep(1000);
+    }
   }
 
   // ---- 8. Settings and search.

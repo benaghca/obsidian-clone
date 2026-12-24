@@ -1,4 +1,7 @@
+import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
+import { headingPos } from "../editor/headings";
+import { blockIdStart } from "../editor/livePreview";
 import { outgoingTargets } from "./linksTags";
 import { spansIn, type NoteSpans } from "./noteSpans";
 
@@ -60,7 +63,26 @@ test("a task's box, a list's number, a callout's type and a block's id are taken
     ["- [A] Review A\n", "A"], ["- [x] y x\n  - [z] z\n", "xz"], ["1. [A] A\n2) b\n", "1A2"], ["> - [A] A\n", "A"], ["---\na: 1\n---\n* [A] A\n", "A"],
     ["[A] A\n", ""], ["- [ ] A\n- A\n", ""], ["- [AB] A\n", ""], ["In 5. a\n", ""],
     ["> [!a] a\n> a\n", "a"], [">[!a]- a\n", "a"], ["[!a] a\n", ""], ["a ^a\n", "a"], ["a\n\n^a-b\n", "ab"], ["a^b ^a b\n", ""],
+    // S1208 TD review r13: read as the editor and the parser read them.
+    ["1. a\n2.", "12"], ["10)", "10"], ["1.\u00a0a\n", ""], ["- [A]\u00a0A\n", ""], ["- [A]\n", ""], ["- [A]\tA\n", "A"],
+    [">\u00a0[!a] a\n", "a"], ["- > [!a] a\n", "a"], ["> > [!a] a\n", "a"], ["> a\n> [!a] a\n", ""], ["\u00a0> [!a] a\n", ""],
   ]) expect(marks(text.replaceAll("\n", eol)), text).toBe(want);
+});
+
+// S1208 TD review r13.
+test("a block's id is taken wherever a link to it or Reading view finds one", () => {
+  const spaces = ["", " ", "\t", "\u00a0", " \u00a0 ", "\u1680", "\u2003", "\u2028", "\u202f", "\u3000", "\ufeff"];
+  for (const eol of ["\n", "\r\n", "\r"]) for (const id of ["A", "a-1", "my_id", "\u0416"]) for (const before of ["Review ", "Review\u00a0", "", "> Review ", "- Review "]) for (const after of spaces) for (const end of [eol, eol + "More A", ""]) {
+    const line = `${before}^${id}${after}`, text = `A${eol}${eol}${line}${end}`, at = text.indexOf("^") + 1, { taken } = spansIn(text), what = JSON.stringify(text);
+    // After a nonbreaking space only Reading view finds an id, and only one of plain letters, digits and "-".
+    if (before.endsWith("\u00a0") && !/^[a-zA-Z0-9-]+$/.test(id)) continue;
+    expect(headingPos(Text.of(text.split(/\r\n?|\n/)), `^${id}`) !== null || blockIdStart(line) >= 0, what).toBe(true);
+    for (let i = 0; i < id.length; i++) expect(taken(at + i, at + i + 1), what).toBe(true);
+    expect(taken(0, 1), what).toBe(false);
+    if (end.endsWith("A")) expect(taken(text.length - 1, text.length), what).toBe(false);
+  }
+  // No id: more text after it, or an inline footnote.
+  for (const text of ["Review ^A b\n", "Review ^A\u00a0b\n", "Review ^A\u2028b\n", "Review^A\n", "Review ^[A]\n"]) expect(spansIn(text).taken(text.indexOf("A"), text.indexOf("A") + 1), text).toBe(false);
 });
 
 test("addresses, HTML tags and math are taken, code too", () => {

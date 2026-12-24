@@ -262,3 +262,30 @@ The rest of the `test` list was not run again, and the real app was not opened f
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2438 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fixes:** source without tests, +7/−4 (net +3).
+
+## Review r13 fixes
+
+**Link in a block's id with a nonbreaking space after it.** `Review ^A` followed by U+00A0 is a block id for links and for Reading view, but `src/shell/noteSpans.ts` allowed only a space, a tab or a CR there, so the `A` was a mention. Any white space that JavaScript's `\s` and `trimEnd()` know may now stand after an id, on its own line.
+
+**The sweep:** each mark in `noteSpans.ts`, and the shortcut for plain notes, against what reads it.
+
+| Mark | Read by | What differed |
+| --- | --- | --- |
+| Block id | `headingPos` (links), `blockIdStart` (Reading view) | White space after the id, and before it for Reading view. Links also find ids of other characters (`^my_id`, `^Ж`), which were not protected. Now what either one finds is. |
+| Callout type | `calloutHeader`, on the parser's quotes | A nonbreaking space after the `>`, and a callout in a list item. The type is now taken from the parser's quote, on its first line. A later `[!word]` line in a quote is text, as it is drawn. |
+| Task's box | `AnyTask` in `syntax.ts` | Nothing in the pattern: only a space or tab makes a task, a nonbreaking space does not. `- [A]` before a Windows line end was taken in some notes, though the editor draws no task there. It is text now. |
+| List number | the parser's `ListMark` | The shortcut missed a number that ends the file (`2.`). |
+
+A lone CR counts as a line's end for the parser here, as it does in the editor.
+
+A callout inside a list item is protected though Grove draws it as a plain quote, because Obsidian may read it as a callout (not checked).
+
+**Not covered:** a link to an "id" of several words (`[[Note#^a b]]`) finds a line that ends in ` ^a b`. Only an id without spaces is protected, as Obsidian allows no others.
+
+**Tests:** in `noteSpans.test.ts`, block ids of four kinds with eleven endings, after five kinds of text, with LF, CRLF and CR, and with or without a line after them. Each is first checked against `headingPos` and `blockIdStart` themselves, so the test fails if they and the scanner come apart. Further cases cover the other marks. In the browser, `Zq` in the text and in six block ids, followed by U+00A0, a tab, a space with U+2003, U+3000, U+FEFF and nothing: Outgoing and Backlinks (closed and open note) offer only the one in the text, and the whole saved note is compared after Link, white space included.
+
+**Old code against the new tests (source of 1e5dd8bf):** 2 unit tests and 2 browser checks fail. Outgoing and Backlinks both list the ids followed by U+00A0, U+2003, U+3000 and U+FEFF as mentions. The Link checks pass there too, as the first mention is the one in the text.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2439 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
+
+**Net change of the fixes:** source without tests, +15/−6 (net +9).

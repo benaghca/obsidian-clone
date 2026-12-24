@@ -17,9 +17,14 @@ export interface NoteSpans {
 }
 
 const CODE = /^(?:FencedCode|CodeBlock|InlineCode)$/;
-const OTHER = /^(?:LinkReference|Autolink|URL|HTMLBlock|HTMLTag|MathBlock|InlineMath|TaskMarker|ListMark)$/;
-/** What the parser has no name for: a callout's type, and a block's id at the end of a line. */
-const MARKS = /^[ \t]*>[> \t]*\[![^\]\n]*\]|(?:^|[ \t])\^[a-zA-Z0-9-]+[ \t\r]*$/gm;
+const OTHER = /^(?:LinkReference|Autolink|URL|HTMLBlock|HTMLTag|MathBlock|InlineMath|ListMark)$/;
+/**
+ * A block's id, which the parser has no name for: at the end of a line, whatever white space is around it. It is what a
+ * link to a block finds (`headingPos`, any id) or Reading view hides (`blockIdStart`), so not an inline footnote, `^[`.
+ */
+const BLOCK_ID = /(?<!\S)\^(?!\[)\S+[^\S\r\n]*(?=[\r\n]|$)/g;
+/** The type of a callout, from its quote's ">" (`calloutHeader`). */
+const CALLOUT = /^>\s*\[![^\]\r\n]*\]/;
 
 /** Where a link may go on to the next line. */
 const BLOCK = /^(?:Paragraph|Task|SetextHeading\d)$/;
@@ -59,13 +64,13 @@ export function bodyStart(text: string): number {
 /** Read a note's spans, pausing after each block, so a caller can spread a long note over short tasks. */
 export function* spansWork(text: string): Generator<void, NoteSpans> {
   // Nothing in it can be any of those.
-  if (!/[`<$\t]|~~~| {4}|\][([:]|:\/\/|www\.|@|\[[^\]\n]\][ \t]|\d[.)]\s|\[!|\^/.test(text)) return { prose: text, taken: () => false, links: [] };
+  if (!/[`<$\t]|~~~| {4}|\][([:]|:\/\/|www\.|@|\[[^\]\n]\][ \t]|\d[.)](?:\s|$)|\[!|\^/.test(text)) return { prose: text, taken: () => false, links: [] };
   const start = bodyStart(text);
-  const parse = markdownSyntax.language.parser.startParse(text.slice(start).replace(/\r/g, " "));
+  const parse = markdownSyntax.language.parser.startParse(text.slice(start).replace(/\r(?!\n)/g, "\n").replace(/\r/g, " "));
   let tree = parse.advance();
   for (; !tree; tree = parse.advance()) yield;
   const code: Range[] = [], blank: Range[] = [], blocks: Range[] = [];
-  const other: Range[] = [...text.matchAll(MARKS)].map((m) => ({ from: m.index, to: m.index + m[0].length }));
+  const other: Range[] = [...text.matchAll(BLOCK_ID)].map((m) => ({ from: m.index, to: m.index + m[0].length }));
   // "[words]" alone is a link, or a footnote's mark, only if the note defines it, as in Live Preview.
   const lone: (Range & { start: number })[] = [], defined = new Set<string>();
   tree.iterate({
@@ -77,6 +82,10 @@ export function* spansWork(text: string): Generator<void, NoteSpans> {
         return false;
       }
       if (node.name === "QuoteMark") blank.push(range);
+      // A box has a space after it: the one the parser is given for a "\r" is none.
+      if (node.name === "TaskMarker" && /[ \t]/.test(text[range.to])) other.push(range);
+      const callout = node.name === "Blockquote" && CALLOUT.exec(text.slice(range.from, range.to));
+      if (callout) other.push({ from: range.from, to: range.from + callout[0].length });
       const label = node.name === "LinkReference" && node.node.getChild("LinkLabel");
       if (label) defined.add(linkLabel(text.slice(start + label.from + 1, start + label.to - 1)));
       if (node.name === "FootnoteDef") defined.add(linkLabel(/\[(.*?)\]:/.exec(text.slice(range.from, range.to))![1]));
