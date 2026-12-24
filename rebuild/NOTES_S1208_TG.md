@@ -225,3 +225,34 @@ All through gheavy.
 
 ## Net change with r4
 App source without tests, against cf9a999f: +1447 −185 over 34 files; r4 alone, against ac93923a, +27 −9 over 1.
+
+# Review r5 fixes (`FIX_TG_r5.md`, `REVIEW_TG_r5.md`)
+
+The finding held up and is fixed. No Rust file changed.
+
+- **What was wrong.** r4 rebuilt a moment and wrote it out in this machine's time zone. A name with another zone's offset can't come out of that, so of the two days
+  that can have `2025-111 -0500.md` (`YYYY-MD ZZ`), Chicago saw only 1 November, and opened the note New York had made for 11 January.
+- **Now** (`dateFormat.ts`, `clockOf` and `clocksOf`): a day is compared as what a clock there showed, at the offset the name has. This machine's zone has no part in it.
+  Reading names back (dots, previous/next, the note found under another name) and the check before opening use the same function.
+- **What changes for someone who never leaves one zone:** in a format with an offset, a date that can be read two ways is refused even where only one of the days has
+  that offset at home, as the name can't say where it was written. The notice says the format gives the other day the same name. `YYYY-MM-DD ZZ` is not touched by this.
+- **Two more of the kind, found on the way and fixed:**
+  - An hour the clocks skip here was one elsewhere: `2022-722` (`YYYY-DDDH`) is 7 January 22:00, or 13 March 2:00, which New York did not have.
+  - A time stamp with an offset beside it (`X ZZ`) has its day at that offset. Half past midnight in New York was the day before in Chicago.
+- **Left as it is:** a time stamp without an offset has its day where it is read (r1); its name does not say where it was written.
+
+## Tests of r5
+All through gheavy.
+- **3 new unit tests.** `dailyNote.test.ts`, through `openDailyNote` in Chicago with the note New York made there: `YYYY-MD ZZ`, `YYYY-MD Z`, `ZZ YYYYMD` and `YYYY-MD HHmm ZZ`,
+  asked for 1 November at 13:00, 9:30 and 23:00 and for 11 January: a notice naming both days, nothing opened or made, the text unchanged, no dot. As a control
+  `YYYY-MM-DD ZZ`: January's note is found, November gets its own, both have their dots, no notice. `dateFormat.test.ts`: names of 11 formats written in each of five
+  zones and read in each of the five; and the two cases above.
+- **The r4 comparison** with every hour of a year took an offset to tell days apart, as the code did. It no longer does.
+- **On adcc2971's source** these four fail, the opener test because `2025-111 -0500.md` was opened for 1 November.
+- `tsc`: pass. `vitest`: 2444 of 2444. The date and opener tests also pass in UTC, Sao Paulo, New York, Chicago, Kolkata, Auckland, Lord Howe, Cairo and London time.
+- `test-s1208-tg`: 76 checks pass. `test-calendar`, `test-daily-notes`, `test-settings-import` and `audit:offline`: pass.
+- **Not run again:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2), and `cargo test`, as no Rust file changed.
+- Main is at ab4e78d8 (TE); it is not merged here, and nothing was tested with it.
+
+## Net change with r5
+App source without tests, against cf9a999f: +1466 −190 over 34 files; r5 alone, against adcc2971, +53 −39 over 1.

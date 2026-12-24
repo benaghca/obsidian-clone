@@ -1,6 +1,6 @@
 // Opening a daily note (editorHost.ts), where a date format gives two days one name: what is typed for one day
 // must never go into another's note (S1208 TG r3).
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const said = vi.hoisted(() => [] as string[]);
 vi.mock("./shell/notice", () => ({ notice: (lines: string[]) => said.push(lines.join(" ")) }));
@@ -17,6 +17,8 @@ vi.mock("./fileOps", () => ({
 }));
 const { openDailyNote } = await import("./editorHost");
 const { settings } = await import("./settings/store");
+const { formatDate } = await import("./settings/dateFormat");
+const { dailyNoteDays } = await import("./shell/calendarGrid");
 
 type At = [year: number, month: number, day: number, hour: number, minute: number];
 
@@ -36,6 +38,7 @@ function vault(format: string, notes: Record<string, string> = {}) {
   return { opened, open, write };
 }
 beforeEach(() => { said.length = 0; });
+afterEach(() => void vi.unstubAllEnvs());
 
 test("a note that may be another day's is not opened for this one, nor written to", async () => {
   // 12 January at 1:34, or 1 January at 21:34.
@@ -121,4 +124,31 @@ test("AM or PM without an hour: two afternoons with one name never get one note 
   await free.write("the 31st", 2026, 0, 31, 13, 0);
   await free.write(", later", 2026, 0, 31, 15, 0);
   expect([[...files], said]).toEqual([[["2026-131 PM.md", "the 31st, later"]], []]);
+});
+
+test("a note synced from another time zone: its offset, not this machine's, says which days can have its name (S1208 TG r5)", async () => {
+  const jan: At = [2025, 0, 11, 13, 0], nov = (hour: number, minute = 0): At => [2025, 10, 1, hour, minute];
+  const dots = (format: string) => [...dailyNoteDays([...files.keys()].map((path) => ({ path })), "", format)];
+  for (const [format, name] of [["YYYY-MD ZZ", "2025-111 -0500.md"], ["YYYY-MD Z", "2025-111 -05:00.md"], ["ZZ YYYYMD", "-0500 2025111.md"], ["YYYY-MD HHmm ZZ", "2025-111 1300 -0500.md"]]) {
+    vi.stubEnv("TZ", "America/New_York");
+    expect(`${formatDate(new Date(...jan), format)}.md`).toBe(name);
+    // In Chicago -0500 is the summer's offset: 1 November has it, 11 January does not.
+    vi.stubEnv("TZ", "America/Chicago");
+    const { opened, write } = vault(format, { [name]: "January's" });
+    for (const at of [nov(13), nov(9, 30), nov(23), jan]) {
+      await write(" typed here", ...at);
+      expect([opened, [...files]], `${format} ${at}`).toEqual([[], [[name, "January's"]]]);
+      expect(said, `${format} ${at}`).toHaveLength(1);
+      for (const part of [format, "11 January 2025", "1 November 2025"]) expect(said[0]).toContain(part);
+      said.length = 0;
+    }
+    expect(dots(format), format).toEqual([]);
+  }
+  // A date only one day has: that day's note is found under the other offset, and November gets its own.
+  const { opened, write } = vault("YYYY-MM-DD ZZ", { "2025-01-11 -0500.md": "January's" });
+  await write(", more", ...jan);
+  await write("November's", ...nov(13));
+  await write(", later", ...nov(23));
+  expect([...files]).toEqual([["2025-01-11 -0500.md", "January's, more"], ["2025-11-01 -0500.md", "November's, later"]]);
+  expect([opened.length, said, dots("YYYY-MM-DD ZZ")]).toEqual([3, [], [new Date(2025, 0, 11).getTime(), new Date(2025, 10, 1).getTime()]]);
 });

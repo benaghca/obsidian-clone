@@ -21,6 +21,15 @@ const TIME_TOKEN = /^(?:HH|H|hh|h|kk|k|mm|m|ss|s|S+|A|a|ZZ|Z)$/;
 const STAMP = /^[Xx]$/;
 const YEAR_TOKEN = /^(?:YYYY|Y|y{1,4})$/;
 
+/** What a format writes: a Date, or a clock of some other zone (`clockOf`). */
+type Clock = Pick<Date, "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" | "getTimezoneOffset" | "getTime">;
+/** A clock showing `shown`'s UTC date and time, `ahead` minutes ahead of UTC. This machine's zone has no part in it, nor the hours that one skips. */
+const clockOf = (shown: Date, ahead: number): Clock => ({
+  getFullYear: () => shown.getUTCFullYear(), getMonth: () => shown.getUTCMonth(), getDate: () => shown.getUTCDate(), getDay: () => shown.getUTCDay(),
+  getHours: () => shown.getUTCHours(), getMinutes: () => shown.getUTCMinutes(), getSeconds: () => shown.getUTCSeconds(), getMilliseconds: () => shown.getUTCMilliseconds(),
+  getTimezoneOffset: () => -ahead, getTime: () => shown.getTime() - ahead * 60000,
+});
+
 const pad = (n: number) => String(n).padStart(2, "0");
 const ordinal = (n: number) => {
   const s = ["th", "st", "nd", "rd"];
@@ -34,30 +43,30 @@ const ordinal = (n: number) => {
  * the year's first Thursday (ISO, `anchor` 3): the year of the week's day
  * `anchor` days after its start.
  */
-function week(d: Date, firstDay: number, anchor: number): { week: number; year: number } {
+function week(d: Clock, firstDay: number, anchor: number): { week: number; year: number } {
   const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
   t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() - firstDay + 7) % 7) + anchor);
   const yearStart = Date.UTC(t.getUTCFullYear(), 0, 1);
   return { week: Math.floor((t.getTime() - yearStart) / 86400000 / 7) + 1, year: t.getUTCFullYear() };
 }
 /** ISO weeks (Moment's W and GGGG): Monday first, week 1 holds the year's first Thursday. */
-const isoWeek = (d: Date) => week(d, 1, 3);
+const isoWeek = (d: Clock) => week(d, 1, 3);
 /** English-locale weeks (Moment's w and gggg): Sunday first, week 1 holds 1 January. */
-const localeWeek = (d: Date) => week(d, 0, 6);
+const localeWeek = (d: Clock) => week(d, 0, 6);
 
-export function formatDate(d: Date, format: string): string {
+export function formatDate(d: Clock, format: string): string {
   return expand(format).replace(TOKENS, (tok, literal: string | undefined) => (literal !== undefined ? literal : formatToken(d, tok)));
 }
 
-const dayOfYear = (d: Date) => Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1;
+const dayOfYear = (d: Clock) => Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1;
 /** The offset from UTC, "+01:00" or "+0100". */
-function offset(d: Date, colon: string): string {
+function offset(d: Clock, colon: string): string {
   const min = -d.getTimezoneOffset();
   return `${min < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(min) / 60))}${colon}${pad(Math.abs(min) % 60)}`;
 }
 
 /** One token of a format, as `d` writes it. */
-function formatToken(d: Date, tok: string): string {
+function formatToken(d: Clock, tok: string): string {
   if (tok[0] === "S") return String(d.getMilliseconds()).padStart(3, "0").padEnd(9, "0").slice(0, tok.length);
   if (tok[0] === "y") return String(d.getFullYear()).padStart(tok.length, "0");
   const h12 = d.getHours() % 12 || 12;
@@ -170,13 +179,16 @@ const MOST_READINGS = 5000;
  * Reads names written in a format, for telling daily notes apart and putting
  * them in order. A name is that day's only if every date part agrees with it:
  * the year in `YYYY/MM/YYYY-MM-DD` both times, the weekday, the week number.
- * The day is a time stamp's (X, x), here where this is run, when the format
- * has one; else the day of the year's (DDDD); else the month's and the day's.
+ * The day is a time stamp's (X, x) when the format has one, at the offset
+ * beside it (Z) or else here where this is run; else the day of the year's
+ * (DDDD); else the month's and the day's.
  *
  * A format without gaps (`YYYY-DDDHmm`) can be read in more than one way. Every
  * way is looked at, and those the format would write itself count before those
- * with a leading zero or another time zone's hour. When they still name
- * different days, the name is no day's: a note must not stand in for another's.
+ * with a leading zero, or an hour that is not the stamp's here. When they still
+ * name different days, the name is no day's: a note must not stand in for
+ * another's. A vault is synced between time zones, so an offset in a name is the
+ * one it was written at, and proves nothing about the day.
  */
 export function dateNamePattern(format: string): NamePattern {
   let pattern = patterns.get(format);
@@ -212,6 +224,7 @@ function buildPattern(written: string): NamePattern {
   const monthNumber = /^M(?:M|o)?$/.test(tokens[monthAt] ?? "");
   const yearDayAt = at(/^DDD/);
   const stampAt = at(STAMP);
+  const zoneAt = at(/^ZZ?$/);
   const timed = at(TIME_TOKEN) >= 0;
   // A month's note with a time in its name is not the first of the month's. (Without a time its one path is found as it is.)
   const namesDays = stampAt >= 0 || (yearAt >= 0 && (!timed || yearDayAt >= 0 || (monthAt >= 0 && dayAt >= 0)));
@@ -270,7 +283,7 @@ function buildPattern(written: string): NamePattern {
     const name = formatDate(date, written);
     /** `day` writes every date token as `got` has it. */
     const writes = (day: Date, got: string[]) =>
-      tokens.every((tok, i) => TIME_TOKEN.test(tok) || (STAMP.test(tok) ? stampDay(got[i], tok)?.toDateString() === day.toDateString() : formatToken(day, tok) === got[i]));
+      tokens.every((tok, i) => TIME_TOKEN.test(tok) || (STAMP.test(tok) ? stampDay(got, i)?.toDateString() === day.toDateString() : formatToken(day, tok) === got[i]));
     let other: Date | null = null;
     const all = readings(name, (got) => {
       // Read as this day's own date it is this day's, and that of any day the format does not tell from it.
@@ -286,7 +299,7 @@ function buildPattern(written: string): NamePattern {
 
   /** The days one reading can be about: its stamp's, or all of its year and the weeks around it, in `date`'s century or year where it does not say. */
   function daysNear(got: string[], date: Date): Date[] {
-    if (stampAt >= 0) return [stampDay(got[stampAt], tokens[stampAt])].filter((day) => day !== null);
+    if (stampAt >= 0) return [stampDay(got, stampAt)].filter((day) => day !== null);
     const yearOf = [YEAR_TOKEN, /^(?:GGGG|gggg)$/, /^(?:YY|GG|gg)$/].map(at).find((i) => i >= 0);
     const year = yearOf === undefined ? date.getFullYear() : Number(got[yearOf]) + (got[yearOf].length === 2 ? Math.floor(date.getFullYear() / 100) * 100 : 0);
     return Array.from({ length: 380 }, (_, i) => new Date(year, 0, i - 6));
@@ -294,12 +307,12 @@ function buildPattern(written: string): NamePattern {
 
   /** The day one reading names, or null when its parts do not agree. */
   function dayOf(got: string[]): Date | null {
-    const date = stampAt >= 0 ? stampDay(got[stampAt], tokens[stampAt]) : namedDay(got);
+    const date = stampAt >= 0 ? stampDay(got, stampAt) : namedDay(got);
     if (!date) return null;
     // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
     for (const [i, same] of checks) {
       const tok = tokens[i];
-      if (STAMP.test(tok) ? stampDay(got[i], tok)?.getTime() !== date.getTime() : !partAgrees(got[i], same < 0 ? formatToken(date, tok) : got[same], tok)) return null;
+      if (STAMP.test(tok) ? stampDay(got, i)?.getTime() !== date.getTime() : !partAgrees(got[i], same < 0 ? formatToken(date, tok) : got[same], tok)) return null;
     }
     return date;
   }
@@ -316,41 +329,42 @@ function buildPattern(written: string): NamePattern {
   }
 
   /**
-   * The format writes `name`, read as `got`, at some moment of `day`. What a name leaves open about the time is
-   * tried rather than taken to be midnight: with AM or PM and no hour, or an offset and no hour, midnight may be
-   * the one moment that does not write it.
+   * The format writes `name`, read as `got`, at some time of `day`, in the zone the name says or in any if it says
+   * none. What a name leaves open about the time is tried rather than taken to be midnight, which writes AM.
    */
   function canWrite(got: string[], day: Date, name: string): boolean {
-    return momentsOf(got, day).some((moment) => moment.toDateString() === day.toDateString() && formatDate(moment, written) === name);
+    return clocksOf(got, day).some((clock) => formatDate(clock, written) === name);
   }
 
-  /** The moments of `day` one reading can be about; not all of them need write its name. */
-  function momentsOf(got: string[], day: Date): Date[] {
+  /** What the clock can have shown on `day` when one reading was written; not all of them need write its name. */
+  function clocksOf(got: string[], day: Date): Clock[] {
     const value = (is: RegExp) => { const i = at(is); return i < 0 ? null : got[i]; };
     const fraction = tokens.reduce((most, t, i) => (t[0] === "S" && got[i].length > most.length ? got[i] : most), "");
-    const ms = Number(fraction.slice(0, 3).padEnd(3, "0"));
-    const x = value(/^x$/), seconds = value(/^X$/);
-    if (x !== null) return [new Date(Number(x))];
-    if (seconds !== null) return [new Date(Number(seconds) * 1000 + ms)];
-    const zone = value(/^ZZ?$/), h24 = value(/^(?:HH?|kk?)$/), h12 = value(/^hh?$/), minute = value(/^mm?$/);
+    const ms = Number(fraction.slice(0, 3).padEnd(3, "0")), ahead = aheadOf(got);
+    if (stampAt >= 0) {
+      const x = value(/^x$/), time = x !== null ? Number(x) : Number(value(/^X$/)) * 1000 + ms;
+      return [ahead === null ? new Date(time) : clockOf(new Date(time + ahead * 60000), ahead)];
+    }
+    const h24 = value(/^(?:HH?|kk?)$/), h12 = value(/^hh?$/);
     const hours = h24 !== null ? [Number(h24) % 24]
       : h12 !== null ? [Number(h12) % 12, (Number(h12) % 12) + 12]
-      // The clocks may change on that day, at any hour, and the offset with them.
-      : zone !== null ? Array.from({ length: 24 }, (_, i) => i)
       : value(/^[Aa]$/) !== null ? [0, 12] : [0];
-    const minutes = minute !== null ? [Number(minute)] : zone !== null ? [0, 59] : [0];
-    const [y, mo, d, s] = [day.getFullYear(), day.getMonth(), day.getDate(), Number(value(/^ss?$/) ?? 0)];
-    // Of an hour the clocks go through twice, the offset says which one it is.
-    const [, sign, zh, zm] = /^([+-])(\d\d):?(\d\d)$/.exec(zone ?? "") ?? [];
-    const ahead = zone === null ? 0 : (sign === "-" ? -1 : 1) * (Number(zh) * 60 + Number(zm)) * 60000;
-    return hours.flatMap((h) => minutes.map((min) => (zone === null ? new Date(y, mo, d, h, min, s, ms) : new Date(Date.UTC(y, mo, d, h, min, s, ms) - ahead))));
+    const minute = Number(value(/^mm?$/) ?? 0), second = Number(value(/^ss?$/) ?? 0);
+    return hours.map((hour) => clockOf(new Date(Date.UTC(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute, second, ms)), ahead ?? 0));
   }
-}
 
-/** The day a time stamp falls on here, or null when it is no time at all. */
-function stampDay(captured: string, tok: string): Date | null {
-  const at = new Date(Number(captured) * (tok === "X" ? 1000 : 1));
-  return Number.isNaN(at.getTime()) ? null : new Date(at.getFullYear(), at.getMonth(), at.getDate());
+  /** The minutes ahead of UTC a name says it was written at, or null when it does not. */
+  function aheadOf(got: string[]): number | null {
+    const [, sign, hours, minutes] = /^([+-])(\d\d):?(\d\d)$/.exec(got[zoneAt] ?? "") ?? [];
+    return sign ? (sign === "-" ? -1 : 1) * (Number(hours) * 60 + Number(minutes)) : null;
+  }
+
+  /** The day the time stamp at `i` fell on where it was written, or here when the name has no offset; null when it is no time at all. */
+  function stampDay(got: string[], i: number): Date | null {
+    const time = Number(got[i]) * (tokens[i] === "X" ? 1000 : 1), ahead = aheadOf(got);
+    const on: Clock = ahead === null ? new Date(time) : clockOf(new Date(time + ahead * 60000), ahead);
+    return Number.isNaN(on.getTime()) ? null : new Date(on.getFullYear(), on.getMonth(), on.getDate());
+  }
 }
 
 /**

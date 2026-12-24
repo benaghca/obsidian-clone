@@ -1,5 +1,7 @@
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { adjacentDailyNote, dailyNoteClash, dailyNoteList, dailyNotePath, dateNamePattern, existingDailyNote, fillTemplate, formatDate } from "./dateFormat";
+
+afterEach(() => void vi.unstubAllEnvs());
 
 const d = new Date(2026, 9, 3, 14, 5, 9); // Saturday 3 October 2026, 14:05:09
 
@@ -364,7 +366,7 @@ test("a path that another day has too is told from one that is free, and from on
 });
 
 test("whatever a name leaves open about the time, every day that could have written it is found: checked against every hour of a year (S1208 TG r4)", () => {
-  // Both at 13:00. The clocks' changes in the year are in here too, for the offsets, where this is run in a zone that has them.
+  // Both at 13:00.
   expect(dailyNoteClash([], new Date(2026, 10, 1, 13), { folder: "", format: "YYYY-MD A" })?.other).toEqual(new Date(2026, 0, 11));
   // Formats with minutes are not in this: no whole hour writes most of them.
   const hours: Date[] = [];
@@ -374,8 +376,10 @@ test("whatever a name leaves open about the time, every day that could have writ
     "YYYY-MD ss", "YYYY-MD SSS", "YYYY-MD SSSSS A", "YYMD A", "MD A", "DDDYYYY A", "YYYY-DDDH A", "GGGG-WE A", "YYYYWMD a", "YYYY-MD E A", "YYYY-MM-DD A", "YYYY-MM-DD Z",
   ]) {
     const daily = { folder: "", format }, pattern = dateNamePattern(format);
+    // An offset tells no two days apart: in some zone or other each of them has it.
+    const dated = format.replace(/ ?ZZ?/, "");
     const wrote = new Map<string, Map<number, Date>>();
-    for (const t of hours) { const name = formatDate(t, format), days = wrote.get(name) ?? new Map<number, Date>(); wrote.set(name, days.set(midnightOf(t), t)); }
+    for (const t of hours) { const name = formatDate(t, dated), days = wrote.get(name) ?? new Map<number, Date>(); wrote.set(name, days.set(midnightOf(t), t)); }
     let i = 0, seen = 0;
     for (const [name, days] of wrote) {
       const more = days.size > 1;
@@ -385,7 +389,7 @@ test("whatever a name leaves open about the time, every day that could have writ
         const other = dailyNoteClash([], date, daily)?.other ?? null;
         expect(!!other, `${format} ${name} ${date}`).toBe(more);
         if (other) expect(days.has(other.getTime()) && other.getTime() !== day, `${format} ${name}: ${other}`).toBe(true);
-        else if (!/^(?:YYM|MD|GGGG)/.test(format)) expect(pattern.parse(name), `${format} ${name}`).toBe(day);
+        else if (!/^(?:YYM|MD|GGGG)/.test(format)) expect(pattern.parse(formatDate(date, format)), `${format} ${name}`).toBe(day);
       }
     }
   }
@@ -401,5 +405,47 @@ test("an offset without an hour, and an hour the clocks go through twice (S1208 
     expect(dailyNoteClash([path], at, daily), path).toBeNull();
     expect(dailyNoteList([path], daily).map((n) => n.time), path).toEqual([midnightOf(at)]);
     for (const format of ["YYYY-DDDHHmm Z", "YYYYMMDDHmm ZZ", "YYYY-MM-DDhmm Z"]) expect(dateNamePattern(format).parse(formatDate(at, format)), formatDate(at, format)).toBe(midnightOf(at));
+  }
+});
+
+test("a name written in another time zone is read as the day it was written on, or as none (S1208 TG r5)", () => {
+  const zones = ["America/New_York", "America/Chicago", "Asia/Kolkata", "Australia/Lord_Howe", "UTC"];
+  for (const format of ["YYYY-MD ZZ", "YYYY-MD A Z", "YYYY-MDHH ZZ", "YYYY-DDDH ZZ", "YYYY-DDDhA ZZ", "YYYY-MM-DD Z", "YYYYMMDDHH ZZ", "YYYY-MDHH", "YYYY-DDDH", "YYYY-DDDhA", "YYYY-MM-DD H"]) {
+    // Every day that has a name, at any hour of the clock: in UTC there is each of them, every day.
+    vi.stubEnv("TZ", "UTC");
+    const dated = format.replace(/ ?ZZ?/, ""), days = new Map<string, Set<string>>();
+    for (let t = Date.UTC(2025, 0, 1); t < Date.UTC(2026, 0, 1); t += 3600000) { const name = formatDate(new Date(t), dated); days.set(name, (days.get(name) ?? new Set()).add(new Date(t).toDateString())); }
+    for (const from of zones) {
+      vi.stubEnv("TZ", from);
+      const names = Array.from({ length: 500 }, (_, i) => new Date(2025, 0, 1, i * 17)).map((at) => ({ name: formatDate(at, format), day: at.toDateString(), alone: days.get(formatDate(at, dated))!.size === 1 }));
+      expect(names.some((n) => n.alone)).toBe(true);
+      for (const to of zones) {
+        vi.stubEnv("TZ", to);
+        for (const { name, day, alone } of names) {
+          const time = dateNamePattern(format).parse(name);
+          expect(time === null ? null : new Date(time).toDateString(), `${format} ${name}, ${from} to ${to}`).toBe(alone ? day : null);
+        }
+      }
+    }
+  }
+});
+
+test("an hour the clocks skip here was one elsewhere; a time stamp with an offset has its day there (S1208 TG r5)", () => {
+  // 13 March at 2:00, which New York did not have that day, or 7 January at 22:00.
+  vi.stubEnv("TZ", "America/New_York");
+  const daily = { folder: "", format: "YYYY-DDDH" }, jan = new Date(2022, 0, 7, 22);
+  expect(dailyNotePath(jan, daily)).toBe("2022-722.md");
+  expect(dailyNoteClash([], jan, daily)?.other).toEqual(new Date(2022, 2, 13));
+  expect(existingDailyNote(["2022-722.md"], jan, daily)).toBeNull();
+  expect(dailyNoteList(["2022-722.md"], daily)).toEqual([]);
+  // Half past midnight in New York is the evening before in Chicago.
+  for (const format of ["X ZZ", "xZZ", "YYYY-MM-DD X ZZ", "YYYY-MM-DD HHmm x Z", "XHmm ZZ"]) {
+    const spec = { folder: "", format };
+    vi.stubEnv("TZ", "America/New_York");
+    const path = dailyNotePath(new Date(2026, 0, 11, 0, 30), spec);
+    vi.stubEnv("TZ", "America/Chicago");
+    expect(dailyNoteList([path], spec), format).toEqual([{ path, time: new Date(2026, 0, 11).getTime() }]);
+    expect(existingDailyNote([path], new Date(2026, 0, 10, 23, 30), spec), format).toBeNull();
+    expect(existingDailyNote([path], new Date(2026, 0, 11, 9), spec), format).toBe(path);
   }
 });
