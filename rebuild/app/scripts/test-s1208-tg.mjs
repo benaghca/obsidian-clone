@@ -15,7 +15,8 @@
 //
 // Added after review r1: bookmark groups Grove can't fill or shows as empty, the fold arrow under the pointer, the
 // script Grove puts in WebKit's PDF viewer (run here in a stand-in for it), and the calendar over New Year.
-// With S1208 TE merged in: a bookmark group asked for while the app starts, which TE made slow enough to click in.
+// With S1208 TE and TF merged in: a bookmark group asked for while the app starts, with the sidebar left closed on
+// another view; and the Bookmarks view, a bookmarked search and "Bookmark current search" with TF's saved sidebar.
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -477,6 +478,8 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     await sleep(1000); // saved a moment after
     const saved = () => run(async () => JSON.parse(await (await import('/src/api.ts')).api.readConfig('bookmarks.json')).items.map((i) => i.title).filter((t) => t === 'Kept' || t === 'Early'));
     check(JSON.stringify(await saved()) === '["Kept"]', `a group is in the vault's bookmarks (${JSON.stringify(await saved())})`);
+    // The sidebar was left closed, on Files: that is what the start puts back before the group is made (S1208 TF).
+    await run(() => { grove.run('file-explorer:open'); grove.run('app:toggle-left-sidebar'); }); await sleep(700);
     // The first listing takes longer than a changed setting waits to be written.
     await run(() => { sessionStorage.setItem('grove-mock-list-wait', '2000'); window.__stale = true; });
     await send('Page.reload');
@@ -486,9 +489,47 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     check(await run(() => ws.vault.files.length) === 0, 'and has no file list yet');
     await sleep(3500);
     await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
+    const naming = await run(() => {
+      const at = document.activeElement, dock = document.querySelector('.mod-left-split'), r = at.getBoundingClientRect(), d = dock.getBoundingClientRect();
+      return { group: at.matches('.bookmarks-list .tree-item-inner') && at.isContentEditable, seen: r.width > 0 && r.left >= d.left && r.right <= d.right + 1, scrolled: dock.scrollLeft, closed: !!document.querySelector('.is-left-sidebar-collapsed') };
+    });
+    check(JSON.stringify(naming) === '{"group":true,"seen":true,"scrolled":0,"closed":false}', `the sidebar opens on Bookmarks with the keyboard in the group's name (${JSON.stringify(naming)})`);
+    const text = () => run(() => ws.view.state.doc.toString()), note = await text();
     await type('Early'); await press('Enter'); await sleep(1000);
     const shown = (await rows()).filter((r) => r === 'Kept' || r === 'Early');
     check(JSON.stringify([shown, await saved()]) === '[["Kept","Early"],["Kept","Early"]]', `the new group is made beside the vault's own, and named (${JSON.stringify([shown, await saved()])})`);
+    check(await text() === note, 'and the note is as it was');
+  });
+
+  await part('12. bookmarks and the saved sidebar', async () => {
+    const state = () => run(() => ({ view: document.querySelector('.mod-left-split .workspace-tab-header.is-active').getAttribute('aria-label'), query: document.querySelector('.search-view input')?.value, typing: !!document.activeElement?.matches('.search-view input'), results: document.querySelectorAll('.search-view .search-result').length }));
+    const reload = async () => {
+      await sleep(700); // the layout is saved a moment after it changes
+      await run(() => { window.__stale = true; });
+      await send('Page.reload');
+      await until(() => run(() => !window.__stale && !!window.ws?.vault.files.length && !!document.querySelector('.workspace-ribbon')).catch(() => false), 200);
+      await sleep(1500);
+    };
+    const word = await run(() => /[a-z]{5,}/.exec(ws.view.state.doc.toString().toLowerCase())[0]);
+    await run((query) => { settings.editBookmarks([{ op: 'insert', into: null, item: { type: 'search', ctime: 91, query } }]); }, word);
+    await click('[aria-label="Bookmarks"]'); await sleep(200);
+    await clickText('.bookmarks-list .tree-item-inner', word);
+    await until(async () => (await state()).results > 0);
+    const opened = await state();
+    check(opened.view === 'Search' && opened.query === word && opened.typing && opened.results > 0, `a bookmarked search shows its results, with the keyboard in the field (${JSON.stringify(opened)})`);
+    await press('End'); await type('s'); // a search that is not a bookmark yet
+
+    await run(() => { settings.editBookmarks([{ op: 'insert', into: null, item: { type: 'group', ctime: 92, title: 'Shut', items: [{ type: 'search', ctime: 93, query: 'inside' }] } }]); });
+    await click('[aria-label="Bookmarks"]'); await sleep(200);
+    await clickText('.bookmarks-list .tree-item-inner', 'Shut'); await sleep(200);
+    await reload();
+    const back = await rows();
+    check(await run(() => !!document.querySelector('.bookmarks-list')?.offsetParent) && back.includes('Shut') && !back.some((r) => r.trim() === 'inside'), `after a restart the sidebar is on Bookmarks, and the closed group is closed (${JSON.stringify(back)})`);
+
+    const searches = () => run(() => settings.bookmarks.filter((i) => i.type === 'search').map((i) => i.query));
+    const before = await searches();
+    await run(() => { grove.run('bookmarks:bookmark-current-search'); });
+    check(JSON.stringify(await searches()) === JSON.stringify([...before, `${word}s`]), `"Bookmark current search" has the search that came back with the sidebar (${JSON.stringify([before, await searches()])})`);
   });
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed:\n${failed.join('\n')}`);

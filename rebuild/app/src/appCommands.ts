@@ -122,9 +122,11 @@ export function registerAppCommands(parts: AppParts) {
     return link?.kind === "internal" ? link : null;
   };
 
+  // Opened first: nothing in a closed dock can take the keyboard, which Search does. A command that puts the
+  // keyboard in the file list (a rename, a new folder) goes through here too.
   const showLeft = (view: LeftView) => {
-    parts.left.select(view);
     parts.docks.setCollapsed("left", false);
+    parts.left.select(view);
   };
   const showRight = (view: RightView) => {
     parts.right.select(view);
@@ -410,7 +412,7 @@ export function registerAppCommands(parts: AppParts) {
       () => createNewNote("right"),
       mod("n", { shift: true }),
     ),
-    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => parts.left.newFolderIn("") },
+    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => { showLeft("files"); parts.left.newFolderIn(""); } },
     { id: "daily-notes", name: "Daily notes: Open today's daily note", plugin: "daily-notes", icon: "calendar-days", run: () => void openDailyNote(ws, new Date()) },
     pluginAction("daily-notes", "daily-notes:goto-prev", "Daily notes: Open previous daily note", "calendar-minus",
       () => ws.open(adjacentDaily(-1)!), () => !!adjacentDaily(-1)),
@@ -546,7 +548,7 @@ export function registerAppCommands(parts: AppParts) {
     pluginAction("bookmarks", "bookmarks:bookmark-current-heading", "Bookmarks: Bookmark heading under cursor", "bookmark-plus",
       () => bookmarks.add({ type: "file", path: note(), subpath: `#${headingAtCaret()}` }), () => !!headingAtCaret()),
     pluginAction("bookmarks", "bookmarks:bookmark-current-search", "Bookmarks: Bookmark current search", "bookmark-plus",
-      () => bookmarks.add({ type: "search", query: parts.left.searchQuery() }), () => !!parts.left.searchQuery()),
+      () => bookmarks.add({ type: "search", query: parts.left.query.trim() }), () => !!parts.left.query.trim()),
 
     // ----- views -----
     { id: "file-explorer:open", name: "Files: Show file explorer", icon: "files", run: () => { showLeft("files"); parts.left.focusFiles(); } },

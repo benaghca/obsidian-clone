@@ -231,7 +231,12 @@ await withBrowser(async ({ send, run, move, click, press, check }) => {
   check(search.menus === 1 && !search.stray && search.dotAfter && Math.abs(search.dot[0] - 11) < 1 && Math.abs(search.dot[1] - 11) < 1, `the result count is one control with the 11px dot on its right (${search.menus}, dot ${search.dot.join('x')})`);
   check(Math.abs(search.dropH - 24) < 1 && Math.abs(search.dropW - 166) < 2 && Math.abs(search.dropRight - (search.infoRight - 12)) < 2, `sort dropdown is a 24px borderless field, right aligned (${search.dropW.toFixed(1)}x${search.dropH.toFixed(1)} ending ${search.dropRight.toFixed(1)})`);
   check(search.dropBg === 'rgba(0, 0, 0, 0)' && search.dropColor === 'rgb(92, 92, 92)' && search.dropBorder === '0px' && search.dropShadow === 'none' && (search.dropAlign === 'start' || search.dropAlign === 'left'), `sort dropdown is transparent muted text, aligned to the start (${search.dropBg}, ${search.dropColor}, ${search.dropAlign})`);
-  check(!search.clear || (Math.abs(search.clear[0] - 28) < 1 && Math.abs(search.clear[1] - 30) < 1), `clear button stays 28x30 (${search.clear})`);
+  check(search.clear && !search.clear[0], 'an empty search field has no clear button');
+  const typed = async (text) => { await run((text) => { const input = document.querySelector('.search-view .search-input'); input.value = text; input.dispatchEvent(new Event('input', { bubbles: true })); }, text); await sleep(50); };
+  await typed('due');
+  const clear = await run(() => { const r = document.querySelector('.search-view .search-input-clear-button').getBoundingClientRect(); return [r.width, r.height]; });
+  check(Math.abs(clear[0] - 28) < 1 && Math.abs(clear[1] - 30) < 1, `clear button stays 28x30 (${clear})`);
+  await typed('');
   check(Math.abs(search.inputH - 30) < 2, `the search field stays 30px (${search.inputH})`);
 
   await run(() => grove.run('file-explorer:open'));

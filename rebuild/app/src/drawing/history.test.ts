@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { elementFrame, resizeFrame } from "./geometry";
 import { DrawingHistory } from "./history";
-import { findElement, parseScene, serializeScene, type LinearElement, type Scene } from "./scene";
+import { restacked, type Restack } from "./order";
+import { type DrawingElement, findElement, parseScene, serializeScene, type LinearElement, type Scene, type TextElement } from "./scene";
 import { resizedPatch } from "./transform";
 
 const stamp = () => {
@@ -218,5 +219,47 @@ describe("drawing history", () => {
     history.undo(scene);
     expect("files" in scene.data).toBe(false);
     expect(scene.files.size).toBe(0);
+  });
+});
+
+describe("stacking order (S1208 TF)", () => {
+  const list = (ids: string) => ids.split(" ").map((id) => ({ id: id.replace(/[-<].*/, ""), isDeleted: id.endsWith("-"), containerId: id.split("<")[1] ?? null })) as never as DrawingElement[];
+  const owner = (e: DrawingElement) => (e as TextElement).containerId;
+  const ids = (next: DrawingElement[] | null) => next && next.map((e) => e.id).join(" ");
+  const move = (all: string, ids_: string, to: Restack) => ids(restacked(list(all), new Set(ids_.split(" ")), to, owner));
+
+  it("moves to the ends and by one, past labels and deleted elements, or says nothing changes", () => {
+    expect(move("a b c d", "b", "front")).toBe("a c d b");
+    expect(move("a b c d", "d b", "back")).toBe("b d a c");
+    expect(move("a b c d", "b", "forward")).toBe("a c b d");
+    expect(move("a b c d", "c", "backward")).toBe("a c b d");
+    // A shape's label sits right after it: both are passed, or neither.
+    expect(move("a b t<b d", "a", "forward")).toBe("b t a d");
+    expect(move("b t<b a d", "a", "backward")).toBe("a b t d");
+    expect(move("a x- b c", "a", "forward")).toBe("x b a c");
+    // Two that are apart come together where the farther one goes.
+    expect(move("a b c d", "a c", "forward")).toBe("b d a c");
+    for (const [all, id, to] of [["a b", "b", "front"], ["a b", "b", "forward"], ["a b", "a", "back"], ["a b", "a", "backward"], ["a x-", "a", "forward"], ["a", "z", "front"]] as const) expect(move(all, id, to)).toBeNull();
+  });
+
+  it("is one step that undo and redo put back, leaving every other record alone", () => {
+    const scene = open();
+    const history = new DrawingHistory(stamp());
+    const order = () => (scene.data.elements as { id: string }[]).map((e) => e.id).join(" ");
+    const tx = history.begin(scene, ["a"]);
+    tx.reorder(restacked(scene.elements, new Set(["a"]), "front", owner)!);
+    expect(tx.commit(["a"])).toBe(true);
+    expect(order()).toBe("m b a");
+    expect(scene.elements.map((e) => [e.id, e.slot])).toEqual([["m", 0], ["b", 1], ["a", 2]]);
+    expect(history.peek(false)!.order).toBe(true);
+    history.undo(scene);
+    expect(serializeScene(scene)).toBe(source);
+    history.redo(scene);
+    expect(order()).toBe("m b a");
+    expect(findElement(scene, "a")!.raw.customKey).toEqual({ keep: true });
+    const cancelled = history.begin(scene, []);
+    cancelled.reorder(restacked(scene.elements, new Set(["a"]), "back", owner)!);
+    cancelled.cancel();
+    expect(order()).toBe("m b a");
   });
 });

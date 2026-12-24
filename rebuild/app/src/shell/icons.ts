@@ -25,6 +25,7 @@ const ICONS = {
   "arrow-right": lucide.ArrowRight,
   "arrow-up": lucide.ArrowUp,
   "arrow-up-narrow-wide": lucide.ArrowUpNarrowWide,
+  "arrow-up-to-line": lucide.ArrowUpToLine,
   "arrow-up-z-a": lucide.ArrowUpZA,
   "gallery-vertical": lucide.GalleryVertical,
   binary: lucide.Binary,

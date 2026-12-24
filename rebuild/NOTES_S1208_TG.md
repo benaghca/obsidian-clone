@@ -317,3 +317,36 @@ All through gheavy.
 - `tsc`: pass. `vitest`: 2480 of 2480. `test-s1208-tg`: 80 checks pass. `test-s1208-te`: 91. `audit:offline`: pass. `cargo test --offline`: 447 pass, 8 ignored.
 - Also run, as both rounds are near them: `test-s1208-si` (72), `test-calendar` (28), `test-daily-notes` (11), `test-settings-import` (14), `test-pdf` (15), `test-startup-chunk`: pass.
 - **Not run on the merge:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2 and without TE).
+
+# Main merged in again (`INTEGRATE_MAIN_TG2.md`)
+
+Local main at 2fbca199 (with S1208 TF) is merged into this branch at 561804e1. Main itself is untouched and nothing is pushed.
+
+## Conflicts
+- **`package.json`**: main's test list, `test-s1208-tf.mjs` included, with `test-s1208-tg.mjs` where TG had it.
+- **`sidebar.ts`**: TF's saved view and query, and TG's Bookmarks view and kept auto-reveal, are all there. `searchFor` is TF's (the query first, then the view); a click on a
+  bookmarked search then selects Search, which gives its field the keyboard.
+
+## Files git merged by itself
+- **`main.ts`, `icons.ts`, `pane.ts`, `appCommands.ts`**: their difference from main has the same changed lines as TG's own had.
+- **`appCommands.ts`**, one line changed after that: "Bookmark current search" reads `left.query`, which TF saves the layout with, in place of TG's own `searchQuery`, now gone.
+
+## Found between the two rounds, and fixed
+- **A new bookmark group while the app starts.** The button waits for the app to be up, and by then TF has put the sidebar back as it was left, maybe closed or on another view.
+  The group's name field was then out of sight and the name went into the note, the fault TF fixed for new folders. The button now runs "Show bookmarks" first (`bookmarksView.ts`).
+
+## Tests changed
+- **`test-s1208-tf.mjs`**: one route is gone. It used "New folder" in a bookmarked folder's menu, and TG gave bookmarks Obsidian's own menu, without that item. The check now takes
+  "New folder" from the file list's menu while the app starts, with the sidebar saved closed on Search, which needs the same line of TF's.
+- **`test-s1208-tg.mjs`**: part 11 starts with the sidebar saved closed on Files, and looks at where the keyboard is and at the note. New part 12: a bookmarked search takes the
+  keyboard to its field; a restart comes back on Bookmarks with a closed group closed; "Bookmark current search" has the search that came back.
+- **Without the two guards** (the group button's, and TF's `select("files")` for a new folder): 3 checks of part 11 fail and part 12 can't go on, and TF's 2 for "New folder" fail; both names went into the note.
+
+## Checks of this merge
+All through gheavy.
+- `tsc`: pass. `vitest`: 2503 of 2503. `test-s1208-tg`: 85 checks pass. `test-s1208-tf`: 103. `test-s1208-te`: 91. `audit:offline`: pass. `cargo test --offline`: 447 pass, 8 ignored.
+- **Two things failed in the first full run:** "is quick on a long note" (`unlinked.test.ts`, 314 ms of 300), the timing test known for it, which passed alone and in a second full run;
+  and a check of the new part 12 that bookmarked a search already bookmarked, which Grove doesn't do twice. The check was wrong and is corrected; no source changed after that run.
+- Also run: `test-s1208-si` (72), `test-s1208-tc` (63), `test-calendar` (28), `test-daily-notes` (11), `test-settings-import` (14), `test-pdf` (15), `test-search-commands` (10), `test-tabs`,
+  `test-startup-chunk`, `test-r2-s1-reload` (39), `test-r27q` (74): pass.
+- **Not run on the merge:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2 and without TE and TF).

@@ -141,6 +141,10 @@
 .canvas-node.is-selected { border-color: var(--interactive-accent); box-shadow: 0 .5px 1px .5px rgb(0 0 0 / 10%), 0 0 0 2px var(--interactive-accent); }
 .canvas-node-resizer { position: absolute; z-index: 3; }
 .canvas-node-group > .canvas-node-resizer { z-index: 1; }
+.canvas-view.is-copying-cards, .canvas-view.is-copying-cards * { cursor: copy; }
+.canvas-node.is-copy { opacity: .75; pointer-events: none; z-index: 2; }
+.canvas-file-name { width: 100%; }
+.canvas-file-error { min-height: 1.4em; margin-top: 4px; color: var(--text-error); font-size: var(--font-ui-smaller); }
 .canvas-node-resizer[data-resize="top"], .canvas-node-resizer[data-resize="bottom"] { left: 0; width: 100%; height: 20px; cursor: ns-resize; }
 .canvas-node-resizer[data-resize="left"], .canvas-node-resizer[data-resize="right"] { top: 0; height: 100%; width: 20px; cursor: ew-resize; }
 .canvas-node-resizer[data-resize="topleft"], .canvas-node-resizer[data-resize="topright"], .canvas-node-resizer[data-resize="bottomleft"], .canvas-node-resizer[data-resize="bottomright"] { width: 20px; height: 20px; }

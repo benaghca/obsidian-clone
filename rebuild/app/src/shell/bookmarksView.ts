@@ -94,13 +94,18 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
     const path = activeFile();
     if (path && !bookmarks.has(path)) bookmarks.toggle(path);
   }));
+  // The start puts the sidebar back as it was left, closed or on another view (S1208 TF): this one is shown first,
+  // or the name would be typed into the note.
+  const groupButton = iconButton(icon("folder-plus"), "New bookmark group", () => commands.whenUp(() => {
+    if (commands.run("bookmarks:open")) newGroup(null);
+  }));
   const foldButton = iconButton(icon("chevrons-down-up"), "Collapse all", () => {
     const groups = groupsOf(tree);
     folded = new Set(groups.some(isOpen) ? groups.map(foldId) : []);
     saveFolds();
     render();
   });
-  const actions = h("div", { class: "nav-header" }, h("div", { class: "nav-buttons-container" }, markButton, iconButton(icon("folder-plus"), "New bookmark group", () => commands.whenUp(() => newGroup(null))), foldButton));
+  const actions = h("div", { class: "nav-header" }, h("div", { class: "nav-buttons-container" }, markButton, groupButton, foldButton));
 
   function open(node: BookmarkNode, where: OpenWhere) {
     if (node.children) return toggle(node);

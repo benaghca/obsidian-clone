@@ -1,3 +1,4 @@
+import { boardTargets } from "./boards";
 import { expect, test } from "vitest";
 import type { LinkIndex } from "../api";
 import { GRAPH, LOCAL_GRAPH, sanitize, serialize, defaults } from "../settings/schema";
@@ -414,4 +415,23 @@ test("a tick in steps lays out exactly as whole ticks", () => {
   whole.tick();
   stepped.tick();
   expect(Array.from(stepped.x)).toEqual(Array.from(whole.x));
+});
+
+test("canvases and bases are drawn as notes are, by their whole name, with a canvas's own links (S1208 TF)", () => {
+  const { notes: files, attachments } = graphFileLists(["A.md", "Plan.canvas", "Table.base", "Sketch.excalidraw", "pic.png"].map((path) => ({ path, is_dir: false })), () => false);
+  expect(files).toEqual(["A.md", "Plan.canvas", "Table.base"]);
+  const boards = (path: string) => (path === "Plan.canvas" ? { outgoing: ["A.md"], unresolved: ["Nowhere"] } : undefined);
+  const m = buildGraph({ notes: files, attachments, links: links({ "A.md": ["Plan.canvas"] }), boards }, base);
+  expect(labels(m)).toEqual(["A", "Nowhere", "Plan.canvas", "Table.base"]);
+  expect(m.nodes.find((n) => n.label === "Table.base")!.kind).toBe("note");
+  expect(edges(m)).toEqual(["A–Plan.canvas", "Nowhere–Plan.canvas"]);
+});
+
+test("a canvas links to its file cards and to the [[links]] in its text cards (S1208 TF)", () => {
+  const text = JSON.stringify({ nodes: [
+    { id: "1", type: "file", file: "A.md", x: 0, y: 0, width: 1, height: 1 }, { id: "2", type: "file", file: "A.md", x: 0, y: 0, width: 1, height: 1 },
+    { id: "3", type: "text", text: "[[B#Part|b]] and `[[code]]` and ![[C]]", x: 0, y: 0, width: 1, height: 1 }, { id: "4", type: "link", url: "https://x", x: 0, y: 0, width: 1, height: 1 }, null,
+  ], edges: [] });
+  expect(boardTargets(text)).toEqual({ files: ["A.md"], links: ["B", "C"] });
+  expect(boardTargets("not json")).toEqual({ files: [], links: [] });
 });
