@@ -22,13 +22,24 @@ const STAMP = /^[Xx]$/;
 const YEAR_TOKEN = /^(?:YYYY|Y|y{1,4})$/;
 
 /** What a format writes: a Date, or a clock of some other zone (`clockOf`). */
-type Clock = Pick<Date, "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" | "getTimezoneOffset" | "getTime">;
+export type Clock = Pick<Date, "getFullYear" | "getMonth" | "getDate" | "getDay" | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" | "getTimezoneOffset" | "getTime">;
 /** A clock showing `shown`'s UTC date and time, `ahead` minutes ahead of UTC. This machine's zone has no part in it, nor the hours that one skips. */
 const clockOf = (shown: Date, ahead: number): Clock => ({
   getFullYear: () => shown.getUTCFullYear(), getMonth: () => shown.getUTCMonth(), getDate: () => shown.getUTCDate(), getDay: () => shown.getUTCDay(),
   getHours: () => shown.getUTCHours(), getMinutes: () => shown.getUTCMinutes(), getSeconds: () => shown.getUTCSeconds(), getMilliseconds: () => shown.getUTCMilliseconds(),
   getTimezoneOffset: () => -ahead, getTime: () => shown.getTime() - ahead * 60000,
 });
+/**
+ * A day of the calendar, as its midnight in UTC: two of them are the same day if their `getTime` is. Never a local
+ * Date: a zone may have gone without that day (Samoa without 30 December 2011), and a Date there is the next one.
+ */
+const dayOn = (year: number, month: number, day: number) => clockOf(new Date(Date.UTC(year, month, day)), 0);
+const dayOfClock = (d: Clock) => dayOn(d.getFullYear(), d.getMonth(), d.getDate());
+/** A day's midnight here, or null when there was no such day here. */
+function midnightHere(day: Clock): number | null {
+  const here = new Date(day.getFullYear(), day.getMonth(), day.getDate());
+  return dayOfClock(here).getTime() === day.getTime() ? here.getTime() : null;
+}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const ordinal = (n: number) => {
@@ -126,14 +137,14 @@ function formatToken(d: Clock, tok: string): string {
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
 interface NamePattern {
-  /** The day a name is the note of, or null. */
+  /** The day a name is the note of, as its midnight here, or null. */
   parse(name: string): number | null;
   /**
    * What stands against the name the format writes for `date` being that day's: another day it writes the same
    * name for; "undated" when the name has a time but not the day; null when nothing does. Days a format gives one
    * name on purpose (a month's note, `YYYY-MM`) are no doubt.
    */
-  doubt(date: Date): Date | "undated" | null;
+  doubt(date: Date): Clock | "undated" | null;
 }
 const patterns = new Map<string, NamePattern>();
 
@@ -276,37 +287,37 @@ function buildPattern(written: string): NamePattern {
       if (day) (canWrite(got, day, name) ? exact : near).add(day.getTime());
     });
     const days = exact.size ? exact : near;
-    return all && days.size === 1 ? [...days][0] : null;
+    return all && days.size === 1 ? midnightHere(clockOf(new Date([...days][0]), 0)) : null;
   }
 
-  function doubt(date: Date): Date | "undated" | null {
-    const name = formatDate(date, written);
+  function doubt(date: Date): Clock | "undated" | null {
+    const name = formatDate(date, written), today = dayOfClock(date);
     /** `day` writes every date token as `got` has it. */
-    const writes = (day: Date, got: string[]) =>
-      tokens.every((tok, i) => TIME_TOKEN.test(tok) || (STAMP.test(tok) ? stampDay(got, i)?.toDateString() === day.toDateString() : formatToken(day, tok) === got[i]));
-    let other: Date | null = null;
+    const writes = (day: Clock, got: string[]) =>
+      tokens.every((tok, i) => TIME_TOKEN.test(tok) || (STAMP.test(tok) ? stampDay(got, i)?.getTime() === day.getTime() : formatToken(day, tok) === got[i]));
+    let other: Clock | null = null;
     const all = readings(name, (got) => {
       // Read as this day's own date it is this day's, and that of any day the format does not tell from it.
-      if (other || writes(date, got)) return;
-      other = daysNear(got, date).find((day) => writes(day, got) && canWrite(got, day, name)) ?? null;
+      if (other || writes(today, got)) return;
+      other = daysNear(got, today).find((day) => writes(day, got) && canWrite(got, day, name)) ?? null;
     });
     if (other) return other;
     const own = tokens.map((tok) => formatToken(date, tok));
     // Within the year: the same date in another year (`MM-DD HHmm`) is what the format says.
-    const undated = timed && stampAt < 0 && daysNear(own, date).some((day) => day.toDateString() !== date.toDateString() && Math.abs(day.getTime() - date.getTime()) < 300 * 86400000 && writes(day, own));
+    const undated = timed && stampAt < 0 && daysNear(own, today).some((day) => day.getTime() !== today.getTime() && Math.abs(day.getTime() - today.getTime()) < 300 * 86400000 && writes(day, own));
     return !all || undated ? "undated" : null;
   }
 
   /** The days one reading can be about: its stamp's, or all of its year and the weeks around it, in `date`'s century or year where it does not say. */
-  function daysNear(got: string[], date: Date): Date[] {
+  function daysNear(got: string[], date: Clock): Clock[] {
     if (stampAt >= 0) return [stampDay(got, stampAt)].filter((day) => day !== null);
     const yearOf = [YEAR_TOKEN, /^(?:GGGG|gggg)$/, /^(?:YY|GG|gg)$/].map(at).find((i) => i >= 0);
     const year = yearOf === undefined ? date.getFullYear() : Number(got[yearOf]) + (got[yearOf].length === 2 ? Math.floor(date.getFullYear() / 100) * 100 : 0);
-    return Array.from({ length: 380 }, (_, i) => new Date(year, 0, i - 6));
+    return Array.from({ length: 380 }, (_, i) => dayOn(year, 0, i - 6));
   }
 
   /** The day one reading names, or null when its parts do not agree. */
-  function dayOf(got: string[]): Date | null {
+  function dayOf(got: string[]): Clock | null {
     const date = stampAt >= 0 ? stampDay(got, stampAt) : namedDay(got);
     if (!date) return null;
     // Every other date part as that day writes it ("2026/09/2026-10-03" is not 3 October).
@@ -317,13 +328,13 @@ function buildPattern(written: string): NamePattern {
     return date;
   }
 
-  function namedDay(got: string[]): Date | null {
+  function namedDay(got: string[]): Clock | null {
     const y = Number(got[yearAt]);
     const mo = monthAt < 0 || yearDayAt >= 0 ? 0 : monthNumber ? parseInt(got[monthAt], 10) - 1 : MONTHS.findIndex((n) => n.startsWith(got[monthAt]));
     const d = yearDayAt >= 0 ? parseInt(got[yearDayAt], 10) : dayAt < 0 ? 1 : parseInt(got[dayAt], 10);
-    // Date rolls 2026-02-29 to 1 March and 2026-13-40 into 2027. A daily
+    // 2026-02-29 rolls to 1 March and 2026-13-40 into 2027. A daily
     // note name has to be that calendar day, or it is not one.
-    const date = new Date(y, mo, d);
+    const date = dayOn(y, mo, d);
     if (date.getFullYear() !== y || (yearDayAt < 0 && (date.getMonth() !== mo || date.getDate() !== d))) return null;
     return date;
   }
@@ -332,12 +343,12 @@ function buildPattern(written: string): NamePattern {
    * The format writes `name`, read as `got`, at some time of `day`, in the zone the name says or in any if it says
    * none. What a name leaves open about the time is tried rather than taken to be midnight, which writes AM.
    */
-  function canWrite(got: string[], day: Date, name: string): boolean {
+  function canWrite(got: string[], day: Clock, name: string): boolean {
     return clocksOf(got, day).some((clock) => formatDate(clock, written) === name);
   }
 
   /** What the clock can have shown on `day` when one reading was written; not all of them need write its name. */
-  function clocksOf(got: string[], day: Date): Clock[] {
+  function clocksOf(got: string[], day: Clock): Clock[] {
     const value = (is: RegExp) => { const i = at(is); return i < 0 ? null : got[i]; };
     const fraction = tokens.reduce((most, t, i) => (t[0] === "S" && got[i].length > most.length ? got[i] : most), "");
     const ms = Number(fraction.slice(0, 3).padEnd(3, "0")), ahead = aheadOf(got);
@@ -360,10 +371,10 @@ function buildPattern(written: string): NamePattern {
   }
 
   /** The day the time stamp at `i` fell on where it was written, or here when the name has no offset; null when it is no time at all. */
-  function stampDay(got: string[], i: number): Date | null {
+  function stampDay(got: string[], i: number): Clock | null {
     const time = Number(got[i]) * (tokens[i] === "X" ? 1000 : 1), ahead = aheadOf(got);
     const on: Clock = ahead === null ? new Date(time) : clockOf(new Date(time + ahead * 60000), ahead);
-    return Number.isNaN(on.getTime()) ? null : new Date(on.getFullYear(), on.getMonth(), on.getDate());
+    return Number.isNaN(on.getTime()) ? null : dayOfClock(on);
   }
 }
 
@@ -441,7 +452,7 @@ export function existingDailyNote(paths: Iterable<string>, date: Date, daily: { 
  * 12 January 1:34 and 1 January 21:34), whether a file is there or not; or one
  * is there (`paths`) and its name has a time but no day. Null when it can.
  */
-export function dailyNoteClash(paths: Iterable<string>, date: Date, daily: { folder: string; format: string }): { path: string; other: Date | null } | null {
+export function dailyNoteClash(paths: Iterable<string>, date: Date, daily: { folder: string; format: string }): { path: string; other: Clock | null } | null {
   const doubt = dateNamePattern(dailyParts(daily.folder, daily.format).format).doubt(date);
   if (!doubt) return null;
   const path = dailyNotePath(date, daily);

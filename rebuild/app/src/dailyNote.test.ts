@@ -152,3 +152,49 @@ test("a note synced from another time zone: its offset, not this machine's, says
   expect([...files]).toEqual([["2025-01-11 -0500.md", "January's, more"], ["2025-11-01 -0500.md", "November's, later"]]);
   expect([opened.length, said, dots("YYYY-MM-DD ZZ")]).toEqual([3, [], [new Date(2025, 0, 11).getTime(), new Date(2025, 10, 1).getTime()]]);
 });
+
+// Samoa went from 29 to 31 December 2011. Hawaii, at the offset Samoa had until then, did not (S1208 TG r6).
+const dec = (day: number): At => [2011, 11, day, 13, 5];
+/** A vault in Samoa with the note Hawaii made on the 30th. */
+function syncedToSamoa(format: string) {
+  vi.stubEnv("TZ", "Pacific/Honolulu");
+  const name = `${formatDate(new Date(...dec(30)), format)}.md`;
+  vi.stubEnv("TZ", "Pacific/Apia");
+  expect(new Date(...dec(30)).getDate()).toBe(31);
+  const dots = () => [...dailyNoteDays([...files.keys()].map((path) => ({ path })), "", format)];
+  return { name, dots, ...vault(format, { [name]: "the 30th's" }) };
+}
+
+// Hawaii's name is day 364 at :05, or day 36 at :45.
+test.each<[string, At, string[]]>([
+  ["by its own name", [2011, 1, 5, 13, 45], ["5 February", "30 December"]],
+  ["by a name read back", [2011, 1, 5, 13, 46], ["5 February", "30 December"]],
+  ["the day after it", dec(31), ["31 December", "5 February"]],
+])("a note from a day this time zone never had is not opened for another: %s", async (_, at, days) => {
+  const { name, opened, write } = syncedToSamoa("YYYY-DDDm ZZ");
+  expect(name).toBe("2011-3645 -1000.md");
+  await write(" typed here", ...at);
+  expect([opened, [...files]]).toEqual([[], [[name, "the 30th's"]]]);
+  expect(said).toHaveLength(1);
+  for (const day of days) expect(said[0]).toContain(`${day} 2011`);
+});
+
+test("a note from a day this time zone never had: no dot, and a day whose name leaves no doubt gets its own note", async () => {
+  const { name, dots, write } = syncedToSamoa("YYYY-DDDm ZZ");
+  await write("the 5th's", 2011, 1, 5, 13, 7);
+  expect([[...files], said]).toEqual([[[name, "the 30th's"], ["2011-367 -1000.md", "the 5th's"]], []]);
+  files.delete("2011-367 -1000.md");
+  expect(dots()).toEqual([]);
+});
+
+// These name the 30th without a doubt, and the calendar here has no place for it. The 31st at 13:05 is the same moment.
+test.each(["X ZZ", "x Z", "YYYY-MM-DD X ZZ", "YYYY-MM-DD ZZ", "YYYY-DDDD"])("a note from a day this time zone never had is not the next day's: %s", async (format) => {
+  const { name, dots, opened, write } = syncedToSamoa(format);
+  await write("the 31st's", ...dec(31));
+  await write(", later", 2011, 11, 31, 20, 0);
+  await write("the 29th's", ...dec(29));
+  expect([opened.includes(name), files.get(name), [...files.values()], said]).toEqual([false, "the 30th's", ["the 30th's", "the 31st's, later", "the 29th's"], []]);
+  expect(dots()).toEqual([new Date(2011, 11, 29).getTime(), new Date(2011, 11, 31).getTime()]);
+  for (const path of files.keys()) if (path !== name) files.delete(path);
+  expect(dots()).toEqual([]);
+});

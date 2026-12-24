@@ -28,7 +28,7 @@ import { createNote } from "./fileOps";
 import { mediaMime } from "./media";
 import { fileName, isNoteFile, noteName } from "./paths";
 import { baseNotice } from "./bases/notice";
-import { dailyNoteClash, dailyNotePath, existingDailyNote, fillTemplate, formatDate } from "./settings/dateFormat";
+import { type Clock, dailyNoteClash, dailyNotePath, existingDailyNote, fillTemplate, formatDate } from "./settings/dateFormat";
 import { settings } from "./settings/store";
 import type { Workspace } from "./workspace";
 import { propertyIndex } from "./shell/propertyIndex";
@@ -72,7 +72,7 @@ export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere 
   // One being made for another day is as much in the way as one that is there.
   const clash = dailyNoteClash([...paths, ...[...creatingDaily].flatMap(([path, by]) => (by.day === day ? [] : [path]))], date, daily);
   if (clash) {
-    const said = (d: Date) => formatDate(d, "D MMMM YYYY");
+    const said = (d: Clock) => formatDate(d, "D MMMM YYYY");
     const format = daily.format.trim();
     notice([
       `The daily note for ${said(date)} was not opened.`,

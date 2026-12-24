@@ -256,3 +256,32 @@ All through gheavy.
 
 ## Net change with r5
 App source without tests, against cf9a999f: +1466 −190 over 34 files; r5 alone, against adcc2971, +53 −39 over 1.
+
+# Review r6 fixes (`FIX_TG_r6.md`, `REVIEW_TG_r6.md`)
+
+The finding held up and is fixed. No Rust file changed.
+
+- **What was wrong.** r5 took this machine's zone out of the time, but the days were still local Dates. Samoa had no 30 December 2011, and a local Date for it is the 31st.
+  So Hawaii's `2011-3645 -1000.md` (`YYYY-DDDm ZZ`, the 30th at 13:05) was taken to be 5 February's alone, and its `X ZZ` note of the 30th to be the 31st's.
+- **Now** (`dateFormat.ts`, `dayOn` and `midnightHere`): a day is a date of the calendar from the first to the last step: the days tried, the check of a name's parts,
+  the search for another day of the same name, and the date in the notice. Only the one day left at the end is turned into a midnight here, and only if there was that day here.
+- **A note from a day this zone never had** is no day's here: no dot, not in previous/next, not opened for a day beside it. It opens from the explorer like any note.
+- `editorHost.ts`: a type only. A date in a property already opened nothing when there was no such day here (`dailyDate`).
+- **Left as it is:** the calendar in Samoa shows December 2011 with the 31st twice, once where the 30th would be; both are the 31st's. Where a zone
+  went without the first of a month, that month's weekdays in the grid are one off. Neither opens a wrong day: a cell opens the date it shows.
+
+## Tests of r6
+All through gheavy.
+- **9 new unit tests** in `dailyNote.test.ts`, through `openDailyNote` in `Pacific/Apia` with the note Hawaii made there. `YYYY-DDDm ZZ`: 5 February at 13:45 (the note's own name)
+  and at 13:46 (found by reading names back), and 31 December: a notice naming both days, nothing opened or made, the text unchanged; 5 February at 13:07, which no other day has, gets
+  its own note; no dot for Hawaii's. `X ZZ`, `x Z`, `YYYY-MM-DD X ZZ`, `YYYY-MM-DD ZZ` and `YYYY-DDDD`: the 29th and the 31st get their own notes and dots, the 30th's is left alone and has none.
+- **On 7b85cb3b's source** five of the nine fail: 13:45, 13:46 and 13:07 typed into the 30th's note, as did the 31st in `X ZZ` and `x Z`. The other four pass there too and are controls.
+- The r5 sweep between time zones now has 2011 with Samoa, Hawaii and UTC as well, and looks at the check before opening too. It passes on 7b85cb3b: none of its formats has this case.
+  Three older assertions compare the other day by its date, as it is no longer a Date.
+- `tsc`: pass. `vitest`: 2453 of 2453. The date and opener tests also pass in UTC, Sao Paulo, New York, Chicago, Apia, Kolkata, Auckland, Lord Howe, Cairo and London time.
+- `test-s1208-tg`: 76 checks pass. `test-calendar`, `test-daily-notes`, `test-settings-import` and `audit:offline`: pass.
+- **Not run again:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2), and `cargo test`, as no Rust file changed.
+- Main is at ab4e78d8 (TE); it is not merged here, and nothing was tested with it.
+
+## Net change with r6
+App source without tests, against cf9a999f: +1477 −190 over 34 files; r6 alone, against 7b85cb3b, +36 −25 over 2.
