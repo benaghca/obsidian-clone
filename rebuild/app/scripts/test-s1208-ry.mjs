@@ -679,6 +679,67 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
     const closedLoaded = await run(() => { window.__ryRelease(); return window.__ryLoaded; });
     check(loaded.Loaded && typedLoaded.focused && typedLoaded.shows === '2026-12-15' && closedLoaded?.Loaded === '2026-12-15',
       `15 typed in a Base's date cell for an open note (Loaded, loaded: ${loaded.Loaded}) while the close's first drain runs, the field still focused at the freeze: written before the window is destroyed (typed: ${JSON.stringify(typedLoaded)}, on disk at destroy: ${JSON.stringify(closedLoaded)})`);
+    // Integration review int3: the note's read, or the direct write of its new text, fails at once with an I/O
+    // error. The close is the app's own: its flush, its freeze and its default keep (the durable record), with
+    // the vault this page has. While the edit can't be saved, each close asks and "Keep open" keeps the window;
+    // another failure that no one can be asked about keeps it too. Once the note can be written, the next close
+    // saves the 15th without asking, then goes.
+    await run(async () => {
+      const { api } = await import('/src/api.ts');
+      const { bindCloseFlush, flushForClose, freezeForClose } = await import('/src/quitFlush.ts');
+      const { leaveDate } = await import('/src/editor/properties.ts');
+      const { savesPending } = await import('/src/vaultSwitch.ts');
+      const { resetEditGateForTests, workPending } = await import('/src/editGate.ts');
+      const { pageVault, backendRoot } = await import('/src/vaultRoot.ts');
+      const read = api.readNote, write = api.writeNote;
+      window.__ryFail = null;
+      const refuse = (how, path) => { if (window.__ryFail?.how === how && window.__ryFail.path === path) { window.__ryFail.times++; throw new Error('Input/output error (os error 5)'); } };
+      api.readNote = async (path, ...rest) => { refuse('read', path); return read.call(api, path, ...rest); };
+      api.writeNote = async (path, ...rest) => { refuse('write', path); return write.call(api, path, ...rest); };
+      // One close of a stand-in window, with the arguments main.ts gives. `ask`: the dialog's answer, or none to ask.
+      window.__ryCloseFailing = async (path, ask) => {
+        let handler, asked = 0, destroyed = false;
+        const win = { onCloseRequested: async (next) => { handler = next; }, destroy: async () => { destroyed = true; } };
+        await bindCloseFlush(win, () => flushForClose(() => (leaveDate(), ws.editors.flush())), 600, undefined, ask === undefined ? undefined : async () => { asked++; return ask; }, () => savesPending(ws.editors) || workPending(), freezeForClose);
+        await handler({ preventDefault() {} });
+        // Only a window that is gone leaves its gate shut.
+        if (destroyed) resetEditGateForTests();
+        return { asked, destroyed, tried: window.__ryFail?.times ?? 0, vault: !!(pageVault() || backendRoot()), due: (await read.call(api, path)).match(/^due:(.*)$/m)?.[1].trim() };
+      };
+      for (const name of ['FailRead', 'FailWrite']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      await ws.vault.refreshFiles();
+    });
+    for (const [name, how] of [['FailRead', 'read'], ['FailWrite', 'write']]) {
+      const path = `RYB/${name}.md`, date = cell(name, 'due');
+      for (let i = 0; i < 60 && !(await state(date)); i++) await sleep(50);
+      const open = await run((path) => ws.editors.isLoaded(path), path);
+      r = await rect(date);
+      await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+      await type('15');
+      await sleep(150);
+      const typed = await state(date);
+      await run((how, path) => { window.__ryFail = { how, path, times: 0 }; }, how, path);
+      const kept = await run((path) => window.__ryCloseFailing(path, false), path);
+      const again = await run((path) => window.__ryCloseFailing(path, undefined), path);
+      await run(() => { window.__ryFail = null; });
+      const saved = await run((path) => window.__ryCloseFailing(path, false), path);
+      check(!open && typed.focused && typed.shows === '2026-12-15' && kept.vault && kept.tried > 0 && kept.asked === 1 && !kept.destroyed && kept.due === '2026-12-02' && !again.destroyed && again.due === '2026-12-02',
+        `15 typed in a Base's date cell for a note not open (${name}), the note's ${how} failing as the window closes: it asks and stays, and stays again with no one to ask (typed: ${JSON.stringify(typed)}, first: ${JSON.stringify(kept)}, second: ${JSON.stringify(again)})`);
+      check(saved.destroyed && saved.asked === 0 && saved.due === '2026-12-15',
+        `the note's ${how} works again (${name}): the next close saves the 15th without asking, then goes (${JSON.stringify(saved)})`);
+    }
+    // Discarding is the user's to choose: asked, "Close without saving" lets the window go.
+    {
+      const path = 'RYB/FailRead.md', date = cell('FailRead', 'due');
+      await sleep(500);
+      r = await rect(date);
+      await tap({ x: r.x + 52, y: r.y + r.h / 2 });
+      await type('16');
+      await run((path) => { window.__ryFail = { how: 'read', path, times: 0 }; }, path);
+      const gone = await run((path) => window.__ryCloseFailing(path, true), path);
+      await run(() => { window.__ryFail = null; });
+      check(gone.asked === 1 && gone.destroyed && gone.due === '2026-12-15', `16 typed there, its read failing again, and "Close without saving" chosen: the window goes, the 15th still on disk (${JSON.stringify(gone)})`);
+    }
     // Review r24: in another row whose note isn't open, Pair, 15 typed in the date's day and a pause, then a
     // click on the row's checkbox. Leaving the date starts its write, whose read of the note is held; the
     // checkbox's write waits its turn, so it reads the note with the date written. Released during a close,

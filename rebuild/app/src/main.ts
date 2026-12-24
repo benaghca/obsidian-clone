@@ -34,7 +34,7 @@ import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote } from "./fileOps";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
+import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -557,7 +557,7 @@ ws.on((change) => {
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
 // accepted work (a rename's link updates) is still running; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
-  const notes = ws.editors.unsavedPaths().map(fileName);
+  const notes = [...ws.editors.unsavedPaths().map(fileName), ...failedSaves()];
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
   // Accepted work still running, each kind with its consequence (quitFlush.ts).

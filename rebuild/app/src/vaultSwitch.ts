@@ -13,7 +13,7 @@
 // before it writes anything (links/update.ts), so a reload never stops one half done.
 
 import { isTauri } from "./api";
-import { pendingWork, workPending, workSettled } from "./editGate";
+import { failedSaves, pendingWork, retryFailedSaves, workPending, workSettled } from "./editGate";
 import { canvasesPending, saveCanvases } from "./canvas/pending";
 import { drawingsPending, saveDrawings } from "./drawing/pending";
 import { sealWrites, unsealWrites, writesSealed } from "./saveSeal";
@@ -145,11 +145,14 @@ function pendingMessage(create: boolean, peerWork: readonly string[] = []): stri
   const verb = create ? "create" : "open";
   if (work.length) return `Could not ${verb} vault while Grove is still updating ${work.join(", ")}`;
   if (peerWork.length) return `Could not ${verb} vault while another window is still updating ${peerWork.join(", ")}`;
+  const failed = failedSaves(true);
+  if (failed.length) return `Could not ${verb} vault: ${failed.join(", ")} could not be saved`;
   return `Could not ${verb} vault while a save is still pending`;
 }
 
 async function flushLocal(deps: SaveBarrier, waitForWork = true): Promise<boolean> {
   if (waitForWork) await settleWork();
+  await retryFailedSaves();
   const [notes, canvases, drawings, prefs] = await Promise.all([
     deps.flushNotes().then((ok) => ok !== false, () => false),
     saveCanvases().then((ok) => ok !== false, () => false),
@@ -163,6 +166,9 @@ function stillDirty(deps: SaveBarrier, also?: string): boolean {
   // A queue for the vault we are leaving still counts, even after open has moved the root.
   return deps.dirty()
     || workPending()
+    // A Bases cell's failed save lives in this page only: the reload would drop it (S1208 RY int3). One
+    // refused because the property changed elsewhere was reported, and trying again can't save it.
+    || failedSaves(true).length > 0
     // A replay still waiting for the backend (or its collision check) is not in the queues.
     || handoffInFlight()
     || handoffPending(backendRoot())

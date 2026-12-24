@@ -2,9 +2,9 @@ import { Text } from "@codemirror/state";
 import { api } from "../api";
 import { noteReplaying, onHandoffDiscard, onHandoffRetarget, pendingNote, writeNoteFrom, type PendingNote } from "../vaultWrite";
 import { onBackendRootChange, sourceVault } from "../vaultRoot";
-import { TRACKED_EDIT, trackWork } from "../editGate";
+import { keepFailedSave, TRACKED_EDIT, trackWork } from "../editGate";
 import { fileName } from "../paths";
-import { addProperty, asType, fits, readFrontmatter, setValue, type Property, type PropertyType } from "../editor/frontmatter";
+import { addProperty, asType, fits, readFrontmatter, sameName, setValue, type Property, type PropertyType } from "../editor/frontmatter";
 import { propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
 import { whereFromEvent, type Group } from "../tabs";
@@ -18,6 +18,51 @@ import { noteKey, propNamed } from "./model";
  */
 export type CellTarget = { vault: string; path: string; deleted?: boolean };
 const waiting = new Set<CellTarget>();
+
+/**
+ * An accepted cell edit (commitCell). `first`: the property the edit was made over, as setCell compares
+ * it, from its first read; `shown`: as the cell showed it, for when no read succeeded.
+ */
+interface CellEdit { ws: Workspace; target: CellTarget; key: string; type: PropertyType; value: Property["value"]; first?: string; shown?: () => string }
+const stateOf = (p: Property | undefined) => JSON.stringify(p ? [p.type, p.value] : null);
+/** A failure that trying again can't mend: the note says otherwise now, or can't be edited. */
+class NotSaved extends Error {}
+
+/**
+ * Edits whose write failed, each with the function that ends its keeping (editGate's keepFailedSave). The
+ * note has no editor here and nothing is queued, so this is the only copy: a close tries each again and
+ * asks before dropping it (S1208 RY integration review int3). One goes once it is written, a newer edit of
+ * the same cell takes its place, or its note is deleted.
+ */
+const failed = new Map<CellEdit, () => void>();
+function forgetCell({ target, key }: CellEdit): void {
+  for (const [edit, end] of [...failed]) {
+    if (edit.target.vault !== target.vault || edit.target.path !== target.path || !sameName(edit.key, key)) continue;
+    end();
+    failed.delete(edit);
+  }
+}
+
+/** One edit's write, in its turn. `again`: a failed one tried again, unless it ended meanwhile. */
+async function writeEdit(edit: CellEdit, again: boolean): Promise<void> {
+  if (again && !failed.has(edit)) return;
+  try {
+    await setCell(edit.ws, edit.target, edit.key, edit.type, edit.value, edit);
+  } catch (err) {
+    // Tried again only over the property it was made over: never over a change made since.
+    edit.first ??= edit.shown?.();
+    forgetCell(edit);
+    if (!edit.target.deleted) {
+      failed.set(edit, keepFailedSave({
+        label: () => cellLabel(edit.key, edit.target.path),
+        ...(err instanceof NotSaved ? {} : { retry: () => inTurn(edit.target, () => writeEdit(edit, true)) }),
+      }));
+    }
+    throw err;
+  }
+  forgetCell(edit);
+}
+const cellLabel = (key: string, path: string) => `“${key}” in ${fileName(path)}`;
 
 /** A cell's write accepted now, for `path`: call `writeCell` with it (S1208 RY review r25). */
 export function cellTarget(path: string, vault = sourceVault()): CellTarget {
@@ -34,7 +79,7 @@ export function cellTarget(path: string, vault = sourceVault()): CellTarget {
 const turns = new Map<string, Promise<void>>();
 const turnKey = (vault: string, path: string) => `${vault}\0${path}`;
 onHandoffRetarget((vault, under, swap) => {
-  for (const target of waiting) if (target.vault === vault && under(target.path)) target.path = swap(target.path);
+  for (const target of new Set([...waiting, ...[...failed.keys()].map((edit) => edit.target)])) if (target.vault === vault && under(target.path)) target.path = swap(target.path);
   for (const [key, turn] of [...turns]) {
     const path = key.slice(key.indexOf("\0") + 1);
     if (!key.startsWith(`${vault}\0`) || !under(path)) continue;
@@ -46,6 +91,7 @@ onHandoffRetarget((vault, under, swap) => {
 
 onHandoffDiscard((vault, under) => {
   for (const target of waiting) if (target.vault === vault && under(target.path)) target.deleted = true;
+  for (const edit of [...failed.keys()]) if (edit.target.vault === vault && under(edit.target.path)) forgetCell(edit);
 });
 
 /**
@@ -93,8 +139,13 @@ async function settledAt(target: CellTarget): Promise<void> {
 
 /** Write one cell's value into its note, in turn with the note's other cell writes. `key` is the property's name, not a column's ID. */
 export function writeCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]): Promise<void> {
+  return inTurn(target, () => setCell(ws, target, key, type, value));
+}
+
+/** Run `write` once every write to the target's note before it has ended. */
+function inTurn(target: CellTarget, write: () => Promise<void>): Promise<void> {
   const at = turnKey(target.vault, target.path);
-  const run = (turns.get(at) ?? Promise.resolve()).then(() => setCell(ws, target, key, type, value));
+  const run = (turns.get(at) ?? Promise.resolve()).then(write);
   const done = run.catch(() => {});
   turns.set(at, done);
   void done.then(() => {
@@ -148,8 +199,7 @@ async function noteStart(target: CellTarget): Promise<PendingNote> {
  * and the conflict is reported (S1208 RY review r29). Once written, the note's editor in this window
  * takes it as written (landed); the next cell's write waits for that.
  */
-async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"]) {
-  let first: string | undefined;
+async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"], edit: Pick<CellEdit, "first"> = {}) {
   for (let tries = 0; ; tries++) {
     await settledAt(target);
     const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
@@ -160,13 +210,13 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     const doc = editing ?? Text.of(start!.text.split("\n"));
     const path = target.path;
     const fm = readFrontmatter(doc);
-    if (fm && !fm.props) throw Error("This note's frontmatter cannot be edited safely");
+    if (fm && !fm.props) throw new NotSaved("This note's frontmatter cannot be edited safely");
     // In any case: `due` added beside `Due` would make the note's properties unreadable. Its spelling stays.
     const p = propNamed(fm?.props, key);
     if (same(p, type, value)) return;
-    const now = JSON.stringify(p ? [p.type, p.value] : null);
-    if (first === undefined) first = now;
-    else if (now !== first) throw Error(`“${key}” in ${fileName(path)} was changed elsewhere meanwhile: yours wasn't saved over it`);
+    const now = stateOf(p);
+    if (edit.first === undefined) edit.first = now;
+    else if (now !== edit.first) throw new NotSaved(`“${key}” in ${fileName(path)} was changed elsewhere meanwhile: yours wasn't saved over it`);
     const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
     // Tracked work (cellEditor): a closing window's shut gate lets the edit through, and one refused anyway
     // is reported, not dropped (S1208 RY review r23).
@@ -184,12 +234,14 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
 /**
  * One accepted cell value, written after `before`, then `after`. Until then it is tracked work: a close
  * waits for it and counts it as unsaved, and a switch refuses. A date is committed when its field is
- * left, which a close's own blur can be (S1208 RY review r23).
+ * left, which a close's own blur can be (S1208 RY review r23). One that fails is kept (writeEdit) before
+ * the tracking ends, so a close never sees neither. `shown`: the property as the cell shows it (stateOf).
  */
-export function commitCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"], before: Promise<void>, after: (target: CellTarget) => Promise<void> | void): Promise<void> {
-  const untrack = trackWork(`“${key}” in ${fileName(path)}`, "save");
+export function commitCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"], before: Promise<void>, after: (target: CellTarget) => Promise<void> | void, shown?: () => string): Promise<void> {
+  const untrack = trackWork(cellLabel(key, path), "save");
   const target = cellTarget(path);
-  return before.then(() => writeCell(ws, target, key, type, value)).then(() => after(target)).finally(untrack);
+  const edit: CellEdit = { ws, target, key, type, value, shown };
+  return before.then(() => inTurn(target, () => writeEdit(edit, false))).then(() => after(target)).finally(untrack);
 }
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
@@ -248,9 +300,12 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   let value = fits(p, kind) ? asType(p, kind) : p.value;
   // Serialize rapid checkbox/list edits, reading the latest text for each write.
   let writing = Promise.resolve();
+  // The note's property as this cell last knew it: as drawn, then as each write left it.
+  let known = stateOf(prop);
   const view = ws.editors.viewOf(group);
   const commit = (next: Property["value"], part: string) => {
     writing = commitCell(ws, path, key, type, next, writing, async (target) => {
+      known = JSON.stringify([type, next]);
       if (part === "add" && el.isConnected) {
         const doc = ws.editors.doc(target.path) ?? Text.of((await noteStart(target)).text.split("\n"));
         const latest = propNamed(readFrontmatter(doc)?.props, key);
@@ -261,7 +316,7 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
         }
       }
       changed();
-    }).catch(error);
+    }, () => known).catch(error);
   };
   const el = propertyValue(view, { ...p, type, value }, commit);
   el.classList.toggle("is-empty", value === "" || value === null);

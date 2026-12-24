@@ -7,7 +7,7 @@ import { api } from "./api";
 import { discardCanvases } from "./canvas/pending";
 import { attachDrawing, discardDrawings } from "./drawing/pending";
 import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
-import { trackWork } from "./editGate";
+import { keepFailedSave, trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
 import { NoteEditors } from "./noteEditors";
 import { coordinatePaths, installPathBarrier, usePathPeers } from "./pathBarrier";
@@ -652,6 +652,24 @@ test("a vault switch that waited out a stuck link update says so and stays", asy
   } finally {
     end();
   }
+});
+
+test("a vault switch tries a cell's failed save again: it stays and says so while that fails, and goes on once it is saved (S1208 RY int3)", async () => {
+  vi.useFakeTimers();
+  const notes = editors();
+  const open = vi.fn(async (path: string) => ({ path, name: "B" }));
+  const reload = vi.fn();
+  const warn = vi.fn();
+  let works = false;
+  const end = keepFailedSave({ label: () => "“due” in Note.md", retry: async () => { if (!works) throw new Error("I/O error"); end(); } });
+  const change = () => commitVaultSwitch("/vault-b", false, { flushNotes: () => notes.flush(), dirty: () => notes.hasUnsaved(), vault: () => "/vault-a", open, reload, warn }, { bus: localSaveBus(), others: [], self: "main" });
+  await expect(change()).resolves.toBe(false);
+  expect(open).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+  expect(warn.mock.calls[0]?.[0]).toBe("Could not open vault: “due” in Note.md could not be saved");
+  works = true;
+  await expect(change()).resolves.toBe(true);
+  expect(reload).toHaveBeenCalledTimes(1);
 });
 
 /**

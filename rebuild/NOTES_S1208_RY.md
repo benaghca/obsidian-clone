@@ -2092,3 +2092,33 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - **A first real-app run was void** (15 checks failed, `/tmp/grove-s1208-ry-app.JMFCH8`). From `Zoomoutminute` to the end, the pointer helper received exactly every other command, by its log against a good run's, so clicks never reached the app. That fits a second process reading the script's FIFO; which one is unknown. The run counted above used the same source and script.
 - The review's nit stands: no check times how soon a menu opens on hover.
 - Screenshots the runs rewrote were restored.
+
+## Review int3 fix (Codex, 95c6f822: FAIL)
+
+**Blocker, a failed Bases cell save dropped by a close.** A date typed into a cell of a note that isn't open has no editor and no queue record. When the note's read or its direct write failed, `commitCell` ended its tracked work, so the close's next check found nothing unsaved. The window went with the old date on disk and no question.
+
+**What changed:**
+- **`editGate.ts`, `bases/cells.ts`:** the failed edit is kept as a failed save until it is saved, replaced by a newer edit of that cell, or its note is deleted. It follows a move.
+- **`quitFlush.ts`, `main.ts`:** a close tries it again first. If that fails, the close is not clean and claims nothing as preserved: it asks and names the cell, and with no one to ask the window stays.
+- **A retry** writes only while the property still has the value the edit was made over (as read, or as the cell showed it if no read succeeded). If it changed since, theirs is kept, and the close still tells the edit as unsaved.
+- **`vaultSwitch.ts` (beyond the review):** a switch reloads the page and would drop the same edit. It tries again too, and refuses, naming the cell, while the save fails.
+
+**Tests:**
+- `test-s1208-ry.mjs` (5 new, with the app's own close arguments and default preservation): a rejected read and a rejected direct write. Each asks and stays, stays with no one to ask, then the next close saves the 15th without asking. Also "Close without saving" lets the window go.
+- `cells.test.ts` (6 new) and `saveBarrier.test.ts` (1 new, the vault switch).
+- On 95c6f822's source the browser script fails at the first new check: destroyed, not asked, still the 2nd on disk. It stops there, so the later new checks were not seen failing on that source.
+- Four mutants (preservation allowed, the close's checks ignoring failed saves, no retry on close, no baseline from the shown value) each fail. The first three fail only in the browser script. The earlier rounds' mutants were not rerun.
+- The switch test caught a bug in this fix before it was committed: a retry that ended at once was put back on the failed list.
+
+**Limits:**
+- A failed edit is held in page memory only. A crash loses it, and only a close or a vault switch tries it again, or typing the value again.
+- While one is held, a close doesn't try the durable keep for other unsaved work either; it asks.
+- An edit refused because the property changed elsewhere doesn't hold a vault switch: it was reported, and trying again can't save it.
+
+**Full run:** tsc, `vitest run` (155 files, 2588 tests), `test-s1208-ry.mjs` (63 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.SJLFHd`) pass.
+- An earlier `vitest run` had two failures: the switch test above, and `shell/unlinked.test.ts` at 302 ms against its 300 ms ceiling, in code this round doesn't touch.
+- Of the 153 test and posttest commands, four fail, all already known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The failing read and write were driven in unit tests and Chromium only, not in the real app.
+- A few `tsc` runs and one three-file `vitest` run went outside gheavy while the fix was written. None is counted here.
+- The review's nit stands: the real-app script has no dotted property on a physical disk, and no check times how soon a menu opens on hover.
+- Screenshots the runs rewrote were restored.
