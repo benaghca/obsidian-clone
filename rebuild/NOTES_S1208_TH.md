@@ -29,7 +29,7 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 16 | A long table keeps the cell in view instead of jumping to its end (review r2) | `editor/tables.ts` (`cellInView`) |
 | 17 | A recording in a table can be played (review r2) | `editor/tables.ts`, `styles/blocks.css` |
 
-Net source change, reviews r1 to r3 included: +566 −185 in 16 files (+381), comments included; about 33 of the added lines are TD's hunks. Tests add +710 −2: 659 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, reviews r1 to r4 included: +621 −192 in 16 files (+429), comments included; about 33 of the added lines are TD's hunks. Tests add +786 −2: 735 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -50,7 +50,7 @@ Net source change, reviews r1 to r3 included: +566 −185 in 16 files (+381), co
 
 `format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. The final 96 checks were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 121 checks now; the 25 of review r4 were run on 52521456 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
 | Commit | Pass | Fail | What fails there that the next commit fixed |
 |---|---|---|---|
@@ -58,7 +58,7 @@ Net source change, reviews r1 to r3 included: +566 −185 in 16 files (+381), co
 | 8a933df3 (before review r1) | 70 | 26 | the late paste after leaving a cell (3); nested callout folds (2); the second embed of a recording (1) |
 | b5f35490 (before r2) | 76 | 20 | the late clipboard in the same cell (4); a long table's menu (1 of 4), its scrolling, an item chosen at once, and undoing the re-pad (2); fencing (4); a recording in a table |
 | 4bd0d89d (before r3) | 90 | 6 | the menus with a long table's cell open (3); a player pressed while a cell is open (1), or after typing above it (2) |
-| Now | 96 | 0 | |
+| 52521456 (r3) | 96 | 0 | |
 
 - 15 checks pass on all of them. They are coverage, not proof of a fix: a drag over a cell's text, "Edit this block" on hover, seeking, leaving the note, for example.
 - Four checks, a paste after an earlier cell grew or shrank, fail on cf9a999f for another reason (the menu's Paste did not go to the cell at all) and pass on the commits after it. See review r3, 1.
@@ -69,7 +69,8 @@ The real Tauri debug build in the private headless sway, by the revision last ch
 
 | Revision | Checked |
 |---|---|
-| Now (r3) | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
+| Now (r4) | The menu of a cell its row is too short for, with and without a closing pipe: opening it, Paste, one undo, typing, leaving. A held Cut and paste answered after another cell was right-clicked |
+| r3 | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
 | r3, before the last speed-up (`eq` in `render.ts`) | Tables in canvas cards: in a 96 px card the `[[` menu shows under the cell; in a taller one a click and typing keep the cell in view, and Tab goes to the table's end (finding D) |
 | r2 | Late Paste as plain text: the same cell, another cell, the text below, and nothing touched. Ctrl+T, Ctrl+W and F2 with a recording's tab clicked |
 | r1 | A drag in a cell, right-click Cut, undo; "Edit this block" on hover; folds of nested callouts |
@@ -161,7 +162,31 @@ In Chromium, 13,233 changes were made to the tables before the menu's first fram
 
 **How the late Cut was made in the real app:** the browser's own cut works there, so Grove's fallback is not normally reached. The test probe refused it and held back `writeText`'s answer. With nothing touched, the word is cut. With another word selected, another cell or the text below clicked, or the cell's text changed under the same selection, nothing is cut.
 
-**Tests.** 13 new checks, 96 in all. `tsc` is clean. The full `npm test` chain on the final code, every part run even after a failure: 134 of 139 parts pass, vitest 2393/2393. Four of the five failures are the ones already known on main (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`). The fifth, `test-canvas-cards`, failed once at "Six on-screen link cards load a frame", which allows about one second for six web frames; rerun alone on the same code it passed 3 of 3, so it is recorded as intermittent. Its cause was not traced further.
+**Tests.** 13 new checks, 96 in all. `tsc` is clean. The full `npm test` chain on the final code, every part run even after a failure: 134 of 139 parts pass, vitest 2393/2393. Four of the five failures are the ones already known on main (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`). The fifth, `test-canvas-cards`, failed once at "Six on-screen link cards load a frame", which allows about one second for six web frames; rerun alone on the same code it passed 3 of 3, so it is recorded as intermittent (it fails on main too: see review r4).
+
+## Review r4 fixes
+
+**1. A Cut or paste answered as another cell is right-clicked.** Review r3 keeps the old cell's editor drawn until the menu is on screen, and it still took changes: the text went into the old cell and the caret back with it. Now it takes none from the right press on (`revoked` in `editor/tables.ts`), in the same table, for a second table or for the text. When it is drawn again does not matter, so the menu is as quick as before.
+
+**2. The menu of a cell its row is too short for.** Such a cell is drawn but is not in the note. In `| one | two` its place was taken for the start of "two", so Paste made `| one | ZZtwo`, and "Delete column" deleted the wrong column. Two cells short, the text went into the first missing cell instead of the one clicked.
+- The clicked row and column are now kept with the note text (`lackedCell`), and `tableAt` gives them to the menu, its row and column actions, and the cell's editor.
+- Opening the menu changes nothing in the note. The first text pasted or typed writes the missing cells with it (`missingCell`, as a click in a callout's table does), so one Ctrl+Z takes back both, and the caret is still in that cell.
+- A left click there is as it was: it writes the cell at once.
+
+**3. The setup of the typing checks (nit).** The four paste checks and the two player checks now compare the whole note after the typing. The player checks also watch every other cell of the table, one unrelated to the player included, and allow no change in them while keys are typed.
+
+**Tests.** 25 new checks, 121 in all. `tsc` is clean.
+
+| Version | Pass | Fail |
+|---|---|---|
+| 52521456 | 98 | 23 |
+| Now | 121 | 0 |
+
+- The late Cut and paste (8 checks, 8 fail on 52521456) are answered from the `contextmenu` event itself, right after the table's handler. The result is read before that event's promises are done, so before any frame, and the old cell is checked to be still open then. The whole note, the caret's row and where typing goes are compared.
+- The short rows (17 checks, 15 fail on 52521456): no closing pipe, a closing pipe, two cells short, no outer pipes; opening, Paste, undo, typing; and "Delete column". With a closing pipe and one cell short, opening and undo were already right.
+- In the real app the held Cut and paste were answered some 300 ms after the right-click, not before the first frame: that moment is proved in Chromium only.
+
+`npm run audit:offline` passes. The full `npm test` chain: 134 of 139 parts pass, vitest 2393/2393. The failures are the four known on main and `test-canvas-cards` again, at "Six on-screen link cards load a frame". That one is not this branch's: run ten times each, five of them with every core busy, it failed 4 times on main (cf9a999f) and once here.
 
 ## Merging
 
