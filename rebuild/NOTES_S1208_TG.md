@@ -194,3 +194,34 @@ All through gheavy.
 
 ## Net change with r3
 App source without tests, against cf9a999f: +1429 −185 over 34 files; r3 alone, against b5347a06, +137 −43 over 3.
+
+# Review r4 fixes (`FIX_TG_r4.md`, `REVIEW_TG_r4.md`)
+
+The finding held up and is fixed. No Rust file changed.
+
+- **What was wrong.** To see whether another day writes the same name, r3 rebuilt one moment of that day and wrote it out. Without an hour in the name
+  it took midnight, which writes AM: so `2026-111 PM.md` (`YYYY-MD A`) was taken to be 1 November's alone, or 11 January's alone, and each opened the other's.
+- **Now** (`dateFormat.ts`, `canWrite` and `momentsOf`): what a name leaves open about the time is tried, not guessed. The same function serves reading names
+  back, so a name in such a format that only one day can have written gets its dot and its previous/next, where a second, looser reading used to stand in its way.
+- **The sweep** over the time tokens found one more of the kind: an offset without an hour (`YYYY-MD Z`), or with an hour the clocks go through twice. On the day
+  they change, midnight has another offset than the afternoon: in a US zone 1 November 2026 is such a day, and has 11 January's name again.
+  Of the others, `h` without AM or PM now stands for both hours (no format tried went wrong for it); H, k, m, s, S, X and x say all there is to know.
+- **What the sweep covers:** 26 formats, each compared with every whole hour of 2026. Formats with minutes are not in that comparison; three with an offset have a test of their own.
+
+## Tests of r4
+All through gheavy.
+- **3 new unit tests.** `dailyNote.test.ts`, through `openDailyNote`: `YYYY-MD A`, `YYYY-MD a` and `AYYYYMD`, 11 January and 1 November at 13:00, with the file there,
+  with an empty vault (either day first) and both at once: a notice naming both days, nothing opened or made, the file's text unchanged; and an afternoon no other day shares
+  still opens. `dateFormat.test.ts`: the comparison with every hour of a year, and offsets on every day of the year.
+- **On ac93923a's source** the first two fail, the opener test because `2026-111 PM.md` was opened. The third passes there too: it guards against refusing too much.
+- **Which formats ac93923a gets wrong**, by the same comparison run to its end there: in UTC the nine of the 26 with A or a, no hour, and a date that can be read two ways;
+  in New York also `YYYY-MD Z`, `YYYY-MDHH Z` and `YYYY-MDhh ZZ`. On the fix: none.
+- `tsc`: pass. `vitest`: 2441 of 2441. The date and opener tests also pass in UTC, Sao Paulo, New York, Kolkata, Auckland, Lord Howe, Cairo and London time.
+- `test-s1208-tg`: 76 checks pass. `test-calendar`, `test-daily-notes`, `test-settings-import` and `audit:offline`: pass.
+- **Failed on the way:** `tsc`, and `audit:offline` with it, on a type error in the new opener test, since corrected; only that test's types changed after the browser tests ran.
+  One full `vitest` run failed "is quick on a long note" (`unlinked.test.ts`, 309 ms against 300, not touched here); it passed alone and in both full runs since.
+- **Not run again:** the rest of the `npm test` list and the real app (last on 62e1d536, before r2), and `cargo test`, as no Rust file changed.
+- Main is at ab4e78d8 (TE); it is not merged here, and nothing was tested with it.
+
+## Net change with r4
+App source without tests, against cf9a999f: +1447 −185 over 34 files; r4 alone, against ac93923a, +27 −9 over 1.

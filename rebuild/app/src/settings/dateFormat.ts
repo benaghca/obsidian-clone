@@ -260,7 +260,7 @@ function buildPattern(written: string): NamePattern {
     const exact = new Set<number>(), near = new Set<number>();
     const all = readings(name, (got) => {
       const day = dayOf(got);
-      if (day) (formatDate(momentOf(got, day), written) === name ? exact : near).add(day.getTime());
+      if (day) (canWrite(got, day, name) ? exact : near).add(day.getTime());
     });
     const days = exact.size ? exact : near;
     return all && days.size === 1 ? [...days][0] : null;
@@ -275,7 +275,7 @@ function buildPattern(written: string): NamePattern {
     const all = readings(name, (got) => {
       // Read as this day's own date it is this day's, and that of any day the format does not tell from it.
       if (other || writes(date, got)) return;
-      other = daysNear(got, date).find((day) => writes(day, got) && formatDate(momentOf(got, day), written) === name) ?? null;
+      other = daysNear(got, date).find((day) => writes(day, got) && canWrite(got, day, name)) ?? null;
     });
     if (other) return other;
     const own = tokens.map((tok) => formatToken(date, tok));
@@ -315,17 +315,35 @@ function buildPattern(written: string): NamePattern {
     return date;
   }
 
-  /** The moment on `day` one reading names: written out again, it is the name only if the format could have written that. */
-  function momentOf(got: string[], day: Date): Date {
+  /**
+   * The format writes `name`, read as `got`, at some moment of `day`. What a name leaves open about the time is
+   * tried rather than taken to be midnight: with AM or PM and no hour, or an offset and no hour, midnight may be
+   * the one moment that does not write it.
+   */
+  function canWrite(got: string[], day: Date, name: string): boolean {
+    return momentsOf(got, day).some((moment) => moment.toDateString() === day.toDateString() && formatDate(moment, written) === name);
+  }
+
+  /** The moments of `day` one reading can be about; not all of them need write its name. */
+  function momentsOf(got: string[], day: Date): Date[] {
     const value = (is: RegExp) => { const i = at(is); return i < 0 ? null : got[i]; };
     const fraction = tokens.reduce((most, t, i) => (t[0] === "S" && got[i].length > most.length ? got[i] : most), "");
     const ms = Number(fraction.slice(0, 3).padEnd(3, "0"));
     const x = value(/^x$/), seconds = value(/^X$/);
-    if (x !== null) return new Date(Number(x));
-    if (seconds !== null) return new Date(Number(seconds) * 1000 + ms);
-    const h12 = value(/^hh?$/);
-    const hour = value(/^HH?$/) ?? value(/^kk?$/) ?? (h12 === null ? 0 : (Number(h12) % 12) + (/^p/i.test(value(/^[Aa]$/) ?? "") ? 12 : 0));
-    return new Date(day.getFullYear(), day.getMonth(), day.getDate(), Number(hour) % 24, Number(value(/^mm?$/) ?? 0), Number(value(/^ss?$/) ?? 0), ms);
+    if (x !== null) return [new Date(Number(x))];
+    if (seconds !== null) return [new Date(Number(seconds) * 1000 + ms)];
+    const zone = value(/^ZZ?$/), h24 = value(/^(?:HH?|kk?)$/), h12 = value(/^hh?$/), minute = value(/^mm?$/);
+    const hours = h24 !== null ? [Number(h24) % 24]
+      : h12 !== null ? [Number(h12) % 12, (Number(h12) % 12) + 12]
+      // The clocks may change on that day, at any hour, and the offset with them.
+      : zone !== null ? Array.from({ length: 24 }, (_, i) => i)
+      : value(/^[Aa]$/) !== null ? [0, 12] : [0];
+    const minutes = minute !== null ? [Number(minute)] : zone !== null ? [0, 59] : [0];
+    const [y, mo, d, s] = [day.getFullYear(), day.getMonth(), day.getDate(), Number(value(/^ss?$/) ?? 0)];
+    // Of an hour the clocks go through twice, the offset says which one it is.
+    const [, sign, zh, zm] = /^([+-])(\d\d):?(\d\d)$/.exec(zone ?? "") ?? [];
+    const ahead = zone === null ? 0 : (sign === "-" ? -1 : 1) * (Number(zh) * 60 + Number(zm)) * 60000;
+    return hours.flatMap((h) => minutes.map((min) => (zone === null ? new Date(y, mo, d, h, min, s, ms) : new Date(Date.UTC(y, mo, d, h, min, s, ms) - ahead))));
   }
 }
 

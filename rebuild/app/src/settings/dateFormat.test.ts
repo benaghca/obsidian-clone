@@ -362,3 +362,44 @@ test("a path that another day has too is told from one that is free, and from on
     expect(clash(format, date) === null, `${format} ${name}`).toBe(dateNamePattern(format).parse(name) === midnightOf(date));
   }
 });
+
+test("whatever a name leaves open about the time, every day that could have written it is found: checked against every hour of a year (S1208 TG r4)", () => {
+  // Both at 13:00. The clocks' changes in the year are in here too, for the offsets, where this is run in a zone that has them.
+  expect(dailyNoteClash([], new Date(2026, 10, 1, 13), { folder: "", format: "YYYY-MD A" })?.other).toEqual(new Date(2026, 0, 11));
+  // Formats with minutes are not in this: no whole hour writes most of them.
+  const hours: Date[] = [];
+  for (let t = new Date(2026, 0, 1).getTime(); t < new Date(2027, 0, 1).getTime(); t += 3600000) hours.push(new Date(t));
+  for (const format of [
+    "YYYY-MD", "YYYY-MD A", "YYYY-MD a", "aYYYYMD", "YYYYMD[ at] A", "YYYY-MD Z", "YYYY-MD ZZ A", "YYYY-MD H", "YYYY-MDH", "YYYY-MDh", "YYYY-MDh A", "YYYY-MDk", "YYYY-MDHH Z", "YYYY-MDhh ZZ",
+    "YYYY-MD ss", "YYYY-MD SSS", "YYYY-MD SSSSS A", "YYMD A", "MD A", "DDDYYYY A", "YYYY-DDDH A", "GGGG-WE A", "YYYYWMD a", "YYYY-MD E A", "YYYY-MM-DD A", "YYYY-MM-DD Z",
+  ]) {
+    const daily = { folder: "", format }, pattern = dateNamePattern(format);
+    const wrote = new Map<string, Map<number, Date>>();
+    for (const t of hours) { const name = formatDate(t, format), days = wrote.get(name) ?? new Map<number, Date>(); wrote.set(name, days.set(midnightOf(t), t)); }
+    let i = 0, seen = 0;
+    for (const [name, days] of wrote) {
+      const more = days.size > 1;
+      // All that collide at first, then a part of them and of the others.
+      if (more ? seen++ > 60 && seen % 9 : i++ % 23) continue;
+      for (const [day, date] of [...days].slice(0, 2)) {
+        const other = dailyNoteClash([], date, daily)?.other ?? null;
+        expect(!!other, `${format} ${name} ${date}`).toBe(more);
+        if (other) expect(days.has(other.getTime()) && other.getTime() !== day, `${format} ${name}: ${other}`).toBe(true);
+        else if (!/^(?:YYM|MD|GGGG)/.test(format)) expect(pattern.parse(name), `${format} ${name}`).toBe(day);
+      }
+    }
+  }
+});
+
+test("an offset without an hour, and an hour the clocks go through twice (S1208 TG r4)", () => {
+  // The day the clocks change, where they do: its offset at midnight is not the one after.
+  const year = Array.from({ length: 365 }, (_, i) => new Date(2026, 0, 1 + i));
+  const daily = { folder: "", format: "YYYY-MM-DD Z" };
+  for (const day of year) for (const hour of [0, 1, 2, 3, 12, 23]) {
+    const at = new Date(day.getTime() + hour * 3600000);
+    const path = dailyNotePath(at, daily);
+    expect(dailyNoteClash([path], at, daily), path).toBeNull();
+    expect(dailyNoteList([path], daily).map((n) => n.time), path).toEqual([midnightOf(at)]);
+    for (const format of ["YYYY-DDDHHmm Z", "YYYYMMDDHmm ZZ", "YYYY-MM-DDhmm Z"]) expect(dateNamePattern(format).parse(formatDate(at, format)), formatDate(at, format)).toBe(midnightOf(at));
+  }
+});
