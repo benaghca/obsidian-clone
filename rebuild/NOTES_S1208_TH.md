@@ -29,7 +29,7 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 16 | A long table keeps the cell in view instead of jumping to its end (review r2) | `editor/tables.ts` (`cellInView`) |
 | 17 | A recording in a table can be played (review r2) | `editor/tables.ts`, `styles/blocks.css` |
 
-Net source change, reviews r1 and r2 included: +530 −179 in 16 files (+351), comments included; about 33 of the added lines are TD's hunks. Tests add +623 −2: 572 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, reviews r1 to r3 included: +566 −185 in 16 files (+381), comments included; about 33 of the added lines are TD's hunks. Tests add +710 −2: 659 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -48,22 +48,47 @@ Net source change, reviews r1 and r2 included: +530 −179 in 16 files (+351), c
 
 ## Regression tests
 
-| Test | cf9a999f | Now |
-|------|----------|-----|
-| `format.test.ts`, `internal.test.ts` | 5 fail | pass |
-| `scripts/test-s1208-th.mjs` (real key, click and right-click events in headless Chromium) | 41 checks fail, 7 pass, then the run stops (the 48 checks before review r1) | 83 of 83 pass (69 before review r2) |
+`format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-It is registered in `npm test` after `test-s1208-sx`. The old-code runs used a copy of cf9a999f under /tmp.
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. The final 96 checks were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
-## Real-app re-checks
+| Commit | Pass | Fail | What fails there that the next commit fixed |
+|---|---|---|---|
+| cf9a999f (main, the baseline) | 18 | 78 | findings 1–15 |
+| 8a933df3 (before review r1) | 70 | 26 | the late paste after leaving a cell (3); nested callout folds (2); the second embed of a recording (1) |
+| b5f35490 (before r2) | 76 | 20 | the late clipboard in the same cell (4); a long table's menu (1 of 4), its scrolling, an item chosen at once, and undoing the re-pad (2); fencing (4); a recording in a table |
+| 4bd0d89d (before r3) | 90 | 6 | the menus with a long table's cell open (3); a player pressed while a cell is open (1), or after typing above it (2) |
+| Now | 96 | 0 | |
 
-- **In this branch's own build:** renames through a table; Ctrl+L, Ctrl+D, right-click Cut and Paste, and sort in a table; Insert horizontal rule; Ctrl+L on custom and numbered tasks; an opened callout after a tick; a click in a nested callout.
-- **In SX's binary with this branch's page:** the commands not offered in a cell; Move line; the Menu key; sized pictures in cells; F2, Rename and Make a copy on a picture; a picture's tab after its file changed and was deleted.
-- **Not possible in the real app: 9 and 11.** WebKitGTK has no `gst-plugins-good` here, so nothing plays. Both were checked in headless Chromium only: 9 also with real MP3, WAV, OGG, MP4 and WebM files.
+- 15 checks pass on all of them. They are coverage, not proof of a fix: a drag over a cell's text, "Edit this block" on hover, seeking, leaving the note, for example.
+- Four checks, a paste after an earlier cell grew or shrank, fail on cf9a999f for another reason (the menu's Paste did not go to the cell at all) and pass on the commits after it. See review r3, 1.
+
+## Real app: what has been checked
+
+The real Tauri debug build in the private headless sway, by the revision last checked. This list replaces the one each review had.
+
+| Revision | Checked |
+|---|---|
+| Now (r3) | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
+| r3, before the last speed-up (`eq` in `render.ts`) | Tables in canvas cards: in a 96 px card the `[[` menu shows under the cell; in a taller one a click and typing keep the cell in view, and Tab goes to the table's end (finding D) |
+| r2 | Late Paste as plain text: the same cell, another cell, the text below, and nothing touched. Ctrl+T, Ctrl+W and F2 with a recording's tab clicked |
+| r1 | A drag in a cell, right-click Cut, undo; "Edit this block" on hover; folds of nested callouts |
+| 28f37692 | Renames through a table; Ctrl+L, Ctrl+D, Cut, Paste and sort in a table; Insert horizontal rule; custom and numbered tasks; an opened callout after a tick; a click in a nested callout |
+| SX's binary with this branch's page | Commands not offered in a cell; Move line; the Menu key; sized pictures in cells; F2, Rename and Make a copy on a picture; a picture's tab after its file changed and was deleted |
+
+**Playback can't be tested in the real app on this machine.** WebKitGTK plays through GStreamer, and `gst-plugins-good` is not installed (`wavparse` and `autoaudiosink` are missing). Nothing was installed for this. Grove shows a message in the player's place, in a table cell too, so no player is ever drawn. These are proved in headless Chromium only, with real clicks on the player's own controls:
+
+- play, pause, and seeking by a click on the timeline
+- hotkeys after a click on play and on the timeline
+- playing on behind another tab, and when scrolled away and back
+- stopping when the tab is closed, the embed is deleted or fenced, or the note is left; undoing the fence
+- a player in a narrow table column, with a cell of that table open, and after typing above it
+
+A real MP3, WAV, OGG, MP4 and WebM were played in Chromium for 9. What remains open is all of this in WebKitGTK with the plugins, and 11 on Windows.
 
 ## Results
 
-These are the results before review r1; its own are below. The full `npm test` chain and `tsc` were run once at the end, on 28f37692, one part at a time through gheavy and going on past failures: 139 parts, 135 passed. Vitest passed 2393 of 2393 tests in 153 files. The four failures are the ones already known on main:
+These are the results before review r1; each review's own are below. The full `npm test` chain and `tsc` were run once at the end, on 28f37692, one part at a time through gheavy and going on past failures: 139 parts, 135 passed. Vitest passed 2393 of 2393 tests in 153 files. The four failures are the ones already known on main:
 
 - test-r27a ("status bar is a right-hand cluster")
 - test-r27g ("pills are 13px normal text…")
@@ -77,7 +102,8 @@ Only this file was added after that run. The tracked screenshots it rewrote were
 - **A. Enter in Reading view splits a list item or quote and saves it.** This is data loss, and is on main now. The code is TD's and TE's; the findings have the steps and a suggested one-line fix.
 - **G. The menu's Paste and Ctrl+Shift+V do nothing with text from another program**, in the real app on Linux (TE). Ctrl+V works. Found in the review r2 re-check; the findings have the cause.
 - **B–F:** Enter after a custom task gives a plain bullet (TE); a canvas text card's embed is not updated by a rename (TF); Tab in a 300-row table takes 76–103 ms in the debug build; typing right after a table command shares its undo step; a table can stay painted as selected (on main too).
-- **Playback in the real app is untested** (above), and so is 11 on Windows.
+- **Playback in the real app is untested**, and so is 11 on Windows (see "Real app" above).
+- **H. Two `[[` lists at once in a canvas card's table** (TE or TF). On cf9a999f too.
 
 ## Review r1 fixes
 
@@ -94,20 +120,12 @@ Only this file was added after that run. The tracked screenshots it rewrote were
 - 26 related browser suites pass: tables, callouts, embeds, media, paste, reading, PDF, tabs, canvas cards and the day runs.
 - The full chain was not run again.
 
-**Real app** (this branch's build, private sway):
-
-- A drag over `oat ` in a cell selected it. A right-click kept it, Cut removed it, and one Ctrl+Z brought it back.
-- Paste as plain text from a cell's menu went into that cell.
-- "Edit this block" was hidden until the pointer was on the table, and a click showed the source.
-- With one of two nested callouts opened, text typed above them and undone left one open and the other folded.
-- Not re-checked there: the late paste, since the clipboard can't be delayed by hand, and playback. WebKitGTK still has no `gst-plugins-good` here, so 9 and 11 remain checked in Chromium only.
-
 ## Review r2 fixes
 
 1. **Late clipboard, same cell.** `paste` and `copySelection` keep the text and selection they began with, and do nothing if either has changed when the clipboard answers (`untouched` in `clipboard.ts`). This holds in the note's own text too.
 2. **Menu of a cell in a long table.** A right-click on another cell now only moves the note's caret. The table is drawn again once the menu has been painted, or at once if a menu item needs the cell (`opening`, `afterPaint` in `tables.ts`).
 3. **Fenced embed.** A playing recording goes on only while the parsed note still has an embed at its place (`Players.there` in `embeds.ts`). Scrolled out of view, it is still one; in a code fence, it is not. Undoing the fence brings back a player that is not playing. Text the parser has not reached yet counts as an embed until it has. So typing an unclosed fence above a playing recording stops it.
-4. **Real app:** below.
+4. **Real app:** above.
 5. **The typed "7".** Each case asserts the exact note: `| 97   |` in the other cell, `Be7low` under the table.
 
 Two older faults turned up on the way and are fixed, since the new checks ran into them: 16 and 17 in the table above. The first version of 16 also changed canvas cards, and `test-table-links` caught it: in a short card the `[[` menu ended up out of view. Cards now scroll as they did before.
@@ -117,21 +135,33 @@ Two older faults turned up on the way and are fixed, since the new checks ran in
 | Long table, 300 rows by 6 columns | b5f35490 | Now |
 |---|---|---|
 | Changes to the table before the menu's first frame (Chromium) | 6621 | 0 |
-| Right-click to menu seen on screen (real app, debug build) | 85–102 ms | 5–23 ms |
+| Right-click to menu seen on screen (real app, debug build), no cell of the table open | 85–102 ms | 5–23 ms |
+
+These were counted from the `contextmenu` event. With a cell already open, the press before it drew the table again, which this missed; see review r3, 3.
 
 - `tsc` is clean.
 - The full `npm test` chain was run once, before the last edits: 139 parts, 7 failed. Four are the ones known on main (above). `test-table-links` and the table recording were real, and are fixed. `test-reading-blocks` stopped because its browser did not start in time.
 - After the last edits (cards left out of 16; the player's width) the TH test passes, and `test-table-links` and `test-reading-blocks` each pass twice. So do Vitest (2393 of 2393) and 13 related suites: canvas, reading, embeds, paste and the SX, SY, TB and TC rounds. The full chain was not run again.
 
-**Real app** (private headless sway, before those last two edits):
+## Review r3 fixes
 
-- **Late paste.** Text copied in Grove, Paste as plain text from the cell's menu, with the clipboard's real answer held back by the test probe until another word was selected. Both words stay; b5f35490 overwrote `milk`. With another cell or the text below clicked meanwhile, nothing changes. With nothing touched, the paste goes in.
-- **Late Cut** was checked in Chromium only.
-- **Instant menu:** the table above, timed from screenshots, on five cells.
-- **Staying in view:** clicks, Tab, Enter, arrows, typing, undo and right-clicks near the top leave the note where it is, and 30 times Enter scrolls 350 px. cf9a999f jumps 8208 px on the first click.
-- **Player.** Playback can't be tested there: WebKitGTK has no `gst-plugins-good` on this machine (`wavparse` and `autoaudiosink` are missing), and nothing was installed. A recording's tab shows the message that says so. With that tab clicked, Ctrl+T opens a tab, Ctrl+W closes it and F2 starts a rename. That does not test 11, which is about a real player's buttons.
+1. **Right-click after typing in an earlier cell.** Typing in the open cell draws no other cell again, so what is after it has moved by what the table grew or shrank. `painted.home` now says so, and the right-click clamps to the cell's present end. On 4bd0d89d itself the fault did not show: pressing the right button took the keyboard from the open cell, which drew the table again before the menu came. Fix 3 takes that redraw away, so the fault would have appeared. With fix 3 and without this one, the four paste checks fail as the review describes (`ZZmilk` for `miZZlk`).
+2. **A recording and its controls.** The same mapping keeps the player in its slot. On 4bd0d89d, typing above it left two players, the playing one hidden. Its controls had a second fault: with a cell open, a press on play or pause closed the cell and drew the table again, taking the player from under the press. The cell now stays open when the keyboard goes to a player in its table.
+3. **Menus with a long table's cell open.** Neither the table being left nor the one pressed is drawn again before the menu is on screen: another cell of the same table, a second table, or the text. The re-pad on leaving is still written at the press, on purpose. The menu's items keep places in the note, which a later re-pad would shift, and undoing it has to put the caret back in the cell. That write was slow because comparing two tables wrote both out as JSON, many times per change. The texts are now compared first (`BlockWidget.eq`), which makes it about four times cheaper.
+4. **Real app and baselines:** the two sections above. A check that the text changed under the same selection is added for the late paste and the late Cut.
+5. **Notes:** the real-app checks are in one table, by revision.
 
-**Proved in Chromium only:** playing, seeking by a click on the timeline, its place kept behind another tab and out of view, stopping (tab closed, embed deleted or fenced, note left), and hotkeys after a click on the player's play button and timeline.
+| A 300-row table's cell open and typed in; press to menu seen on screen (real app, debug build, 3 runs) | 4bd0d89d | Now |
+|---|---|---|
+| Another cell of it | 102–103 ms | 23 ms |
+| A second table, the long one re-padded | 232–264 ms | 39–42 ms |
+| The text, the long one re-padded | 216–245 ms | 23–39 ms |
+
+In Chromium, 13,233 changes were made to the tables before the menu's first frame, and now none.
+
+**How the late Cut was made in the real app:** the browser's own cut works there, so Grove's fallback is not normally reached. The test probe refused it and held back `writeText`'s answer. With nothing touched, the word is cut. With another word selected, another cell or the text below clicked, or the cell's text changed under the same selection, nothing is cut.
+
+**Tests.** 13 new checks, 96 in all. `tsc` is clean. The full `npm test` chain on the final code, every part run even after a failure: 134 of 139 parts pass, vitest 2393/2393. Four of the five failures are the ones already known on main (`test-r27a`, `test-r27g`, `test-canvas-notes`, `test-math`). The fifth, `test-canvas-cards`, failed once at "Six on-screen link cards load a frame", which allows about one second for six web frames; rerun alone on the same code it passed 3 of 3, so it is recorded as intermittent. Its cause was not traced further.
 
 ## Merging
 

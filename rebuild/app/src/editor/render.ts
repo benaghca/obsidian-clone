@@ -184,6 +184,10 @@ export abstract class BlockWidget extends DrawnWidget {
     this.fnKey = fnKey;
     Object.defineProperty(this, "origin", { value: origin, writable: true, enumerable: false, configurable: true });
   }
+  /** The text first: CodeMirror asks many times per change, and writing out a long table for each took most of its time (S1208 TH review r3). */
+  eq(other: WidgetType) {
+    return other instanceof BlockWidget && other.text === this.text && super.eq(other);
+  }
   /**
    * Its box, with "Edit this block": a click on it (not on a link, nor one
    * `own` takes) puts the caret in its source at `pos`, outside Reading view.

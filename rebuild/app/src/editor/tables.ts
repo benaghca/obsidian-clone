@@ -305,6 +305,8 @@ export class TableWidget extends BlockWidget {
     /** A cell was right-clicked: the table is brought up to date once its menu is on screen (review r2). */
     let waiting = false;
     const openCell = () => { if (waiting) sync(); };
+    /** The right button went down outside while a cell was open: closes it, once that press's menu is on screen (review r3). */
+    let leaving: (() => void) | null = null;
     const sync = () => {
       waiting = false;
       if (opening.get(view) === openCell) opening.delete(view);
@@ -361,8 +363,9 @@ export class TableWidget extends BlockWidget {
         // The note on screen matches the widget text at its live position.
         const matched = !paint && view.state.sliceDoc(origin, origin + text.length) === text;
         painted = paint ? withFootnotePaint(paint, draw) : matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
-        // Painted from its own text, offset for offset.
-        painted.home = { dom, at: (pos) => pos };
+        // Painted from its own text, offset for offset. Typing in the open cell draws no other cell again: what is
+        // after it has moved by what the table grew (review r3).
+        painted.home = { dom, at: (pos) => active && pos >= Number(active.dataset.end) ? pos + widget.text.length - text.length : pos };
         const lines = widget.text.split("\n");
         const align = alignments(lines[1] ?? "");
         const columns = splitRow(lines[0]).length;
@@ -429,7 +432,13 @@ export class TableWidget extends BlockWidget {
             }),
             // Ahead of the keymaps (clipboard's comes first and brings the default one's ArrowUp and
             // ArrowDown, which count as handled even at the cell's edge): the arrows leave the cell.
-            Prec.highest(EditorView.domEventHandlers({ blur() { queueMicrotask(() => { if (!waiting) sync(); }); }, keydown(e, cellView) {
+            Prec.highest(EditorView.domEventHandlers({ blur(e) {
+              // To a player in this table: the cell stays open, as drawing the table again took the player from under
+              // the press (review r3).
+              const to = e.relatedTarget;
+              if (to instanceof HTMLMediaElement && dom.contains(to)) return;
+              queueMicrotask(() => { if (!waiting) sync(); });
+            }, keydown(e, cellView) {
               e.stopPropagation();
               // A [[ menu on screen has these keys first: Escape closes it, Enter and Tab pick, the arrows move.
               // (Taken here, not left to the menu's keymap: that one ignores keys for 75 ms after it changes,
@@ -583,7 +592,12 @@ export class TableWidget extends BlockWidget {
     tableDOM.set(dom, (next) => { widget = next; dirty = true; schedule(); });
     /** The right button went down in the table: the menu it opens is the pointer's, not the keyboard's. */
     let pressed = false;
-    dom.addEventListener("mousedown", (e) => { pressed = e.button === 2; }, true);
+    dom.addEventListener("mousedown", (e) => {
+      leaving?.();
+      pressed = e.button === 2;
+      // The press takes the keyboard from the open cell, and closing it drew the table again ahead of the menu (review r3).
+      if (pressed && inner && !active?.contains(e.target as Node)) { waiting = true; afterPaint(openCell); }
+    }, true);
     dom.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || isLinkEvent(e) || view.state.readOnly || view.state.facet(readingMode)) return;
       // A player's controls are its own: the press opened the cell, and a recording in a table could not be played (review r2).
@@ -651,7 +665,8 @@ export class TableWidget extends BlockWidget {
           // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
           // when the menu is on screen, or something in the menu needs it (review r2).
           dismissedAt = null;
-          if (td && drawn !== null) pos = Math.max(pos, Math.min(drawn, start() + Number(td.dataset.end)));
+          const end = td && painted?.home?.at(Number(td.dataset.end));
+          if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, start() + end));
           waiting = true;
           opening.set(view, openCell);
           editAt(view, pos);
@@ -671,13 +686,24 @@ export class TableWidget extends BlockWidget {
       // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
       // list's scrollbar) is the cell's own: leaving the cell here would destroy it before the pick is applied.
       if (inner && !dom.contains(e.target as Node) && !(e.target as Element).closest(".menu") && !inCellMenu(inner, e.target as Node)) {
-        // Re-padded now, before the press moves the caret: undoing it puts the caret back in the cell.
-        realign();
-        queueMicrotask(() => {
+        const close = () => {
+          leaving = null;
+          waiting = false;
           if (!dom.isConnected || !inner) return;
           dismissedAt = view.state.selection.main.head;
           sync();
-        });
+        };
+        if (e.button === 2) {
+          // Drawing a long table again held back the menu of what was pressed, another table say.
+          waiting = true;
+          leaving = close;
+          if (cellEditors.get(view) === inner) cellEditors.delete(view);
+          afterPaint(() => { if (leaving === close) close(); });
+        }
+        // Re-padded now, before the press moves the caret: undoing it puts the caret back in the cell, and the menu's
+        // items get places in the note that hold.
+        realign();
+        if (!leaving) queueMicrotask(close);
       }
     };
     window.addEventListener("mousedown", outside, true);
