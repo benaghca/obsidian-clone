@@ -8,6 +8,7 @@ import { addProperty, asType, fits, readFrontmatter, sameName, setValue, type Pr
 import { propertyValue } from "../editor/properties";
 import { h } from "../shell/dom";
 import { notice } from "../shell/notice";
+import { countLanding, landingCount } from "../shell/propertyIndex";
 import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import { noteKey, propNamed } from "./model";
@@ -23,27 +24,34 @@ const waiting = new Set<CellTarget>();
 /**
  * An accepted cell edit (commitCell). `first`: the property the edit was made over, as setCell compares
  * it: as the cell showed it (`shown`, asked once the writes before it have ended), or without that, from
- * its first read. So a change made elsewhere before that read isn't written over (S1208 RY int5).
+ * its first read. So a change made elsewhere before that read isn't written over (S1208 RY int5). `left`:
+ * the property as the edit left it, or found it when it already had the value.
  */
-interface CellEdit { ws: Workspace; target: CellTarget; key: string; type: PropertyType; value: Property["value"]; first?: string; shown?: () => string }
+interface CellEdit { ws: Workspace; target: CellTarget; key: string; type: PropertyType; value: Property["value"]; first?: Shown; shown?: () => Shown; left?: string }
+/** A property as a cell shows it (stateOf), and the landing count it was read at (propertyIndex's readAt). */
+export interface Shown { state: string; at: number }
 const stateOf = (p: Property | undefined) => JSON.stringify(p ? [p.type, p.value] : null);
 
 /**
  * Each property as this window's cells last left it (`state`), by vault, path and name, and the states their
- * writes went over in a row (`before`). A cell can still show one of those: a row drawn from before the write
- * landed, or from disk while it is queued. An edit made there is over this window's own change, not another's.
+ * writes went over in a row, each with the landing count of the last write over it (`over`; QUEUED until it
+ * lands). A cell can still show one of those: its row was read before the write landed. An edit made there is
+ * over this window's own change, not another's. A row read since the write landed and showing the older value
+ * shows a change made after it, so the write says nothing about that row (S1208 RY int6).
  */
-const own = new Map<string, { vault: string; path: string; key: string; state: string; before: Set<string> }>();
+const own = new Map<string, { vault: string; path: string; key: string; state: string; over: Map<string, number> }>();
+const QUEUED = Infinity;
 const ownKey = (vault: string, path: string, key: string) => `${turnKey(vault, path)}\0${key.toLowerCase()}`;
-const ownLeft = ({ vault, path }: CellTarget, key: string) => own.get(ownKey(vault, path, key));
-function leftAt(target: CellTarget, key: string, over: string, state: string): void {
-  const mine = ownLeft(target, key);
-  own.set(ownKey(target.vault, target.path, key), { vault: target.vault, path: target.path, key, state, before: new Set([...(mine?.state === over ? mine.before : []), over]) });
+/** A write of this window took the property from `over` to `state`, landing at count `at`. */
+function leftAt({ vault, path }: CellTarget, key: string, over: string, state: string, at: number): void {
+  const id = ownKey(vault, path, key), mine = own.get(id);
+  own.set(id, { vault, path, key, state, over: new Map([...(mine?.state === over ? mine.over : []), [over, at]]) });
 }
 /** Whether the property, now `now`, was changed elsewhere since a cell showed it as `shown`. */
-function changedElsewhere(target: CellTarget, key: string, shown: string, now: string): boolean {
-  const mine = ownLeft(target, key);
-  return now !== shown && !(mine?.state === now && mine.before.has(shown));
+function changedElsewhere({ vault, path }: CellTarget, key: string, shown: Shown, now: string): boolean {
+  if (now === shown.state) return false;
+  const mine = own.get(ownKey(vault, path, key)), at = mine?.state === now ? mine.over.get(shown.state) : undefined;
+  return at === undefined || (at === QUEUED ? !pendingNote(vault, path) : at <= shown.at);
 }
 /** A failure that trying again can't mend: the note says otherwise now, or can't be edited. */
 class NotSaved extends Error {}
@@ -136,14 +144,19 @@ const same = (p: Property | undefined, type: PropertyType, value: Property["valu
  * waited changed it, S1208 RY review r30): the vault hears of it, and an editor of the note in this window
  * takes it as written, typing kept, with no read that could fail or come late (NoteEditors.wrote). One
  * that opened meanwhile may hold the text from before; a load still reading reads again (S1208 RY
- * review r28, r29).
+ * review r28, r29). Returns the landing's count.
  */
-function landed(ws: Workspace, target: CellTarget, text: string, path: string): void {
-  const at = turnKey(target.vault, path);
+function landed(ws: Workspace, target: CellTarget, text: string, path: string): number {
+  const at = turnKey(target.vault, path), count = countLanding();
+  // The cell writes queued before it are in its text.
+  for (const mine of own.values()) {
+    if (mine.vault === target.vault && mine.path === path) for (const [over, was] of mine.over) if (was === QUEUED) mine.over.set(over, count);
+  }
   ws.vault.written(path);
   const done = ws.editors.wrote(path, text).catch((err) => console.error(`Could not show the change to ${path}`, err));
   reconciling.set(at, done);
   void done.finally(() => { if (reconciling.get(at) === done) reconciling.delete(at); });
+  return count;
 }
 
 /**
@@ -228,7 +241,7 @@ async function noteStart(target: CellTarget): Promise<PendingNote> {
  * over it, and the conflict is reported (S1208 RY review r29, int5). Once written, the note's editor in this window
  * takes it as written (landed); the next cell's write waits for that.
  */
-async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"], edit: Pick<CellEdit, "first" | "shown"> = {}) {
+async function setCell(ws: Workspace, target: CellTarget, key: string, type: PropertyType, value: Property["value"], edit: Pick<CellEdit, "first" | "shown" | "left"> = {}) {
   for (let tries = 0; ; tries++) {
     await settledAt(target);
     const open = () => ws.editors.isLoaded(target.path) ? ws.editors.doc(target.path) : undefined;
@@ -243,8 +256,8 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     // In any case: `due` added beside `Due` would make the note's properties unreadable. Its spelling stays.
     const p = propNamed(fm?.props, key);
     const now = stateOf(p);
-    edit.first ??= edit.shown?.() ?? now;
-    if (same(p, type, value)) return leftAt(target, key, edit.first, now);
+    edit.first ??= edit.shown?.() ?? { state: now, at: landingCount() };
+    if (same(p, type, value)) { edit.left = now; return; }
     if (changedElsewhere(target, key, edit.first, now)) throw new NotSaved(`“${key}” in ${fileName(path)} was changed elsewhere meanwhile: yours wasn't saved over it`);
     const changes = p ? setValue(fm!, p, value, type) : addProperty(fm, key, type, value);
     const next = doc.replace(changes.from, changes.to, Text.of(changes.insert.split("\n")));
@@ -253,11 +266,16 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
     // is reported, not dropped (S1208 RY review r23).
     if (editing) {
       if (!ws.editors.change(path, { changes, userEvent: `${TRACKED_EDIT}.property`, scrollIntoView: false })) throw Error(`Could not change ${fileName(path)}`);
-      return leftAt(target, key, now, left);
+      edit.left = left;
+      return leftAt(target, key, now, left, countLanding());
     }
-    const done = await writeNoteFrom(path, next.toString(), start!, (text, at) => landed(ws, target, text, at), target.vault);
+    let count = QUEUED;
+    const done = await writeNoteFrom(path, next.toString(), start!, (text, at) => { count = landed(ws, target, text, at); }, target.vault);
     if (done === "sent") await reconciling.get(turnKey(target.vault, target.path));
-    if (done !== "stale") return leftAt(target, key, now, left);
+    if (done !== "stale") {
+      edit.left = left;
+      return leftAt(target, key, now, left, count);
+    }
     if (tries >= 4) throw Error(`${fileName(path)} kept changing: “${key}” wasn't saved`);
   }
 }
@@ -267,13 +285,13 @@ async function setCell(ws: Workspace, target: CellTarget, key: string, type: Pro
  * waits for it and counts it as unsaved, and a switch refuses. A date is committed when its field is
  * left, which a close's own blur can be (S1208 RY review r23). One that fails is kept (writeEdit) before
  * the tracking ends, so a close never sees neither. `shown`: the property it is made over, as the cell
- * shows it (stateOf).
+ * shows it. `after` is given the property as the write left it.
  */
-export function commitCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"], before: Promise<void>, after: (target: CellTarget) => Promise<void> | void, shown?: () => string): Promise<void> {
+export function commitCell(ws: Workspace, path: string, key: string, type: PropertyType, value: Property["value"], before: Promise<void>, after: (target: CellTarget, left: string) => Promise<void> | void, shown?: () => Shown): Promise<void> {
   const untrack = trackWork(cellLabel(key, path), "save");
   const target = cellTarget(path);
   const edit: CellEdit = { ws, target, key, type, value, shown };
-  return before.then(() => inTurn(target, () => writeEdit(edit, false))).then(() => after(target)).finally(untrack);
+  return before.then(() => inTurn(target, () => writeEdit(edit, false))).then(() => after(target, edit.left!)).finally(untrack);
 }
 const LINK = /!?\[\[([^\]|#\n]*)(#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
@@ -324,7 +342,7 @@ function linkedText(ws: Workspace, group: Group, from: string, box: HTMLElement)
   field.before(shown);
 }
 
-export function cellEditor(ws: Workspace, group: Group, path: string, key: string, kind: PropertyType, prop: Property | undefined, changed: () => void, error: (e: unknown) => void) {
+export function cellEditor(ws: Workspace, group: Group, path: string, key: string, kind: PropertyType, prop: Property | undefined, readAt: number, changed: () => void, error: (e: unknown) => void) {
   // The column's ID gives the property's name once, here: what is written is that name as it is.
   key = noteKey(key);
   const p: Property = prop ?? { key, type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
@@ -333,17 +351,18 @@ export function cellEditor(ws: Workspace, group: Group, path: string, key: strin
   // Serialize rapid checkbox/list edits, reading the latest text for each write.
   let writing = Promise.resolve();
   // The note's property as this cell last knew it: as drawn, then as each write left it.
-  let known = stateOf(prop);
+  let known: Shown = { state: stateOf(prop), at: readAt };
   const view = ws.editors.viewOf(group);
   const commit = (next: Property["value"], part: string) => {
-    writing = commitCell(ws, path, key, type, next, writing, async (target) => {
-      known = ownLeft(target, key)?.state ?? known;
+    writing = commitCell(ws, path, key, type, next, writing, async (target, left) => {
+      known = { state: left, at: landingCount() };
       if (part === "add" && el.isConnected) {
+        const at = landingCount();
         const doc = ws.editors.doc(target.path) ?? Text.of((await noteStart(target)).text.split("\n"));
         const latest = propNamed(readFrontmatter(doc)?.props, key);
         if (latest) {
           const focused = el.contains(document.activeElement); value = latest.value;
-          known = stateOf(latest);
+          known = { state: stateOf(latest), at };
           el.replaceChildren(...propertyValue(view, { ...latest, type }, commit).childNodes);
           if (focused) el.querySelector<HTMLElement>('[data-part="add"]')?.focus();
         }

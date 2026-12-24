@@ -2186,3 +2186,30 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - The chain's `vitest run`: `editor/config.test.ts`, "Enter with several carets", as in int4. That file passed 5 of 5 alone and failed that test in 3 of 5 runs under deliberate CPU load, so it depends on load. This round doesn't touch that code.
 - The review's nit stands: no two-window desktop test, no menu hover timing check, no dotted property in the real-app script.
 - Screenshots the runs rewrote were restored.
+
+## Integration review int6 fix (Codex, 4fa32c0e: FAIL)
+
+**Blocker, a past local write still masked an external save.** int5 remembered which values this window's cells had written, not when. This window wrote 2 to 20; elsewhere the 2nd was put back, and a fresh row showed it; 15 was typed over that and the 20th saved elsewhere again. The old write excused the difference, and the 15th was written over the 20th.
+
+**What changed (`shell/propertyIndex.ts`, `bases/view.ts`, `bases/model.ts`, `bases/cells.ts`):**
+- The window counts its cell writes as they land. Each table row carries the count its note's properties were read at, and keeps it when a cell is drawn again from that row.
+- This window's write excuses a cell showing an older value only if it landed after that row was read, or is still queued. Anything else is a conflict.
+- Beyond the review: a value found already there is no longer remembered as this window's own write. Another writer may have saved it, and a second stale cell could then have written over it.
+
+**Tests:**
+- `cells.test.ts` (3 new): the review's sequence through the real switch (refused, named, no open or reload, the 20th kept); the same with the local write queued first, and a row read before it landed still accepted; the value found already there.
+- The queued and stale-row cases are kept. They now say when their row was read.
+- `test-s1208-ry.mjs` (1 new): the review's sequence with real typing in the real table, then 15 set over the 20th and saved. The table is told of the outside change by the script, as the test browser has no file watcher.
+- On 4fa32c0e's source all 3 unit tests and the browser check fail (the 20th overwritten). That source's cell takes the shown value in another form, so one test helper was adapted for that run.
+- Ten mutants were run and nine fail: order ignored, queued writes never settled, queued writes excused for good, rows read at count 0 (only in the browser), a found value taken as own, no own writes, no comparison with what was shown, the cell not learning what it wrote (only in the browser), no reread on a conflict.
+- The tenth passes every test: the count taken when a cell is drawn, not when its row was read. It can only refuse an edit needlessly (a cell scrolled back into view before the table has read the note again), never overwrite. No test covers it.
+
+**Limits:**
+- An outside change that lands while a row is being read, at the same moment as this window's own write, can't be put in order.
+- A failed edit is still in page memory only, so a crash loses it.
+- The other window is simulated by its messages. No run switched vaults with two real windows.
+
+**Full run:** tsc, `vitest run` (155 files, 2598 tests), `test-s1208-ry.mjs` (72 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.5tMumg`) pass.
+- Of the 153 test and posttest commands, four fail, all known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The review's nit stands: no two-window desktop test and no menu timing check in the real-app script.
+- Screenshots the runs rewrote were restored.

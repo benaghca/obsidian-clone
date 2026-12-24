@@ -6,7 +6,7 @@ import { expression, isFormulaError, testExpression, type Context, type Expressi
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { parseGroupBy, sortWork } from "./groups";
 import { parseSummaryPlan } from "./summaries";
-export interface Row { file: FileEntry; props: Property[]; tags: string[]; hasLink(link: string): boolean; /** The note `this` reads: the one a base is embedded in, or the base file in its own tab. */ host?: Row }
+export interface Row { file: FileEntry; props: Property[]; /** The landing count `props` were read at (propertyIndex). */ readAt?: number; tags: string[]; hasLink(link: string): boolean; /** The note `this` reads: the one a base is embedded in, or the base file in its own tab. */ host?: Row }
 
 /** Files a Base lists: notes, `.md` in any case, that are not excluded. */
 export function baseNoteFiles(files: readonly FileEntry[], excluded: (path: string) => boolean): FileEntry[] {

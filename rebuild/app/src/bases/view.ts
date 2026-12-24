@@ -10,7 +10,7 @@ import { formatDate } from "../settings/dateFormat";
 import { isNoteFile, isUnder, noteName, parentDir, trimSlashes } from "../paths";
 import { propertyValue } from "../editor/properties";
 import { TYPE_ICONS } from "../editor/propertyFields";
-import { propertyIndex } from "../shell/propertyIndex";
+import { landingCount, propertyIndex } from "../shell/propertyIndex";
 import { vaultTags } from "../shell/vaultTags";
 import { tagsInText } from "../shell/linksTags";
 import { whereFromEvent, type Group, type Tab } from "../tabs";
@@ -466,7 +466,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     const kind = type(key, value, p), td = h("td", { "data-property": key, "data-value": value === null ? "" : String(value), "data-type": kind });
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       td.classList.add("property"); td.tabIndex = -1;
-      td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, schedule, error));
+      td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, entry.row.readAt ?? landingCount(), schedule, error));
       // A primary click anywhere in an empty/text cell places the caret in its value.
       td.addEventListener("mousedown", e => {
         if (e.button !== 0 || e.target !== td) return;
@@ -636,7 +636,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           if (needsTags && ws.editors.isLoaded(file.path)) {
             allTags = tagsInText(ws.editors.doc(file.path)!.toString());
           }
-          return { file, props, tags: allTags, hasLink: link => {
+          return { file, props, readAt: index.readAt(properties, file.path), tags: allTags, hasLink: link => {
             const cacheKey = `${parentDir(file.path)}\0${link}`;
             if (!linkCache.has(cacheKey)) linkCache.set(cacheKey, ws.resolve(link.replace(/^\[\[|\]\]$/g, ""), file.path));
             // One note's entry, without building the whole maps (review 2).

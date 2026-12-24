@@ -17,6 +17,7 @@ import { authoritativeNote, discardHandoff, flushHandoff, handoffPending, pendin
 import type { Workspace } from "../workspace";
 import { failedSaves, pendingWork, resetEditGateForTests, retryFailedSaves } from "../editGate";
 import { commitVaultSwitch, createVaultCoordinator, localSaveBus, type SaveBarrier, type VaultSwitchDeps } from "../vaultSwitch";
+import { landingCount } from "../shell/propertyIndex";
 import { cellTarget, commitCell, writeCell } from "./cells";
 
 vi.mock("../api", () => ({
@@ -39,6 +40,8 @@ function put(vault: string, path: string, text: string): void {
 }
 
 const ws = { editors: { doc: () => undefined, isLoaded: () => false, wrote: async () => {} }, vault: { written: vi.fn() } } as unknown as Workspace;
+/** A date cell as its row was read: at landing count `at`, now unless given. */
+const shows = (day: string, at = landingCount()) => () => ({ state: JSON.stringify(["date", day]), at });
 // Storage that refuses every change, as a full or locked store does.
 let readOnly = false;
 /**
@@ -606,7 +609,7 @@ test("a date cell of a column `due` in a note that has `Due`: that property is c
 const DUE = "“due” in Pair.md";
 async function failedDate(how: "read" | "write", value = "2026-12-15"): Promise<void> {
   vi.mocked(how === "read" ? api.readNote : api.writeNote).mockRejectedValueOnce(new Error("Input/output error (os error 5)"));
-  await expect(commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"]))).rejects.toThrow("os error 5");
+  await expect(commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows("2026-12-02"))).rejects.toThrow("os error 5");
   expect(pendingWork()).toEqual([]);
   expect(failedSaves()).toEqual([DUE]);
   expect(disks[A].get("Pair.md")).toBe(PAIR("Body of A."));
@@ -663,7 +666,7 @@ function switcher(answer?: boolean, more: Partial<VaultSwitchDeps> = {}) {
 }
 
 /** The 15th left in Pair's date cell, as leaving its field does. */
-const leaveCell = () => { void commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"])).catch(() => {}); };
+const leaveCell = () => { void commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, shows("2026-12-02")).catch(() => {}); };
 /**
  * This window as the peer of a switch to B started in another one. Its date cell is `focused` with the 15th
  * typed: leaving the field, for the flush or as the gate shuts, starts the write. The starter's side has no
@@ -714,13 +717,13 @@ test("a switch started in another window, which saved the 20th while the 15th wa
   expect(failedSaves()).toEqual([DUE]);
   expect(disks[A].get("Pair.md")).toBe(theirs);
   // Set again over the 20th, as the cell now shows it: saved, and the switch goes.
-  await commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-20"]));
+  await commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, shows("2026-12-20"));
   await expect(at.change()).resolves.toBe(true);
   expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
 });
 
 test("a cell edit over a change made elsewhere before its first read: refused, unless that change is the same value", async () => {
-  const over = (value: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", "2026-12-02"]));
+  const over = (value: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows("2026-12-02"));
   const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20");
   put(A, "Pair.md", theirs);
   vi.mocked(ws.vault.written).mockClear();
@@ -734,7 +737,9 @@ test("a cell edit over a change made elsewhere before its first read: refused, u
 });
 
 test("a cell that still shows the value from before this window's own writes, queued or on disk, is edited over them; not over another's", async () => {
-  const over = (value: string, shown: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, () => JSON.stringify(["date", shown]));
+  // The row stays as it was read before any of the writes, unless `at` says later.
+  const before = landingCount();
+  const over = (value: string, shown: string, at = before) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows(shown, at));
   const day = (value: string) => PAIR("Body of A.").replace("2026-12-02", value);
   sealWrites();
   await over("2026-12-15", "2026-12-02");
@@ -746,8 +751,52 @@ test("a cell that still shows the value from before this window's own writes, qu
   expect(disks[A].get("Pair.md")).toBe(day("2026-12-17"));
   put(A, "Pair.md", day("2026-12-20"));
   await expect(over("2026-12-18", "2026-12-02")).rejects.toThrow(CONFLICT);
-  await expect(over("2026-12-18", "2026-12-17")).rejects.toThrow(CONFLICT);
+  await expect(over("2026-12-18", "2026-12-17", landingCount())).rejects.toThrow(CONFLICT);
   expect(disks[A].get("Pair.md")).toBe(day("2026-12-20"));
+});
+
+test("a switch started in another window, after this one wrote the 20th itself, the 2nd was put back and read again, 15 typed over it and the 20th saved elsewhere once more: refused, the conflict named, the 20th kept", async () => {
+  const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20"), older = landingCount();
+  const over = (value: string, at: number) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows("2026-12-02", at));
+  await over("2026-12-20", older);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+  put(A, "Pair.md", PAIR("Body of A."));
+  // A fresh row, read now: it shows the 2nd put back, not the one this window wrote over.
+  const at = await peerSwitch(true);
+  put(A, "Pair.md", theirs);
+  await expect(at.change()).resolves.toBe(false);
+  expect(at.starterWarn.mock.calls[0]?.[0]).toBe(`Could not switch vaults: in another window, ${CONFLICT}. Set it again there, or close that window to discard it`);
+  expect(at.open).not.toHaveBeenCalled();
+  expect(at.reload).not.toHaveBeenCalled();
+  expect(at.starterReload).not.toHaveBeenCalled();
+  expect(failedSaves()).toEqual([DUE]);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
+});
+
+test("the same once this window's write was queued before it landed: a row read after the landing isn't excused by it, one read before is", async () => {
+  const day = (value: string) => PAIR("Body of A.").replace("2026-12-02", value), older = landingCount();
+  const over = (value: string, at: number) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows("2026-12-02", at));
+  sealWrites();
+  await over("2026-12-20", older);
+  unsealWrites();
+  await flushHandoff();
+  expect(disks[A].get("Pair.md")).toBe(day("2026-12-20"));
+  const fresh = landingCount();
+  put(A, "Pair.md", PAIR("Body of A."));
+  put(A, "Pair.md", day("2026-12-20"));
+  await expect(over("2026-12-15", fresh)).rejects.toThrow(CONFLICT);
+  expect(disks[A].get("Pair.md")).toBe(day("2026-12-20"));
+  await over("2026-12-15", older);
+  expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
+});
+
+test("a cell asked for the value another writer had already saved: that value isn't this window's own, so a row still showing the older one doesn't write over it", async () => {
+  const theirs = PAIR("Body of A.").replace("2026-12-02", "2026-12-20"), older = landingCount();
+  const over = (value: string) => commitCell(ws, "Pair.md", "due", "date", value, Promise.resolve(), () => {}, shows("2026-12-02", older));
+  put(A, "Pair.md", theirs);
+  await over("2026-12-20");
+  await expect(over("2026-12-15")).rejects.toThrow(CONFLICT);
+  expect(disks[A].get("Pair.md")).toBe(theirs);
 });
 
 test("a date typed in another window while the new vault opens puts the old one back and is saved there", async () => {

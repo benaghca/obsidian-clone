@@ -777,7 +777,7 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
         },
         due,
       };
-      for (const name of ['SwitchSaved', 'SwitchFails', 'SwitchOver', 'SwitchClash']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
+      for (const name of ['SwitchSaved', 'SwitchFails', 'SwitchOver', 'SwitchBack', 'SwitchClash']) await api.createNote(`RYB/${name}.md`, `---\ndue: 2026-12-02\n---\n${name}\n`);
       await ws.vault.refreshFiles();
     });
     const typeDue = async (name, day) => {
@@ -884,6 +884,33 @@ await withBrowser(async ({ send, run, press, chord, move, check }) => {
       const due = await saved(path, 'due', '2026-12-18'), left = await failures();
       check(own === '2026-12-18' && drawnOnce && typed.focused && typed.shows === '2026-12-19' && failed.length === 1 && kept === '2026-12-17' && due === '2026-12-18' && !left.length,
         `18 saved from a date cell gone back to at once, the 17th put back elsewhere, then 19 typed there: refused, the 17th kept; 18 typed over it is saved (first: ${own}, same field: ${drawnOnce}, typed: ${JSON.stringify(typed)}, failed: ${JSON.stringify(failed)}, on disk: ${kept}, then: ${due}, left failed: ${JSON.stringify(left)})`);
+    }
+    // Integration review int6: this window saves the 20th itself; elsewhere the 2nd is put back, and the table reads
+    // it (as the app does when its watcher tells it); 15 typed over that, still focused, when the 20th is saved
+    // elsewhere again. The window's own 20th is older than the row, so it doesn't excuse writing over this one.
+    {
+      const path = 'RYB/SwitchBack.md', date = cell('SwitchBack', 'due');
+      const put = (day) => run(async (path, day) => { const { api } = await import('/src/api.ts'); await api.writeNote(path, `---\ndue: 2026-12-${day}\n---\nSwitchBack\n`); }, path, day);
+      await typeDue('SwitchBack', '20');
+      await tap({ x: 900, y: 600 });
+      const own = await saved(path, 'due', '2026-12-20');
+      await sleep(500);
+      await put('02');
+      await run((path) => ws.vault.written(path), path);
+      for (let i = 0; i < 60 && (await state(date))?.shows !== '2026-12-02'; i++) await sleep(50);
+      const fresh = (await state(date))?.shows;
+      const typed = await typeDue('SwitchBack', '15');
+      await put('20');
+      const refused = await run(() => window.__rySwitch.barrier('ry-7'));
+      await run(() => window.__rySwitch.thaw('ry-7'));
+      const kept = await dueOf(path);
+      for (let i = 0; i < 60 && (await state(date))?.shows !== '2026-12-20'; i++) await sleep(50);
+      await typeDue('SwitchBack', '15');
+      const agreed = await run(() => window.__rySwitch.barrier('ry-8'));
+      await run(() => window.__rySwitch.thaw('ry-8'));
+      const due = await dueOf(path);
+      check(own === '2026-12-20' && fresh === '2026-12-02' && typed.focused && typed.shows === '2026-12-15' && refused.ok === false && refused.failed?.[0]?.startsWith('“due” in SwitchBack.md was changed elsewhere meanwhile') && kept === '2026-12-20' && agreed.ok === true && due === '2026-12-15',
+        `the 20th saved here, the 2nd put back elsewhere and shown, 15 typed over it, the 20th saved elsewhere again, then another window switches vaults: this window refuses, names the conflict and keeps the 20th; 15 typed over the 20th is saved (own: ${own}, then shown: ${fresh}, typed: ${JSON.stringify(typed)}, refused: ${JSON.stringify(refused)}, on disk: ${kept}, answer: ${JSON.stringify(agreed)}, saved: ${due})`);
     }
     // Then the window that starts it: 15 typed, its read failing, the note changed to the 20th by another program
     // meanwhile. The switch asks, in the app's own dialog; staying keeps the vault, and only giving the 15th up goes.
