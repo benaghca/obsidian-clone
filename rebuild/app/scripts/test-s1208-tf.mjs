@@ -479,6 +479,39 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
   });
 
   // ----- 5 -----
+  // Where the keyboard is, what a key typed there does, and whether the opening dock was scrolled sideways.
+  const keyboard = () => run((sel) => ({ search: document.activeElement === document.querySelector(sel), query: document.querySelector(sel).value, note: ws.view.state.doc.toString(), scrolled: document.querySelector('.mod-left-split').scrollLeft }), field);
+  const typedInSearch = async (label) => {
+    const from = await keyboard();
+    check(from.search && from.scrolled === 0, `${label}, the keyboard is in the search field (${JSON.stringify({ ...from, note: undefined })})`);
+    await type('q');
+    const to = await keyboard();
+    check(to.query.length === from.query.length + 1 && to.query.replace('q', '') === from.query.replace('q', '') && to.note === from.note, `and a key typed changes the query, not the note (${from.query} / ${to.query}, note ${to.note === from.note ? 'unchanged' : 'changed'})`);
+  };
+  const toggleLeft = async () => { await run(async () => (await import('/src/commands.ts')).commands.run('app:toggle-left-sidebar')); await sleep(400); };
+  const closed = () => run(() => document.querySelector('.is-left-sidebar-collapsed') !== null);
+  await part('a search from a closed sidebar', async () => {
+    await oneTab();
+    await open('TF/Keys.md', 'First line.\n\nA word about halyards, filed under #tfkeys here.\n');
+    await ask('halyards');
+    await toggleLeft();
+    await run(() => ws.view.focus());
+    check(await closed() && await run(() => ws.view.hasFocus), 'the sidebar is closed and the keyboard is in the note');
+    await press('F', 10); // Ctrl+Shift
+    check(!(await closed()), 'Ctrl+Shift+F opens it');
+    await typedInSearch('Ctrl+Shift+F with the sidebar closed');
+    await ask('halyards');
+    await toggleLeft();
+    await run(() => ws.view.focus());
+    const asked = await run(() => Number(sessionStorage.getItem('grove.searchRequest')));
+    await click('.cm-content .cm-tag');
+    await sleep(500);
+    const tag = await results();
+    check(!(await closed()) && (await keyboard()).query === 'tag:#tfkeys' && tag.files.some((f) => f.name === 'Keys'), `a click on a tag opens it with the tag's notes (${JSON.stringify(tag.files.map((f) => f.name))})`);
+    const now = await run(() => Number(sessionStorage.getItem('grove.searchRequest')));
+    check(now === asked + 1, `in one search, the last query not run again (${asked} / ${now})`);
+    await typedInSearch('and');
+  });
   await part('a restart', async () => {
     const reload = async () => {
       await run(() => { window.tfStale = true; });
@@ -517,6 +550,7 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await sleep(400);
     check(await until(async () => (await results()).files.length > 0), 'opened, it shows the results');
     check((await results()).count === before, `all of them (${(await results()).count} / ${before})`);
+    check(await run(() => ws.view.hasFocus), 'and the keyboard is still in the note');
 
     // Search asked for while the app starts, its file list slow (S1208 TE holds commands until then): the layout comes back
     // first, a closed sidebar too, and the search opens it.
@@ -532,8 +566,14 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await sleep(2500);
     await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
     const started = await run((sel) => ({ closed: document.querySelector('.is-left-sidebar-collapsed') !== null, query: document.querySelector(sel).value, tabs: ws.tabs.map((t) => t.path) }), field);
+    // The count is there before the rows are read: a row with the word, on screen.
+    check(await until(() => run((word) => [...document.querySelectorAll('.search-view .search-result-file-match')].some((el) => {
+      const r = el.getBoundingClientRect(), box = document.querySelector('.search-results').getBoundingClientRect();
+      return r.height > 0 && r.width > 0 && r.top >= box.top && r.bottom <= box.bottom && el.textContent.toLowerCase().includes(word);
+    }), word)), 'a result with the word can be seen');
     check(!started.closed && started.query === word && (await results()).count === before, `Ctrl+Shift+F pressed then opens the search with its results (${JSON.stringify(started)}, ${(await results()).count})`);
     check(JSON.stringify(started.tabs) === JSON.stringify(tabsBefore), `and the tabs are back (${JSON.stringify(tabsBefore)})`);
+    await typedInSearch('after such a start');
 
     // The place and zoom of a canvas and a drawing go with the tab, in the saved layout (the mock vault's files do not
     // outlive the page, so the tab is saved and loaded here).

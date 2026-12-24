@@ -64,7 +64,8 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
   }
   function select(name: LeftView) {
     show(name);
-    if (name === "search") views.search.querySelector("input")?.focus();
+    // A dock that has just begun to open is still narrow: showing the field would scroll it sideways.
+    if (name === "search") views.search.querySelector("input")?.focus({ preventScroll: true });
   }
   /** The search reads the notes only while it is on screen (also called when the dock opens or closes). */
   const sync = () => searchView.setActive(current === "search" && isOpen());
@@ -123,10 +124,10 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
       select("files");
       explorer.focusActive();
     },
-    /** Show the search view running this query. */
+    /** Show the search view running this query. `select` gives it the keyboard, when the dock is open. */
     searchFor(query: string) {
-      select("search");
       searchView.search(query);
+      show("search");
     },
     get sortOrder() {
       return explorer.sortOrder;

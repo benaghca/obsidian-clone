@@ -150,8 +150,10 @@ const menus = createMenus({
 ws.editorMenu = (view, at, pos, keyboard, image) => showMenu(image ? menus.image(view, image) : menus.editor(view, pos), at, { keyboard });
 
 const searchVault = (query: string) => {
+  // Read before the dock opens, so opening it doesn't read the last query; focused once it is open.
   sidebar.searchFor(query);
   docks.setCollapsed("left", false);
+  sidebar.select("search");
 };
 const panes = createPanes(ws, () => menus, { searchTag: (tag) => searchVault(`tag:${tag}`) });
 const sidebar = createSidebar(ws, bookmarks, () => menus, () => !docks.isCollapsed("left"));

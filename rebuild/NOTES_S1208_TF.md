@@ -66,11 +66,22 @@ Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (T
   vault nothing is restored or saved: the sidebar stays open, with TE's "Open a vault" at its foot.
 - **New check** in `test-s1208-tf.mjs`: Ctrl+Shift+F pressed while the file list is still loading, with the sidebar saved
   closed. The tabs come back, then the search opens with its query and results.
-- **Found, not from the merge and not changed:** Ctrl+Shift+F with the left sidebar closed opens the search but leaves the
-  keyboard in the note, so what is typed next goes into the note. It is the same on cf9a999f. `showLeft` in `appCommands.ts`
-  selects the view, which focuses the field, before it opens the dock, and a closed dock's contents can't take the focus.
-  `searchVault` in `main.ts` has the same order. Since this round a closed sidebar stays closed over a restart, so it can be
-  met there too. Opening the dock first should fix it.
+- Ctrl+Shift+F with the left sidebar closed left the keyboard in the note: fixed below.
+
+## Integration review int1
+
+- **Search from a closed sidebar takes the keyboard.** The field was focused before the dock opened, and nothing in a closed
+  dock can take the focus, so what was typed next went into the note. Main has the fault too, but its sidebar is always open
+  after a start; this round keeps it closed.
+  - `appCommands.ts`, `showLeft`: the dock opens first, then the view is selected.
+  - `main.ts`, `searchVault` (a click on a tag, "Search in folder"): the new query is read, the dock opens, then the field is
+    focused. In this order the last query isn't read again.
+  - `shell/sidebar.ts`: focusing the field doesn't scroll, as the dock is still narrow in that frame.
+  - Restoring the layout still leaves the keyboard in the note.
+- **Tests:** a real key is typed after Ctrl+Shift+F with the app up, after a tag click, and after Ctrl+Shift+F during a slow
+  start; the query changes and the note doesn't. The start's check also waits for a result that can be seen, as the count is
+  there before the rows. On `82ae0f9c` the 6 checks of this fail, with the note changed each time, and the other 87 pass.
+- **Not done:** "Copy search results" and its limit, as above.
 
 ## Regression tests
 
@@ -79,7 +90,7 @@ events. The rest are cases in existing unit files and the shared search fixture.
 
 | Test | On 9b959057 | Here |
 |---|---|---|
-| `test-s1208-tf.mjs` | 7 checks pass, 36 fail (several parts stop at their first missing feature) | 65 passed at `dcae6f96`; 77 pass now |
+| `test-s1208-tf.mjs` | 7 checks pass, 36 fail (several parts stop at their first missing feature) | 65 passed at `dcae6f96`, 77 at `ec1dc38c` (review r1, before main ab4e78d8); the count now is under Final checks |
 | `fixtures/parity/search.json`, comparisons (TypeScript) | 7 of the 8 new cases fail | all pass, in Rust too |
 | `canvas/document.test.ts`, text card to file | 1 fails | passes |
 | `tabs.test.ts`, places of canvases and drawings | 2 fail | pass |
@@ -106,9 +117,19 @@ The full run stopped in four older scripts because of this round. One was partly
 
 ## Final checks
 
+### Integration review int1
+
+Through the gate, on the final code: `tsc` clean; `vitest` 2430 of 2430; `test-s1208-tf` 93 of 93; `test-s1208-te` 91 of 91;
+`npm run audit:offline` passed. Also `test-s1208-tc` (63), `test-search-props-edge` (14) and `test-links-embeds-edge-browser`
+(49), for tags and search. No Rust changed after the merge, so `cargo test` was not run again.
+
+In the real app: Ctrl+Shift+F on a closed sidebar and two letters typed, then the same with one letter after a restart with it
+closed. All went into the search, and no note in the vault changed. The binary was the one built for review r1, without TE's
+Rust changes; the frontend was the final one.
+
 ### After merging main ab4e78d8
 
-Through the gate, on the merged tree: `tsc` clean; `vitest` 2430 of 2430; `test-s1208-tf` 81 of 81; `test-s1208-te` 91 of 91;
+Through the gate, on `82ae0f9c`: `tsc` clean; `vitest` 2430 of 2430; `test-s1208-tf` 81 of 81; `test-s1208-te` 91 of 91;
 `npm run audit:offline` passed; `cargo test --offline` 447 passed, 8 ignored. Also `test-s1208-tc` (63), `-tb` (92), `-si`
 (72) and `-sp` (85), for the sidebar, tabs and vault switching. The full suite was not run again on this tree.
 

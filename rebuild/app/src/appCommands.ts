@@ -119,9 +119,10 @@ export function registerAppCommands(parts: AppParts) {
     return link?.kind === "internal" ? link : null;
   };
 
+  // Opened first: nothing in a closed dock can take the keyboard, which Search does.
   const showLeft = (view: LeftView) => {
-    parts.left.select(view);
     parts.docks.setCollapsed("left", false);
+    parts.left.select(view);
   };
   const showRight = (view: RightView) => {
     parts.right.select(view);
