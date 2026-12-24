@@ -21,7 +21,8 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
   guides: (list: Guide[], radius: number) => void, openBoardMenu: (x: number, y: number) => void,
   openCreateMenu: (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) => void,
   edgeSelection: (ids: Set<string>) => void,
-  clipboard: { board: () => string; copy: (ids: Set<string>) => { text: string; forget(): void } | null; paste: () => void }) {
+  clipboard: { board: () => string; copy: (ids: Set<string>) => { text: string; forget(): void } | null; paste: () => void; clone: (ids: Set<string>, dx: number, dy: number) => void },
+  toFile: (node: CanvasNode) => void) {
   const selected = new Set<string>(selectedIds);
   const selectedEdges = new Set<string>();
   const cards = new Map([...world.querySelectorAll<HTMLElement>(".canvas-node")].map(card => [card.dataset.nodeId!, card]));
@@ -261,8 +262,13 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
       else if (!selected.has(node.id)) { selected.clear(); selectedEdges.clear(); selected.add(node.id); }
       selection();
       if (canvasReadOnly.has(el)) return;
-      const affected = side ? [node] : moving();
+      // Ctrl held at the press drags copies, as in Obsidian; so does Alt (on macOS Ctrl+click is the right button).
+      // The cards stay, and copies of their boxes move until the drop.
+      const cloning = !side && !e.shiftKey && (e.altKey || !isMac && e.ctrlKey);
+      const affected = side ? [node] : cloning ? moving().map(n => ({ ...n })) : moving();
       const before = affected.map(n => ({ ...n }));
+      let copies: HTMLElement[] = [];
+      let moved = { dx: 0, dy: 0 };
       const origin = before.find(n => n.id === node.id)!;
       const scale = new DOMMatrix(getComputedStyle(world).transform).a;
       // Alignment: the other cards' edges and centers, sorted once for the whole drag.
@@ -275,8 +281,20 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
       cancel = dragPointer(e, el, move => {
         let dx = (move.clientX - e.clientX) / scale, dy = (move.clientY - e.clientY) / scale;
         if (!suppress && Math.hypot(move.clientX - e.clientX, move.clientY - e.clientY) < 3) return;
+        if (cloning && !suppress) {
+          copies = before.map(n => {
+            const copy = cards.get(n.id)!.cloneNode(true) as HTMLElement;
+            copy.removeAttribute("data-node-id");
+            copy.classList.remove("is-selected");
+            copy.classList.add("is-copy");
+            copy.querySelectorAll(".canvas-node-resizer, .canvas-node-connection-point, iframe, audio, video").forEach(part => part.remove());
+            return copy;
+          });
+          world.append(...copies);
+          el.classList.add("is-copying-cards");
+        }
         // The moving cards are their own layers only while they move (canvas.css).
-        if (!suppress) world.classList.add("is-dragging-cards");
+        if (!suppress && !cloning) world.classList.add("is-dragging-cards");
         suppress = true;
         if (!side && move.shiftKey) { if (Math.abs(dx) >= Math.abs(dy)) dy = 0; else dx = 0; }
         const step = move.altKey || !settings.get("canvas.json").snapToGrid ? 1 : 20;
@@ -318,12 +336,24 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
             found.push(...guidesFor(box, "x", targets), ...guidesFor(box, "y", targets));
           }
           for (const [i, n] of affected.entries()) { n.x = before[i].x + dx; n.y = before[i].y + dy; }
+          moved = { dx, dy };
         }
         show(found);
+        if (cloning) {
+          for (const [i, copy] of copies.entries()) Object.assign(copy.style, { left: `${affected[i].x}px`, top: `${affected[i].y}px` });
+          return;
+        }
         // The selection is the same while it moves: only reposition its menu.
         paint(affected); menu.place();
       }, cancelled => {
         show([]); world.classList.remove("is-dragging-cards");
+        if (cloning) {
+          cancel = undefined;
+          for (const copy of copies) copy.remove();
+          el.classList.remove("is-copying-cards");
+          if (!cancelled && (moved.dx || moved.dy)) clipboard.clone(new Set(before.map(n => n.id)), moved.dx, moved.dy);
+          if (cancelled || suppress) return;
+        }
         if (!cancelled && !suppress && removeOnClick) { selected.delete(node.id); selection(); }
         // A click (no drag) on a label over a resize handle selects the label's edge.
         if (!cancelled && !suppress && control && edge) { selected.clear(); selectedEdges.clear(); selectedEdges.add(edge.id); selection(); }
@@ -420,6 +450,7 @@ export function canvasEditing(el: HTMLElement, world: HTMLElement, nodes: Canvas
       { title: "Zoom to selection", icon: "scan-search", action: menu.zoom },
       !node && writable && selected.size > 0 && { title: "Create group", icon: "group", action: createGroup },
       editable && writable && { title: node.type === "group" ? "Edit label" : "Edit", icon: "square-pen", action: () => edit(node, selection) },
+      node?.type === "text" && writable && selected.size === 1 && { title: "Convert to file...", icon: "file-plus", action: () => toFile(node) },
       SEPARATOR, writable && { title: node ? "Remove" : "Delete", icon: "trash-2", action: removeSelected },
     ], { x: e.clientX, y: e.clientY }, { className: "canvas-context-menu" });
     context = document.querySelector(".canvas-context-menu");

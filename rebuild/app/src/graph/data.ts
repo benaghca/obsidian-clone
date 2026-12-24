@@ -17,7 +17,7 @@ export interface GraphNode {
   id: string;
   label: string;
   kind: NodeKind;
-  /** The file it stands for (notes and attachments). */
+  /** The file it stands for (notes, canvases, bases and attachments). */
   path?: string;
   /** Links in and out in the graph as drawn; bigger nodes have more. */
   weight: number;
@@ -37,24 +37,29 @@ export interface GraphModel {
   index: Map<string, number>;
 }
 
-/** Notes and attachments for the graph. A `.MD` file is a note. Excluded files are left out. */
+/**
+ * Notes and attachments for the graph. A `.MD` file is a note. A canvas and a base count as notes, as in
+ * Obsidian 1.14.4 (observed): drawn with Attachments off, in a note's colour. Excluded files are left out.
+ */
 export function graphFileLists(files: readonly { is_dir: boolean; path: string }[], excluded: (path: string) => boolean): { notes: string[]; attachments: string[] } {
   const notes: string[] = [];
   const attachments: string[] = [];
   for (const f of files) {
     if (f.is_dir || excluded(f.path)) continue;
-    if (isNoteFile(f.path)) notes.push(f.path);
+    if (isNoteFile(f.path) || /\.(canvas|base)$/i.test(f.path)) notes.push(f.path);
     else attachments.push(f.path);
   }
   return { notes, attachments };
 }
 
 interface GraphSource {
-  /** Every note path in the vault (excluded files already left out). */
+  /** Every note, canvas and base path in the vault (excluded files already left out). */
   notes: readonly string[];
   /** Every other file (attachments), excluded files already left out. */
   attachments: readonly string[];
   links: LinkIndex;
+  /** A canvas's links, which the index doesn't have (boards.ts). */
+  boards?: (path: string) => LinkEntry | undefined;
   /** Tags per note (only needed when tags are shown). */
   tags?: ReadonlyMap<string, readonly string[]>;
 }
@@ -268,7 +273,7 @@ export function* buildGraphSteps(src: GraphSource, opts: GraphOptions): Generato
     if (node.kind !== "note") continue;
     const path = node.path!;
     // One note's entry, without building the whole maps (review 2).
-    const entry = linkEntryOf(src.links, path);
+    const entry = src.boards?.(path) ?? linkEntryOf(src.links, path);
     for (const list of [entry.outgoing, entry.markdown]) {
       for (const target of list ?? []) {
         const to = index.get(target);

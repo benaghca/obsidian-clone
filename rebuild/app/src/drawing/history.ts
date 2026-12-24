@@ -24,6 +24,8 @@ export interface Step {
   selectionAfter: string[];
   /** Image files the step brought in (a pasted picture). */
   files?: AddedFiles;
+  /** The step changed the stacking order. */
+  order?: true;
 }
 
 const LIMIT = 200;
@@ -38,6 +40,7 @@ export class Transaction {
   private readonly dirtyBefore: boolean;
   private done = false;
   private files: AddedFiles | null = null;
+  private order = false;
 
   constructor(private readonly history: DrawingHistory, readonly scene: Scene, selection: readonly string[], private readonly stamp: Stamp) {
     this.lengthBefore = lengthOf(scene);
@@ -107,6 +110,23 @@ export class Transaction {
   /** Bring in the image files added elements use, those the drawing doesn't have yet. Once per transaction. */
   addFiles(files: Record<string, JsonObject>) { this.files ??= addFiles(this.scene, files); }
 
+  /** Put the drawing's elements in another order: `next` is `scene.elements`, rearranged. */
+  reorder(next: readonly DrawingElement[]) {
+    const places = this.scene.elements.map((e) => e.slot);
+    const records = next.map((e) => cloneRecord(recordAt(this.scene, e.slot)!));
+    const moved = new Map<number, JsonObject>();
+    next.forEach((e, i) => {
+      const slot = places[i];
+      if (e.slot === slot) return;
+      if (!this.before.has(slot)) this.before.set(slot, cloneRecord(recordAt(this.scene, slot)!));
+      moved.set(slot, records[i]);
+      this.slots.set(e.id, slot);
+    });
+    restoreRecords(this.scene, moved, lengthOf(this.scene));
+    this.scene.dirty = true;
+    this.order = true;
+  }
+
   /** Ids this transaction changed or added. */
   ids(): string[] { return [...this.slots.keys()]; }
 
@@ -123,9 +143,9 @@ export class Transaction {
     }
     const length = lengthOf(this.scene);
     const after = new Map<number, JsonObject>();
-    for (const slot of this.slots.values()) {
+    for (const slot of [...this.slots.values(), ...this.before.keys()]) {
       const raw = recordAt(this.scene, slot);
-      if (raw) after.set(slot, cloneRecord(raw));
+      if (raw && !after.has(slot)) after.set(slot, cloneRecord(raw));
     }
     for (let slot = this.lengthBefore; slot < length; slot++) {
       const raw = recordAt(this.scene, slot);
@@ -138,7 +158,7 @@ export class Transaction {
       this.scene.dirty = this.dirtyBefore;
       return false;
     }
-    this.history.push({ before: this.before, after, lengthBefore: this.lengthBefore, lengthAfter: length, selectionBefore: this.selectionBefore, selectionAfter: [...selection], ...(this.files && { files: this.files }) });
+    this.history.push({ before: this.before, after, lengthBefore: this.lengthBefore, lengthAfter: length, selectionBefore: this.selectionBefore, selectionAfter: [...selection], ...(this.files && { files: this.files }), ...(this.order && { order: true as const }) });
     return true;
   }
 

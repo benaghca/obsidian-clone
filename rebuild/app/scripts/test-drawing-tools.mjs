@@ -87,7 +87,7 @@ await withBrowser(async ({ run, send, press, chord, key, move, click, double, ch
   check(await run(() => ['arrow', 'line', 'freedraw', 'text', 'eraser'].every(t => !!document.querySelector(`.drawing-toolbar [data-tool="${t}"]`))), 'The toolbar has arrow, line, pen, text and eraser');
 
   // ----- arrows bind to the shapes they start and end in -----
-  await click(await at(700, 300));
+  await click(await at(600, 300));
   await press('a');
   check(await tool() === 'arrow', 'A picks the arrow tool');
   check(await run(() => !document.querySelector('.drawing-style [aria-label="End arrow"]').closest('.drawing-style-section').hidden), 'The panel shows arrowheads for the arrow tool');

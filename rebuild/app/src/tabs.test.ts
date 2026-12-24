@@ -1,5 +1,6 @@
 import { EditorSelection } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { canvasViewports, drawingViewports } from "./canvas/viewports";
 import { loadTab, saveTab } from "./savedLayout";
 import { adoptLinks, behindLink, linkedWith, linkTabs, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, tabTitle, unlinkTab, viewEntry, whereFromEvent } from "./tabs";
 
@@ -153,5 +154,22 @@ describe("tabs", () => {
     unlinkTab(c, all);
     unlinkTab(a, all);
     expect(all.map((t) => t.link)).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
+describe("a canvas's or drawing's place in the saved layout (S1208 TF)", () => {
+  it("goes with the tab, for the file it was seen in", () => {
+    const tab: Tab = { ...blank(), type: "canvas", viewFile: "Board.canvas" };
+    canvasViewports.set(tab, { path: "Board.canvas", cx: 10, cy: -4.5, scale: 0.5 });
+    const saved = JSON.parse(JSON.stringify(saveTab(tab)));
+    expect(saved.camera).toEqual([10, -4.5, 0.5]);
+    expect(canvasViewports.get(loadTab(saved, blank, isNote)!)).toEqual({ path: "Board.canvas", cx: 10, cy: -4.5, scale: 0.5 });
+    canvasViewports.set(tab, { path: "Other.canvas", cx: 1, cy: 1, scale: 1 });
+    expect(saveTab(tab)).not.toHaveProperty("camera");
+  });
+  it("is left out when it can't be used", () => {
+    for (const camera of [[1, 2], [1, 2, 0], [1, null, 1], "x", undefined]) {
+      expect(drawingViewports.get(loadTab({ path: null, type: "drawing", file: "D.excalidraw", mode: "live", pinned: false, back: [], forward: [], camera } as never, blank, isNote)!)).toBeUndefined();
+    }
   });
 });
