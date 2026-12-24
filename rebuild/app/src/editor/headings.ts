@@ -25,14 +25,19 @@ export interface NoteHeading {
   /** Its text as links write it. */
   label: string;
   level: number;
-  /** Start of its line. */
+  /** Start of its line, and of the last line of its text, which an underlined one may have more of. */
   from: number;
+  last: number;
 }
 
 /** The headings links reach: `#` lines and underlined ones; not a line of code, nor the properties (the lines before `body`), whose closing --- is an underline to the parser. */
 export const noteHeadings = (tree: Tree, doc: Text, body = 0): NoteHeading[] =>
   headingsFromTree(tree, doc).filter((h) => h.from >= body)
-    .map(({ source, underlined, level, from }) => ({ label: underlined ? withoutId(source) : headingLabel(source), level, from: doc.lineAt(from).from }));
+    .map(({ source, underlined, level, from, last }) => ({ label: underlined ? withoutId(source) : headingLabel(source), level, from: doc.lineAt(from).from, last: doc.lineAt(last).from }));
+
+/** Whether a "^id" found in the line that starts at `from` is a heading's own text: all there is of it, or not at its end. "Title ^id" has an id, "^id" underlined is a title. */
+export const isHeadingText = (headings: readonly NoteHeading[], from: number, id: string) =>
+  headings.some((h) => from >= h.from && (from < h.last || (from === h.last && h.label.toLowerCase() === id.toLowerCase())));
 
 /** Those of a note in an editor, down to `to`. */
 export const headingsIn = (state: EditorState, to = state.doc.length) =>
@@ -56,21 +61,24 @@ export function findHeading(headings: readonly NoteHeading[], target: string): N
   return find(plainTarget, lastPart(target));
 }
 
-/** The #target that leads back to this heading, as Obsidian writes it if that does; null when each one leads somewhere else in the note. */
-export const targetOf = (state: EditorState, { label, from }: NoteHeading) =>
-  [plainTarget(label), headingTarget(label)].find((target) => target && headingPos(state, target) === from) ?? null;
+/** The #target that leads back to this heading, as Obsidian writes it if that does; null when each one leads somewhere else in the note, or names a block. */
+export function targetOf(state: EditorState, { label, from }: NoteHeading): string | null {
+  const headings = headingsIn(state);
+  return [plainTarget(label), headingTarget(label)].find((target) => !isBlockTarget(target) && findHeading(headings, target)?.from === from) ?? null;
+}
 
 /**
  * Start of the line a link's "#..." names: a heading's (`findHeading`), or for
  * "^id" that of the block carrying an inline or standalone ID.
- * Ids inside a code fence are not ids. A standalone id on line 1 resolves
+ * Ids inside a code fence are not ids, nor is a heading's text, which is
+ * gone to when no block has the id. A standalone id on line 1 resolves
  * there; blank lines above an id are skipped, and with no block above it
  * the id does not resolve.
  */
 export function headingPos(state: EditorState, target: string): number | null {
-  if (isBlockTarget(target)) return blockPos(state.doc, lastPart(target).toLowerCase());
-  const heading = findHeading(headingsIn(state), target), id = looseBlock(target);
-  return heading ? heading.from : id ? blockPos(state.doc, id.toLowerCase()) : null;
+  const headings = headingsIn(state), id = looseBlock(target)?.toLowerCase();
+  const heading = () => findHeading(headings, target)?.from ?? null, block = () => (id ? blockPos(state.doc, id, headings) : null);
+  return isBlockTarget(target) ? block() ?? heading() : heading() ?? block();
 }
 
 /**
@@ -99,7 +107,7 @@ export function codeFenceMask(lines: readonly string[]): { inside: boolean[]; st
 }
 
 /** Offset of the block named by a lowercased "^id". */
-function blockPos(doc: Text, want: string): number | null {
+function blockPos(doc: Text, want: string, headings: readonly NoteHeading[]): number | null {
   const mark = ` ${want}`;
   const lines: string[] = [];
   const from: number[] = [];
@@ -112,9 +120,9 @@ function blockPos(doc: Text, want: string): number | null {
   const fenced = codeFenceMask(lines);
   for (let i = 0; i < lines.length; i++) {
     if (fenced.inside[i]) continue;
-    const text = lines[i];
-    if (text.trimEnd().toLowerCase().endsWith(mark)) return from[i];
-    if (text.trim().toLowerCase() !== want) continue;
+    const text = lines[i], inline = text.trimEnd().toLowerCase().endsWith(mark);
+    if (!(inline || text.trim().toLowerCase() === want) || isHeadingText(headings, from[i], want)) continue;
+    if (inline) return from[i];
     let top = i - 1;
     while (top >= 0 && !lines[top].trim()) top--;
     if (top < 0) return i === 0 ? from[i] : null;

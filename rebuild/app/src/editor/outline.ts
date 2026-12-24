@@ -13,9 +13,10 @@ export interface Heading {
   from: number;
 }
 
-/** `source`: its markdown on one line, without the underline when it has one (`underlined`). */
-export function headingsFromTree(tree: Tree, doc: Text): (Heading & { source: string; underlined: boolean })[] {
-  const out: (Heading & { source: string; underlined: boolean })[] = [];
+type SourceHeading = Heading & { source: string; underlined: boolean; last: number };
+/** `source`: its markdown on one line, without the underline when it has one (`underlined`). `last`: a position in the last line of that. */
+export function headingsFromTree(tree: Tree, doc: Text): SourceHeading[] {
+  const out: SourceHeading[] = [];
   const cursor = tree.cursor();
   if (!cursor.firstChild()) return out;
   do {
@@ -24,7 +25,8 @@ export function headingsFromTree(tree: Tree, doc: Text): (Heading & { source: st
       const node = cursor.node, underlined = name[0] === "S", underline = underlined && node.getChild("HeaderMark");
       const source = doc.sliceString(node.from, underline ? underline.from : node.to).replace(/\s+/g, " ").trim();
       const text = plainText(underlined ? source : source.replace(/^#{1,6} */, "").replace(/ +#+$/, ""));
-      out.push({ level: Number(name.slice(-1)), text, source, underlined, from: node.from });
+      const last = underline ? doc.lineAt(underline.from).from - 1 : node.from;
+      out.push({ level: Number(name.slice(-1)), text, source, underlined, last, from: node.from });
     }
   } while (cursor.nextSibling());
   return out;

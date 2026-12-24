@@ -67,6 +67,9 @@ test.each([
   ["beginning with a ^", "Intro.\n\n^start pattern\n---\n\n## ^two\n\n^my_id\n---\n", [[3, "start pattern"], [6, "two"], [8, "my_id"]]],
   ["beginning with a ^, beside the same without", "^start pattern\n---\n\n## start pattern\n", [[1, "^start pattern"], [4, "start pattern"]]],
   ["that reads as a block's id, beside the same without", "Intro.\n\n^abc\n---\n\n## abc\n", [[3, null], [6, "abc"]]],
+  ["the same on the first line, with a block of that id", "^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^abc\n", [[1, null], [6, "abc"]]],
+  ["the same after #s", "## ^abc\n\n## abc\n", [[1, null], [3, "abc"]]],
+  ["on the first line, that reads as an id no other heading has", "^abc\n---\n\nReal block. ^abc\n", [[1, "abc"]]],
 ] as [string, string, [number, string | null][]][])("a heading's target leads back to it: %s", (_, text, want) => {
   const state = stateOf(text), headings = headingsIn(state);
   expect(headings.map((h) => [state.doc.lineAt(h.from).number, targetOf(state, h)])).toEqual(want);
@@ -91,4 +94,21 @@ test("only an id is a block's: a heading may start with a ^", () => {
   expect(headingPos(state, "^abc")).toBe(doc.line(6).from);
   expect(headingPos(state, "^my_id")).toBe(doc.line(8).from);
   expect(headingPos(state, "^nope at all")).toBeNull();
+});
+
+test.each([
+  ["a heading on the first line", "^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^abc\n", 8],
+  ["a heading further down", "Intro.\n\n^abc\n---\n\nReal block. ^abc\n", 6],
+  ["a # heading", "## ^abc\n\nReal block. ^abc\n", 3],
+  ["the first line of a heading of two", "^abc\nmore\n---\n\nReal block. ^abc\n", 5],
+  ["the end of a line in a heading of two", "One ^abc\ntwo\n===\n\nReal block. ^abc\n", 5],
+  ["a heading, before an id on a line of its own", "^abc\n---\n\nReal block.\n\n^abc\n", 4],
+])("a block's id is not looked for in a heading's text: %s", (_, text, line) => {
+  const state = stateOf(text);
+  expect(state.doc.lineAt(headingPos(state, "^abc")!).number).toBe(line);
+});
+
+test("the id at the end of a heading is its own, and one on the first line is an id", () => {
+  for (const text of ["## Title ^abc\n", "Title ^abc\n---\n", "Title\n^abc\n---\n", "Title ^abc\n\nLater. ^abc\n", "^abc\n\nLater. ^abc\n", "^abc\n---\n"]) expect(headingPos(stateOf(text), "^abc")).toBe(0);
+  expect(headingPos(stateOf("Intro.\n\n## Title ^my_id\n"), "^my_id")).toBe(8);
 });

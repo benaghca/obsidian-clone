@@ -91,6 +91,16 @@ test("an embed shows the section a link jumps to", () => {
   expect(embedSection(caret, "^nope at all")).toBeNull();
 });
 
+test("an embedded block is not looked for in a heading's text", () => {
+  expect(embedSection("^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^abc\n", "^abc")).toEqual({ text: "Real block.", line: 7 });
+  expect(embedSection("## ^abc\n\nReal block.\n\n^abc\n", "^abc")).toEqual({ text: "Real block.", line: 2 });
+  expect(embedSection("^abc\nmore\n---\n\nReal block. ^abc", "^abc")).toEqual({ text: "Real block.", line: 4 });
+  expect(embedSection("## Title ^abc\n\nLater. ^abc", "^abc")?.text).toBe("## Title");
+  expect(embedSection("Title\n^abc\n---\n", "^abc")?.text).toBe("Title");
+  // No block has it: the heading that reads so.
+  expect(embedSection("^abc\n---\nbody\n", "^abc")).toEqual({ text: "^abc\n---\nbody", line: 0 });
+});
+
 test("a standalone block id on line 1 resolves, and blank lines attach to the block above", () => {
   expect(embedSection("^abc\n\npara\n", "^abc")).toEqual({ text: "", line: 0 });
   expect(embedPart("---\ntags: [a]\n---\n^abc\n", "^abc")).toEqual({ text: "", line: 3 });

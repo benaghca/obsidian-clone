@@ -416,3 +416,27 @@ All through gheavy.
 
 ## Net change with int2
 App source without tests, against 509c83bd: +91 −62 over 5 files.
+
+# Integration review int3 fixes (`FIX_TG_int3.md`, `REVIEW_TG_int3.md`)
+
+The finding held up and is fixed. No Rust file changed. int2's notes said that a heading that reads as an id always has a target of its own; it doesn't when another heading has the text without the `^`.
+
+- **Saving** (`targetOf`): a target was taken when it led to the heading's place, also by way of a block's id. Now it has to be found among the headings, and one that names a block is never saved.
+  In the review's note (`^abc` underlined on line 1, `## abc` below) the bookmark is refused, with the notice.
+- **Finding a block** (`isHeadingText`, for jumps in `blockPos` and embeds in `blockPart`): a heading's own text is not an id, so `[[Note#^abc]]` and its embed reach `Real block. ^abc` below such a heading.
+  The same for `## ^abc`, and for a `^abc` in a heading of several lines anywhere but at its end.
+- **As before:** the id at the end of a heading (`Title ^abc`, or on the last of its lines) is the heading's, and one alone on line 1, not underlined, is an id. When no block has the id, the link goes to the heading that reads so.
+- **Embeds keep the last note's headings**, so many parts of one note on a board are not each a parse. `embed_section` in `test-links-embeds-edge` has a median of 0.1 ms for the same note again (2.0 before); the first is still a parse.
+
+## Tests of int3
+All through gheavy.
+- **`test-s1208-tg`, part 13**, 3 more checks: the review's note: the refusal and its notice, the link to the block, the embed of it. **On 97b29469's source** all 3 fail; it saved `#^abc`.
+- **Unit tests:** `headings.test.ts` has 3 more notes for the saved targets, 6 for blocks beside such headings, and one test of the ids that stay ids; `blocks.test.ts` has the same for embeds. On 97b29469's source 9 fail;
+  the two that pass there are guards.
+- `tsc`: pass. `vitest`: 2531 of 2531. `test-s1208-tg`: 112 checks pass. `test-s1208-tf`: 103. `audit:offline`: pass.
+- Also run: `test-s1208-te` (91), `test-links-embeds-edge` (144) and `-browser` (49), `test-link-subpaths` (47), `test-link-display` (29), `test-nested-hover` (34), `test-canvas-hover` (34), `test-canvas-cards` (48),
+  `test-canvas-drops` (65), `test-canvas-lazy` (18), `test-reading` (61), `test-reading-blocks` (64), `test-s1208-sl` (31), `-sr` (25), `-sw` (27), `-sz` (67), `test-r27c` (22), `test-startup-chunk`: pass.
+- **Not run:** the rest of the `npm test` list, the real app, and `cargo test`, as no Rust file changed.
+
+## Net change with int3
+App source without tests, against 97b29469: +73 −58 over 3 files.

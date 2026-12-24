@@ -19,6 +19,7 @@
 // another view; and the Bookmarks view, a bookmarked search and "Bookmark current search" with TF's saved sidebar.
 // After integration review int1: "Bookmark heading under cursor" and a click on what it made end at the same heading.
 // After int2: headings alike but for a #, those that begin with a ^, and links, embeds and block ids beside them.
+// After int3: a heading on the first line that reads as a block id, and the block that has it.
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -582,13 +583,25 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
       await run((target) => ws.openLink(target), `Head ids#${id}`); await sleep(300);
       check(await lineAt() === `TG/Head ids.md ${line}`, `a block's id still goes to its block (${id}: ${await lineAt()})`);
     }
-    // Two of the same text: no target tells the second from the first.
-    await note('TG/Head twice.md', '## Tasks\n\nOne.\n\n## Tasks\n\nHERE\n');
-    const kept = await run(() => JSON.stringify(settings.bookmarks));
-    await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); grove.run('bookmarks:bookmark-current-heading'); });
-    await sleep(150);
-    const said = await run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent).join(' '));
-    check(await run(() => JSON.stringify(settings.bookmarks)) === kept && said.includes('“Tasks” was not bookmarked'), `the second of two headings with one text is not bookmarked, and that is said (${JSON.stringify(said)})`);
+    // No target tells these from another heading, or from a block.
+    for (const [what, name, text, label] of [
+      ['the second of two headings with one text', 'Head twice', '## Tasks\n\nOne.\n\n## Tasks\n\nHERE\n', 'Tasks'],
+      ['a heading on the first line that reads as a block id, with another of the name', 'Head first', '^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^abc\n', '^abc'],
+    ]) {
+      await note(`TG/${name}.md`, text);
+      const kept = await run(() => JSON.stringify(settings.bookmarks));
+      await run((at) => { document.querySelectorAll('.notice').forEach((n) => n.click()); ws.view.dispatch({ selection: { anchor: at } }); grove.run('bookmarks:bookmark-current-heading'); }, text.indexOf('HERE'));
+      await sleep(150);
+      const said = await run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent).join(' '));
+      check(await run(() => JSON.stringify(settings.bookmarks)) === kept && said.includes(`“${label}” was not bookmarked`), `${what} is not bookmarked, and that is said (${JSON.stringify([(await rows()).at(-1), said])})`);
+    }
+    // And the block of that id is still reached past the heading.
+    await run((target) => ws.openLink(target), 'Head first#^abc'); await sleep(300);
+    check(await lineAt() === 'TG/Head first.md 8', `[[Head first#^abc]] goes to the block, not the heading (${await lineAt()})`);
+    await note('TG/To Head first.md', 'First line.\n\n![[Head first#^abc]]\n');
+    const block = () => run(() => document.querySelector('.cm-content .markdown-embed-content')?.textContent ?? '');
+    await until(async () => (await block()).includes('Real block.'));
+    check(await block() === 'Real block.', `and its embed shows the block (${JSON.stringify(await block())})`);
     // The line that ends the properties underlines the one above it, but that is no heading.
     await note('TG/Head props.md', '---\ntitle: x\n---\n\nHERE\n');
     const before = (await rows()).length;

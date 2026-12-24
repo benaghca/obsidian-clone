@@ -27,7 +27,7 @@ import { createPdfFrame, showPdf } from "../pdfFrame";
 import { pdfAt, pdfPlace } from "../pdfPlace";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
-import { codeFenceMask, findHeading, isBlockTarget, looseBlock, noteHeadings } from "./headings";
+import { codeFenceMask, findHeading, isBlockTarget, isHeadingText, looseBlock, type NoteHeading, noteHeadings } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
 import { calloutHeader, calloutParts } from "./calloutText";
@@ -67,49 +67,54 @@ export interface NotePart {
  * is the paragraph ending in " ^id", without the id. A standalone id is the
  * block above it; blank lines in between are skipped, and a code fence is
  * the whole fence. Ids inside a code fence are not ids. A standalone id on
- * the first line is an empty block at line 0. Null if there is no such
- * heading or block.
+ * the first line is an empty block at line 0. A heading's own text is no id
+ * (`isHeadingText`). Null if there is no such heading or block.
  */
 export function embedSection(text: string, sub: string): NotePart | null {
-  const lines = text.split("\n");
-  if (!isBlockTarget(sub)) {
-    const doc = Text.of(lines), headings = noteHeadings(markdownSyntax.language.parser.parse(text), doc);
-    const heading = findHeading(headings, sub);
-    if (heading) {
-      const end = headings.find((h) => h.from > heading.from && h.level <= heading.level)?.from;
-      const line = doc.lineAt(heading.from).number - 1;
-      return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
-    }
+  const lines = text.split("\n"), doc = Text.of(lines), headings = headingsOf(text, doc);
+  const heading = () => headingPart(lines, doc, headings, sub);
+  const block = () => blockPart(lines, doc, headings, looseBlock(sub));
+  return isBlockTarget(sub) ? block() ?? heading() : heading() ?? block();
+}
+
+let parsedLast: { text: string; headings: NoteHeading[] } | null = null;
+/** A note's headings, kept for the next embed of it: a board can show many parts of one note. */
+function headingsOf(text: string, doc: Text): NoteHeading[] {
+  if (parsedLast?.text !== text) parsedLast = { text, headings: noteHeadings(markdownSyntax.language.parser.parse(text), doc) };
+  return parsedLast!.headings;
+}
+
+function headingPart(lines: string[], doc: Text, headings: NoteHeading[], sub: string): NotePart | null {
+  const heading = findHeading(headings, sub);
+  if (!heading) return null;
+  const end = headings.find((h) => h.from > heading.from && h.level <= heading.level)?.from;
+  const line = doc.lineAt(heading.from).number - 1;
+  return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
+}
+
+function blockPart(lines: string[], doc: Text, headings: NoteHeading[], id: string | undefined): NotePart | null {
+  if (!id) return null;
+  const mark = ` ${id}`;
+  const fenced = codeFenceMask(lines);
+  const at = lines.findIndex((text, i) => !fenced.inside[i] && (text.trimEnd().endsWith(mark) || text.trim() === id) && !isHeadingText(headings, doc.line(i + 1).from, id));
+  if (at < 0) return null;
+  const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
+  let a = at;
+  let b = at;
+  if (lines[at].trim() === id) {
+    b--;
+    while (b >= 0 && !lines[b].trim()) b--;
+    // Line 1 has no block above it, but the id is still there.
+    if (b < 0) return at === 0 ? { text: "", line: 0 } : null;
+    a = b;
+    if (fenced.inside[a]) a = fenced.start[a];
+    else while (a > 0 && inPara(a - 1)) a--;
+  } else {
+    while (a > 0 && inPara(a - 1)) a--;
+    while (b + 1 < lines.length && inPara(b + 1)) b++;
+    lines[at] = lines[at].trimEnd().slice(0, -mark.length);
   }
-  sub = looseBlock(sub) ?? "";
-  if (sub) {
-    const mark = ` ^${sub.slice(1)}`;
-    const fenced = codeFenceMask(lines);
-    let at = -1;
-    for (let i = 0; i < lines.length; i++) {
-      if (fenced.inside[i]) continue;
-      if (lines[i].trimEnd().endsWith(mark) || lines[i].trim() === sub) { at = i; break; }
-    }
-    if (at < 0) return null;
-    const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
-    let a = at;
-    let b = at;
-    if (lines[at].trim() === sub) {
-      b--;
-      while (b >= 0 && !lines[b].trim()) b--;
-      // Line 1 has no block above it, but the id is still there.
-      if (b < 0) return at === 0 ? { text: "", line: 0 } : null;
-      a = b;
-      if (fenced.inside[a]) a = fenced.start[a];
-      else while (a > 0 && inPara(a - 1)) a--;
-    } else {
-      while (a > 0 && inPara(a - 1)) a--;
-      while (b + 1 < lines.length && inPara(b + 1)) b++;
-      lines[at] = lines[at].trimEnd().slice(0, -mark.length);
-    }
-    return { text: lines.slice(a, b + 1).join("\n"), line: a };
-  }
-  return null;
+  return { text: lines.slice(a, b + 1).join("\n"), line: a };
 }
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */
