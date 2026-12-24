@@ -145,6 +145,8 @@ struct Window {
     named: Vec<u64>,
     grants: Vec<Grant>,
     presses: Vec<Press>,
+    /// When the user last pressed a key or a mouse button in it ([`OutsideFiles::acted`]).
+    acted: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -259,6 +261,18 @@ impl OutsideFiles {
         let (tx, copied) = channel();
         push(&mut self.lock().windows.entry(window.into()).or_default().presses, Press { at: Instant::now(), copied });
         tx
+    }
+
+    /// The user pressed a key or a mouse button in the window.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Watched on Linux only.
+    pub fn acted(&self, window: &str) {
+        self.lock().windows.entry(window.into()).or_default().acted = Some(Instant::now());
+    }
+
+    /// Whether the user did so just now, which is good for one read of the clipboard's text: a
+    /// menu's Paste, or the key for a plain paste.
+    pub fn take_act(&self, window: &str) -> bool {
+        self.lock().windows.get_mut(window).and_then(|w| w.acted.take()).is_some_and(|at| at.elapsed() < PRESS_LASTS)
     }
 
     /// The newest paste key pressed in the window just now, and the number of its paste. Each
@@ -398,6 +412,22 @@ mod tests {
         let list = "# copied\r\nfile:///tmp/My%20shot.png\r\nhttps://example.org/a.png\r\nfile://elsewhere/x.png\r\nfile:///tmp/%FF.png\r\nfile:///tmp/r%C3%A9sum%C3%A9.pdf\r\n";
         assert_eq!(files_in(list), [PathBuf::from("/tmp/My shot.png"), PathBuf::from("/tmp/résumé.pdf")]);
         assert!(files_in("plain text\n/tmp/a.png").is_empty());
+    }
+
+    /// S1208 TJ: script cannot read the clipboard by itself, nor twice for one press.
+    #[test]
+    fn the_clipboard_text_needs_a_press_in_that_window_each_time() {
+        let outside = OutsideFiles::default();
+        assert!(!outside.take_act("main"));
+        outside.acted("main");
+        assert!(!outside.take_act("note-1"));
+        assert!(outside.take_act("main"));
+        assert!(!outside.take_act("main"));
+        outside.lock().windows.get_mut("main").unwrap().acted = Instant::now().checked_sub(PRESS_LASTS);
+        assert!(!outside.take_act("main"));
+        outside.acted("main");
+        outside.forget("main");
+        assert!(!outside.take_act("main"));
     }
 
     const NOT_HANDED: &str = "it was not pasted or dropped here";

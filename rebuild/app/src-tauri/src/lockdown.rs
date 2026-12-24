@@ -293,14 +293,15 @@ pub fn create_main_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Err
 }
 
 /// A note's own window: the main window's settings and guards, on the app's own page with the
-/// note in its query. `note` must already be percent-encoded, so it can't add to the URL.
-pub fn create_note_window(app: &AppHandle, note: &str) -> Result<(), String> {
-    if !is_encoded(note) {
+/// note in its query, and the page's own name for the window (`noteWindows.ts`). Both must
+/// already be percent-encoded, so they can't add to the URL.
+pub fn create_note_window(app: &AppHandle, note: &str, id: &str) -> Result<(), String> {
+    if !is_encoded(note) || !is_encoded(id) {
         return Err("expected a percent-encoded note path".into());
     }
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let label = format!("{NOTE_WINDOW}{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let url = WebviewUrl::App(format!("index.html?note={note}").into());
+    let url = WebviewUrl::App(format!("index.html?note={note}&window={id}").into());
     build_window(app, &label, Some(url)).map_err(|e| e.to_string())
 }
 
@@ -413,14 +414,26 @@ fn build_window(
 /// At each paste key the user presses in the window, before the page hears of it, ask the
 /// clipboard's present owner for its file list: the files the page may have for that paste (S1208
 /// TE, `outside`). The request goes out here, so a later copy cannot change what it answers.
-/// Script cannot press a key.
+/// Script cannot press a key. Any key or mouse button is noted too: a menu's Paste may read the
+/// clipboard's text only after one ([`crate::outside::OutsideFiles::take_act`]).
 #[cfg(target_os = "linux")]
 fn watch_paste_keys(window: &tauri::WebviewWindow) {
     let (app, label) = (window.app_handle().clone(), window.label().to_string());
     let _ = window.with_webview(move |webview| {
         use crate::outside::{files_in, is_paste_key, OutsideFiles};
         use gtk::{gdk, glib::Propagation, prelude::WidgetExt};
+        let press = |app: &AppHandle, label: &str| {
+            let (app, label) = (app.clone(), label.to_string());
+            move || {
+                app.state::<OutsideFiles>().acted(&label);
+                Propagation::Proceed
+            }
+        };
+        let (down, up) = (press(&app, &label), press(&app, &label));
+        webview.inner().connect_button_press_event(move |_, _| down());
+        webview.inner().connect_button_release_event(move |_, _| up());
         webview.inner().connect_key_press_event(move |view, event| {
+            app.state::<OutsideFiles>().acted(&label);
             if is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
                 let copied = app.state::<OutsideFiles>().pressed(&label);
                 view.clipboard(&gdk::SELECTION_CLIPBOARD).request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {

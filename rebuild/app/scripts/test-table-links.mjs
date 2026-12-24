@@ -567,9 +567,16 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
     const card = port(document.querySelector('.canvas-node.is-editing .canvas-node-content'));
     const win = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
     const list = document.querySelector('.cm-tooltip.cm-cell-suggest ul');
-    const clip = list ? meet(meet(card, port(list)), win) : meet(card, win);
+    const clipped = document.querySelector('.canvas-card-menus').style.overflow === 'clip'; // clipMenus, below
+    const clip = list ? meet(clipped ? meet(card, port(list)) : port(list), win) : meet(card, win);
     return [...document.querySelectorAll('.cm-tooltip.cm-cell-suggest li')].map(li => { const r = meet(li.getBoundingClientRect(), clip); return { label: li.querySelector('.cm-completionLabel')?.textContent, shown: r.right - r.left > 1 && r.bottom - r.top > 1, selected: li.getAttribute('aria-selected') === 'true' }; });
   });
+  // The menu is drawn over the board (S1208 TJ), so the card no longer clips it. Something that does: a box on it that ends
+  // where the card does.
+  const clipMenus = on => run(on => {
+    const box = document.querySelector('.canvas-card-menus'), card = document.querySelector('.canvas-node.is-editing').getBoundingClientRect();
+    Object.assign(box.style, on ? { overflow: 'clip', transform: 'translate(0)', width: `${card.right}px`, height: `${card.bottom}px` } : { overflow: '', transform: '', width: '', height: '' });
+  }, on);
   // Click inside the part of the first body row's second cell that the card shows; entering the cell is required.
   const enterCardCell = async () => {
     await click(await run(() => {
@@ -592,7 +599,8 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   await openCardMenu('');
   const opts = await optionBoxes();
   console.log('canvas card options', JSON.stringify(opts.slice(0, 5)), `${opts.filter(o => o.shown).length} of ${opts.length} shown`);
-  check(opts.some(o => o.shown) && opts.some(o => !o.shown), 'in the card the list shows in part: some options in view, the rest clipped by the card');
+  check(opts.some(o => o.shown) && opts.some(o => !o.shown), 'in the card the list shows its first options, the rest below its own edge');
+  check(await run(() => { const tip = document.querySelector('.cm-tooltip.cm-cell-suggest').getBoundingClientRect(), card = document.querySelector('.canvas-node.is-editing').getBoundingClientRect(), last = document.elementFromPoint(tip.left + 20, tip.bottom - 8); return tip.bottom > card.bottom && !!last?.closest('.cm-cell-suggest'); }), 'and it is whole, past the card\'s edge');
 
   // Escape: the first closes the menu, the card stays in editing with the caret in its cell.
   await press('Escape');
@@ -622,6 +630,8 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
   for (const [key, dest] of [['Enter', { row: 2, col: 1 }], ['Tab', { row: 2, col: 0 }]]) {
     await enterCardCell();
     await openCardMenu('');
+    await clipMenus(true);
+    await settle();
     let hidden = null, otherShown = false;
     for (let i = 0; i < 14 && !hidden; i++) {
       await press('ArrowDown');
@@ -629,12 +639,13 @@ await withBrowser(async ({ send, run, press, click, double, point, check, open }
       const sel = now.find(o => o.selected);
       if (sel && !sel.shown) { hidden = sel; otherShown = now.some(o => o.shown && !o.selected); }
     }
-    assert.ok(hidden, 'the highlight reached a choice that the card clips away');
+    assert.ok(hidden, 'the highlight reached a choice that is clipped away');
     check(otherShown, `at the ${key}, ${hidden.label} is highlighted and out of view while another choice is in view`);
     const before = await card();
     await press(key);
     const after = await card();
     check(!after.includes(`[[${hidden.label}]]`) && after.length <= before.length, `${key} with the highlighted choice (${hidden.label}) out of view inserted nothing`);
+    await clipMenus(false);
     check(JSON.stringify(await at()) === JSON.stringify(dest), `and ${key} went where it goes in a cell: ${JSON.stringify(dest)} (${JSON.stringify(await at())})`);
   }
 

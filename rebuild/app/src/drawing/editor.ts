@@ -11,7 +11,10 @@
 // Each gesture is one undo step, and each element it changes gets one new
 // version.
 
+import { imageType, isClipboardImage } from "../editor/attachments";
 import { copyOrCut, readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
+import type { Incoming } from "../editor/host";
+import { takeDrops } from "../editor/outsideFiles";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { modKey } from "../shell/keys";
@@ -722,6 +725,28 @@ export function drawingEditor(host: EditorHost) {
   // Where the pointer is over the drawing, in the window: a paste goes there, as in Excalidraw.
   let pointer: [number, number] | null = null;
 
+  /** A picture in the middle of `p`, at most 60% of the pane. */
+  async function addPicture(s: Scene, image: File, p: Point) {
+    const picture = await readPicture(image);
+    if (!picture || scene() !== s || !host.ready() || gesture || editing) return;
+    dropLiveStyle();
+    const rect = el.getBoundingClientRect();
+    const scale = Math.min(1, rect.width * 0.6 / host.scale() / picture.width, rect.height * 0.6 / host.scale() / picture.height);
+    const width = r2(picture.width * scale), height = r2(picture.height * scale);
+    const element = newElementRecord("image", { x: r2(p[0] - width / 2), y: r2(p[1] - height / 2), width, height, fileId: picture.file.id, status: "saved", strokeColor: "transparent", roughness: 0 });
+    addClip(s, { elements: [element], files: { [picture.file.id as string]: picture.file } }, 0, 0);
+  }
+
+  // A picture dropped from a file manager goes where it is dropped (S1208 TJ).
+  const stopDrops = takeDrops(el, {
+    ready: () => !!scene() && host.ready() && !gesture && !editing,
+    async files(files, x, y) {
+      const s = scene(), p = host.toScene(x, y);
+      const image = s && await firstPicture(files);
+      if (image) await addPicture(s, image, p);
+    },
+  });
+
   async function paste(at = pointer, read = readClipboard) {
     const s = scene();
     if (!s) return;
@@ -729,18 +754,12 @@ export function drawingEditor(host: EditorHost) {
     const [x, y] = at ?? [rect.left + rect.width / 2, rect.top + rect.height / 2];
     const p = host.toScene(x, y);
     const snap = await read();
-    const image = snap.files[0] ?? (snap.bare ? await readClipboardImageFile() : null);
-    const picture = image ? await readPicture(image) : null;
+    // A picture copied in a file manager too (S1208 TJ).
+    const image = await firstPicture(snap.copied ?? snap.files) ?? (snap.bare ? await readClipboardImageFile() : null);
+    if (image) return addPicture(s, image, p);
     // Closed, changed on disk, or in the middle of another edit since.
     if (scene() !== s || !host.ready() || gesture || editing) return;
     dropLiveStyle();
-    if (picture) {
-      const scale = Math.min(1, rect.width * 0.6 / host.scale() / picture.width, rect.height * 0.6 / host.scale() / picture.height);
-      const width = r2(picture.width * scale), height = r2(picture.height * scale);
-      const element = newElementRecord("image", { x: r2(p[0] - width / 2), y: r2(p[1] - height / 2), width, height, fileId: picture.file.id, status: "saved", strokeColor: "transparent", roughness: 0 });
-      addClip(s, { elements: [element], files: { [picture.file.id as string]: picture.file } }, 0, 0);
-      return;
-    }
     const clip = parseClip(snap.text);
     if (clip) {
       if (!clip.elements.length) return;
@@ -1499,9 +1518,15 @@ export function drawingEditor(host: EditorHost) {
       el.removeEventListener("contextmenu", onContextMenu);
       el.removeEventListener("dblclick", onDoubleClick);
       el.removeEventListener("keydown", onKey);
-      overlay.remove(); toolbar.remove(); panel.remove(); help.remove();
+      stopDrops(); overlay.remove(); toolbar.remove(); panel.remove(); help.remove();
     },
   };
+}
+
+/** The first picture among files; the rest are not read. A drawing holds nothing but pictures. */
+async function firstPicture(files: Incoming | Promise<Incoming>): Promise<File | null> {
+  for await (const file of await files) if (isClipboardImage(file)) return file.type ? file : new File([file], file.name, { type: imageType(file.name) });
+  return null;
 }
 
 /** A pasted picture as an Excalidraw file record (its bytes in a data URL), and its size. */

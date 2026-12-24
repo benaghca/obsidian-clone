@@ -76,7 +76,8 @@
   position: absolute;
   z-index: 4;
   top: 8px;
-  left: 50%;
+  /* In the middle, but clear of the zoom buttons in half a window (it is 395px wide). */
+  left: max(206px, min(50%, 100% - 250px));
   transform: translateX(-50%);
   display: flex;
   gap: 8px;

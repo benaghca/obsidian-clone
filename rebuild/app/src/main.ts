@@ -29,6 +29,7 @@ import { setEditorConfig } from "./editor/config";
 import { countsField, selectionCounts } from "./editor/counts";
 import { frontmatterField } from "./editor/frontmatter";
 import { openDailyNote } from "./editorHost";
+import { noteWindowCloser, readNoteWindow, reopenNoteWindows, saveNoteWindow } from "./noteWindows";
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
@@ -340,9 +341,12 @@ ws.on((change) => {
 
 // ----- layout -----
 
-// A note's own window (Open in new window): just its tabs, and nothing it
-// does is saved over the main window's layout.
+// A note's own window (Open in new window): just its tabs, and nothing it does is saved over the
+// main window's layout. It has the sidebars too, closed until a command needs one: Search or a new
+// folder with nowhere to type would leave the keyboard in the note (S1208 TJ).
 const popoutNote = new URLSearchParams(location.search).get("note");
+/** This window's name over a restart (noteWindows.ts). */
+const windowId = new URLSearchParams(location.search).get("window");
 
 // The right sidebar starts closed; the vault's saved layout is applied once it is open.
 const app = h(
@@ -355,7 +359,13 @@ const app = h(
   statusBar,
 );
 document.getElementById("app")!.replaceWith(app);
-if (popoutNote) app.classList.add("is-popout");
+if (popoutNote) {
+  app.classList.add("is-popout", "is-left-sidebar-collapsed");
+  // The ribbon, with the button for the left sidebar, isn't shown here.
+  sidebar.el.querySelector(".workspace-tab-header-container")!.append(
+    iconButton(icon("panel-left"), "Close sidebar", () => docks.setCollapsed("left", true), "popout-sidebar-close"),
+  );
+}
 
 const docks = createSidedocks(app, panes);
 sidebar.el.append(docks.resizeHandle("left"));
@@ -561,9 +571,19 @@ let workspaceTimer = 0;
 let restored = false;
 const rememberWorkspace = () => {
   clearTimeout(workspaceTimer);
-  if (restored && ws.vault.path) saveWorkspace(ws.vault.path, ws.saveLayout());
+  if (!restored || !ws.vault.path) return;
+  if (popoutNote) rememberNoteWindow(windowClosed);
+  else saveWorkspace(ws.vault.path, ws.saveLayout());
 };
-const tauriWindow = isTauri ? import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow()) : null;
+/** A note's own window, for the next start; `closed` when it goes for good (unless a tab changes after all). */
+let windowClosed = false;
+const rememberNoteWindow = (closed = false) => {
+  clearTimeout(workspaceTimer);
+  windowClosed = closed;
+  if (windowId && restored) saveNoteWindow(windowId, { vault: ws.vault.path, note: ws.active.path ?? popoutNote!, layout: ws.saveLayout(), closed });
+};
+const getThisWindow = async () => (await import("@tauri-apps/api/window")).getCurrentWindow();
+const tauriWindow = isTauri ? getThisWindow() : null;
 
 /** "Note - vault - Grove", for the browser tab and the Tauri window. */
 function syncTitle() {
@@ -576,6 +596,7 @@ ws.on((change) => {
   if (change === "show" || change === "tabs") syncTitle();
   if (!restored || (change !== "tabs" && change !== "layout" && change !== "mode")) return;
   clearTimeout(workspaceTimer);
+  windowClosed = false;
   workspaceTimer = window.setTimeout(rememberWorkspace, 500);
 });
 // A close that ends with saves still failing (a file system Grove cannot write safely, a name
@@ -609,7 +630,18 @@ if (isTauri) {
       // is still unsaved then goes in the handoff record for the next open. It is not tried while
       // accepted work runs, and refuses while a replay is still in flight (review r14), since the
       // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
-      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      // The main window takes the notes' own windows with it, first: alone, they had no way back to
+      // the vault, and Grove went on running (S1208 TJ).
+      const win = getCurrentWindow();
+      const closeOthers = noteWindowCloser(async () => (await import("@tauri-apps/api/window")).getAllWindows(), () => ws.vault.path);
+      const closing: Parameters<typeof bindCloseFlush>[0] = popoutNote ? win : {
+        destroy: () => win.destroy(),
+        onCloseRequested: (handler) => win.onCloseRequested(async (event) => {
+          event.preventDefault();
+          if (await closeOthers()) await handler(event);
+        }),
+      };
+      await bindCloseFlush(closing, () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, popoutNote ? () => rememberNoteWindow(true) : rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
@@ -618,7 +650,8 @@ if (isTauri) {
   void installVaultSwitch({
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
-    reload: () => location.reload(),
+    // A note's own window belongs to the vault it was opened in: it goes, and is there again when that vault is.
+    reload: () => (popoutNote ? void getThisWindow().then((win) => win.destroy()) : location.reload()),
   }).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     hold(under) {
@@ -665,6 +698,11 @@ window.addEventListener("beforeunload", () => {
   rememberWorkspace();
   void flushOpenSaves(() => ws.editors.flush());
 });
+// What was just typed is saved as the window loses the keyboard, not a second later: the same note in another of
+// Grove's windows has it before typing goes on there (S1208 TJ), and so has another program.
+window.addEventListener("blur", () => {
+  if (savesPending(ws.editors)) void flushOpenSaves(() => ws.editors.flush());
+});
 
 try {
   await ws.vault.open(!!popoutNote, askFirstVault);
@@ -684,11 +722,22 @@ try {
   await replayHandoff();
   // The vault's own settings (its .grove folder) before the first note shows.
   await settings.load();
+  settings.shareWithWindows();
   // A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
   if (!popoutNote) await importForeignSettings();
   bookmarks.load();
-  if (popoutNote) await ws.open(popoutNote);
-  else {
+  if (popoutNote) {
+    const layout = loadLayout(ws.vault.path);
+    if (layout.leftWidth !== null) docks.setWidth("left", layout.leftWidth);
+    docks.setWidth("right", layout.rightWidth);
+    sidebar.setSortOrder(layout.fileSort);
+    const saved = windowId ? readNoteWindow(windowId) : null;
+    if (saved?.vault !== ws.vault.path || !(await ws.restoreLayout(saved.layout))) await ws.open(popoutNote);
+    // Closing its last tab closes the window, as in Obsidian.
+    if (isTauri) ws.emptied = () => void getThisWindow().then(requestClose);
+    restored = true;
+    rememberNoteWindow();
+  } else {
     await restoreLayout();
     await openDailyOnStartup();
   }
@@ -697,6 +746,7 @@ try {
   commands.start();
 }
 syncTitle();
+if (isTauri && !popoutNote && ws.vault.path) void reopenNoteWindows(ws.vault.path, (path) => !!ws.vault.entry(path));
 warmHeavyViews();
 warmUpPromptGlyphs();
 

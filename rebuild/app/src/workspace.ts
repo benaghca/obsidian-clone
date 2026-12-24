@@ -297,6 +297,9 @@ export class Workspace {
     if (tab.path) this.editors.viewOf(group).focus();
   }
 
+  /** The last tab was closed: a note's own window closes with it (main.ts). */
+  emptied: (() => void) | null = null;
+
   /** "Move to new window": the note opens in a window of its own (its unsaved edits saved first) and leaves this one. */
   async moveToWindow(tab: Tab) {
     const path = tab.path;
@@ -325,6 +328,7 @@ export class Workspace {
    * tab (Obsidian's "New tab").
    */
   closeTabs(close: Tab[], prepared = false) {
+    let emptied = false;
     const gone = new Set(close);
     const waits: { group: Group; tab: Tab }[] = [];
     if (!prepared) {
@@ -391,10 +395,12 @@ export class Workspace {
         group.tabs.push(blank);
         group.active = blank;
         this.opens.delete(group);
+        emptied = true;
       }
     }
     this.presentAll();
     this.settle(layoutChanged);
+    if (emptied) this.emptied?.();
     if (this.active !== wasActive && this.active.path) this.view.focus();
   }
 

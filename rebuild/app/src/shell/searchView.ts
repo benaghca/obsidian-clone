@@ -2,7 +2,7 @@
 // the page sorts/excludes them, reads shown lines for drawn rows, and highlights.
 
 import { api, type SearchNote, type SearchLine } from "../api";
-import { writeClipboard } from "../editor/clipboard";
+import { copyOrCut } from "../editor/clipboard";
 import { noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { listeners } from "../listeners";
 import { dropdown, toggle } from "../settings/controls";
@@ -11,7 +11,7 @@ import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon, moreOptionsGlyph } from "./icons";
-import { composing, showMenu, type MenuEntry } from "./menu";
+import { composing, isMenuOpen, showMenu, type MenuEntry } from "./menu";
 import type { Menus } from "./menus";
 import { searchReader, searchResults, type SearchRequest } from "./searchRead";
 import { explainQuery, highlightsOf, nameCount, parseQuery, regexNotice, spansOf } from "./searchQuery";
@@ -31,12 +31,34 @@ import { bindResultKeys, hitColumns, highlighted, linesAround, markResult, noteT
 const LINES = 5;
 const MORE_LINES = 200;
 const ALL_LINES = 1_000_000;
+/** How many files' lines "Copy search results" reads at a time. */
+const COPY_FILES = 200;
 const PAGE = 50;
 /** A sidebar's height of results, drawn with the key (the rest of the page just after). */
 const AT_ONCE = 12;
 /** After a save or a change on disk, before the results are read again. */
 const LIVE_DELAY = 150;
 const OPTIONS_KEY = "grove.search";
+
+/**
+ * Every result as text: each file's name with its lines under it. Read a page of files at a time, so that thousands
+ * don't come in one answer. A file with more lines than one read gives says so. Null once `wanted` is no longer so.
+ */
+export async function copyText({ query, matchCase, notes }: Pick<SearchRequest, "query" | "matchCase"> & { notes: readonly SearchNote[] }, wanted: () => boolean, limit = ALL_LINES): Promise<string | null> {
+  const parts: string[] = [];
+  for (let at = 0; at < notes.length; at += COPY_FILES) {
+    const page = notes.slice(at, at + COPY_FILES);
+    const lines = await api.searchLines(query, matchCase, page.map((n) => n.path), limit + 1);
+    if (!wanted()) return null;
+    for (const { path } of page) {
+      const found = lines[path] ?? [];
+      const rows = found.slice(0, limit).map((line) => `\t${line.text}`);
+      if (found.length > limit) rows.push(`\t… and more: only the first ${limit.toLocaleString()} matching lines of this file are copied`);
+      parts.push([noteName(path), ...rows].join("\n"));
+    }
+  }
+  return parts.join("\n\n");
+}
 
 export interface SearchView extends SideView {
   search(query: string): void;
@@ -83,16 +105,20 @@ export function createSearchView(ws: Workspace, menus: () => Menus): SearchView 
       onclick: () => {
         const snapshot = copied;
         let text = "";
-        const item: MenuEntry = { title: "Copy search results", icon: "copy", disabled: true, action: () => writeClipboard(text) };
+        const item: MenuEntry = { title: "Copy search results", icon: "copy", disabled: true, action: () => void copyOrCut(text) };
         const refresh = showMenu([item], count);
-        if (snapshot?.notes.length) {
-          void api.searchLines(snapshot.query, snapshot.matchCase, snapshot.notes.map(n => n.path), ALL_LINES).then(lines => {
-            if (snapshot.seq !== seq) return;
-            text = snapshot.notes.map(n => `${noteName(n.path)}\n${(lines[n.path] ?? []).map(line => `\t${line.text}`).join("\n")}`).join("\n\n");
-            item.disabled = false;
-            refresh?.();
-          }).catch(err => console.error("Could not read search results for copying", err));
-        }
+        // Read now, as the clipboard may only be written in the click itself. The list as it is here, also when
+        // a note is saved meanwhile.
+        if (snapshot?.notes.length) void copyText(snapshot, isMenuOpen).then((all) => {
+          if (all === null) return;
+          text = all;
+          item.disabled = false;
+          refresh?.();
+        }).catch((err) => {
+          console.error("Could not read search results for copying", err);
+          item.title = "Could not read the results to copy";
+          refresh?.();
+        });
       },
     },
     countLabel,
@@ -163,11 +189,14 @@ export function createSearchView(ws: Workspace, menus: () => Menus): SearchView 
   function failed(request: SearchRequest, error: unknown) {
     if (request.seq !== seq) return;
     console.error("Could not search notes", error);
+    // Read again when the view is next shown.
+    stale = true;
     // The results on screen stand when only their refresh failed.
-    if (request.live) return;
+    if (request.live && drawn) return;
     drawn = null;
-    countLabel.textContent = "0 results";
-    results.replaceChildren(h("div", { class: "pane-empty" }, "Could not read search results."));
+    countLabel.textContent = "";
+    results.replaceChildren(h("div", { class: "pane-empty" }, "Could not read search results.",
+      h("button", { class: "search-retry", onclick: () => void run() }, "Try again")));
   }
 
   /** Read the results. `live`: the notes changed, not the search. */

@@ -85,6 +85,14 @@ export function setMockOutside(files: Record<string, string | { error: string }>
   mockOutside = { files, copied, delay };
 }
 
+/** Arm `read_clipboard_text`: what another program copied (null: the page reads the clipboard itself), after `delay` ms (S1208 TJ). */
+export function setMockSystemClipboard(copied: { text?: string; html?: string; files?: boolean } | null, delay = 0) {
+  mockSystemClipboard = copied && { text: "", html: "", files: false, ...copied };
+  mockSystemDelay = delay;
+}
+let mockSystemClipboard: { text: string; html: string; files: boolean } | null = null;
+let mockSystemDelay = 0;
+
 /** How many times the open mock has answered `read_clipboard_image` since it was armed. */
 export function mockClipboardImageReads(): number {
   return mockClipboardReads;
@@ -624,6 +632,7 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       else mockPdfBlobs.set(href, count - 1);
       return null;
     },
+    read_clipboard_text: () => { const copied = mockSystemClipboard; return new Promise((resolve) => setTimeout(() => resolve(copied), mockSystemDelay)); },
     clipboard_files: () => new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => mockHand(mockOutside.copied)),
     read_outside_file: async ({ grant, path }) => {
       const left = mockGrants.get(Number(grant)) ?? [];

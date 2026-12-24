@@ -11,7 +11,7 @@
 
 import { EditorView } from "@codemirror/view";
 import { api, type Handed, isTauri } from "../api";
-import { safeName } from "./attachments";
+import { safeName, URI_LIST } from "./attachments";
 import { editorHost, type Incoming } from "./host";
 import { skipped } from "./saveAttachments";
 
@@ -47,27 +47,73 @@ function noteAt(x: number, y: number): EditorView | null {
   return found;
 }
 
+/** A board or a drawing that takes what is dropped on it (S1208 TJ). */
+export interface DropTaker {
+  /** Whether a drop would be taken now (a read-only board takes none). */
+  ready(): boolean;
+  files(files: Incoming | Promise<Incoming>, x: number, y: number): void;
+  links?(links: string[], x: number, y: number): void;
+}
+const takers = new WeakMap<Element, DropTaker>();
+
+/** Let `el` take files from a file manager. Returns what stops it. */
+export function takeDrops(el: HTMLElement, taker: DropTaker): () => void {
+  takers.set(el, taker);
+  const events = new AbortController();
+  // A note being edited inside `el` (a card's text) has its own handler, and comes first (clipboard.ts).
+  el.addEventListener("dragover", (event) => {
+    const types = event.dataTransfer?.types;
+    if (event.defaultPrevented || !types || ![...types].some((type) => type === "Files" || type === URI_LIST)) return;
+    event.preventDefault();
+    event.dataTransfer!.dropEffect = taker.ready() ? "copy" : "none";
+  }, { signal: events.signal });
+  // Where the webview gives the page the files itself.
+  el.addEventListener("drop", (event) => {
+    const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
+    if (event.defaultPrevented || !files.length) return;
+    event.preventDefault();
+    if (taker.ready()) taker.files(files, event.clientX, event.clientY);
+  }, { signal: events.signal });
+  return () => { takers.delete(el); events.abort(); };
+}
+
+function takerAt(x: number, y: number): DropTaker | null {
+  for (let el = document.elementFromPoint(x, y); el; el = el.parentElement) {
+    const taker = takers.get(el);
+    if (taker) return taker.ready() ? taker : null;
+  }
+  return null;
+}
+
 /** Drops whose files may not be read yet, by grant. */
 const waiting = new Map<number, () => void>();
 
 /**
  * What was dropped at a point: files are saved and embedded there once they may be read
- * (`dropReady`); a web link dragged from a browser goes in as text.
+ * (`dropReady`); a web link dragged from a browser goes in as text. Over a board or a drawing, it takes them.
  */
 export function dropOutside(handed: Handed, x: number, y: number) {
   const items = handed.paths;
+  if (!items.length) return;
   const view = noteAt(x, y);
-  if (!view || view.state.readOnly || !items.length) return;
+  const links = items.filter((item) => /^(?:https?|mailto):/i.test(item));
+  const files = () => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside(handed))));
+  const taker = view ? null : takerAt(x, y);
+  if (taker) {
+    const pages = links.filter((link) => /^http/i.test(link));
+    if (pages.length) taker.links?.(pages, x, y);
+    else if (!links.length) taker.files(files(), x, y);
+    return;
+  }
+  if (!view || view.state.readOnly) return;
   const at = view.posAtCoords({ x, y }, false);
   view.focus();
-  const links = items.filter((item) => /^(?:https?|mailto):/i.test(item));
   if (links.length) {
     const insert = links.join(view.state.lineBreak);
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.drop", scrollIntoView: true });
     return;
   }
-  const files = new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside(handed))));
-  void view.state.facet(editorHost)!.saveAttachments!(view, files, at, true);
+  void view.state.facet(editorHost)!.saveAttachments!(view, files(), at, true);
 }
 
 /** The files of a drop may be read now. */

@@ -59,6 +59,14 @@ const sharedOf = (target: Target): SharedFile | null => (target.startsWith(OBSID
 
 const WRITE_DELAY = 500;
 
+/** A change as one window tells the others: a key's new value (undefined removes a hotkey or a type), or bookmark edits. */
+interface SharedChange {
+  vault: string;
+  file: SettingsFile;
+  key: string;
+  value: unknown;
+}
+
 class SettingsStore {
   private values = new Map<FileName, Record<string, unknown>>();
   private extras = new Map<FileName, Record<string, unknown>>();
@@ -88,6 +96,9 @@ class SettingsStore {
   private changes = listeners<[file: SettingsFile | null, key: string | null]>();
   /** Called with the file and key that changed (both null after a load). */
   readonly on = this.changes.on;
+
+  /** Grove's other windows on this machine; null until shareWithWindows. */
+  private windows: BroadcastChannel | null = null;
 
   constructor() {
     for (const [file, spec] of Object.entries(FILES) as [FileName, (typeof FILES)[FileName]][]) {
@@ -252,6 +263,29 @@ class SettingsStore {
     return failed;
   }
 
+  /**
+   * A change made in one of Grove's windows applies in the others too, at once (S1208 TJ: a note's own window
+   * and the main one each kept their own until a restart, and the next change in either wrote its older values
+   * of the rest over a .grove file). The window that made it writes it.
+   */
+  shareWithWindows() {
+    if (this.windows || typeof BroadcastChannel === "undefined") return;
+    this.windows = new BroadcastChannel("grove-settings");
+    this.windows.onmessage = ({ data }: MessageEvent<SharedChange>) => {
+      if (data.vault !== pageVault()) return;
+      const { file, key } = data;
+      if (file === "bookmarks.json") this.bookmarkList = applyBookmarkOps(this.bookmarkList, data.value as BookmarkOp[]);
+      else if (file === "hotkeys.json") this.hotkeyMap = withEntry(this.hotkeyMap, key, (data.value as StoredHotkey[] | undefined) ?? null);
+      else if (file === "types.json") this.typeMap = withEntry(this.typeMap, key, (data.value as string | undefined) ?? null);
+      else this.values.get(file)![key] = data.value;
+      this.changes.emit(file, key);
+    };
+  }
+
+  private tellWindows(file: SettingsFile, key: string, value: unknown) {
+    this.windows?.postMessage({ vault: pageVault(), file, key, value } satisfies SharedChange);
+  }
+
   /** Change one setting. Invalid values are refused (returns false). */
   set<F extends FileName, K extends keyof SettingsOf<F> & string>(file: F, key: K, value: SettingsOf<F>[K]): boolean {
     const spec = FILES[file] as Record<string, { valid(v: unknown): boolean }>;
@@ -285,6 +319,7 @@ class SettingsStore {
     if (!ops.length) return;
     this.bookmarkList = applyBookmarkOps(this.bookmarkList, ops);
     if (this.obsidian) this.stage("bookmarks.json", { values: new Map(), bookmarks: ops });
+    this.tellWindows("bookmarks.json", "items", ops);
     this.changed("bookmarks.json", "items");
   }
 
@@ -359,6 +394,7 @@ class SettingsStore {
    * `value` is what an Obsidian merge writes for the key (undefined removes it).
    */
   private changed(settingsFile: SettingsFile, key: string, value: unknown = (this.values.get(settingsFile as FileName) ?? {})[key]) {
+    if (settingsFile !== "bookmarks.json") this.tellWindows(settingsFile, key, value);
     this.changes.emit(settingsFile, key);
     let file: Target = settingsFile;
     if (this.obsidian && isSharedKey(settingsFile, key)) {
