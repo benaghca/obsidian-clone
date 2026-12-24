@@ -489,6 +489,12 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     check(to.query.length === from.query.length + 1 && to.query.replace('q', '') === from.query.replace('q', '') && to.note === from.note, `and a key typed changes the query, not the note (${from.query} / ${to.query}, note ${to.note === from.note ? 'unchanged' : 'changed'})`);
   };
   const toggleLeft = async () => { await run(async () => (await import('/src/commands.ts')).commands.run('app:toggle-left-sidebar')); await sleep(400); };
+  const reload = async () => {
+    await run(() => { window.tfStale = true; });
+    await send('Page.reload');
+    for (let i = 0; i < 100 && !(await evaluate('!window.tfStale && !!window.ws?.vault?.path').catch(() => false)); i++) await sleep(50);
+    await sleep(1500);
+  };
   const closed = () => run(() => document.querySelector('.is-left-sidebar-collapsed') !== null);
   await part('a search from a closed sidebar', async () => {
     await oneTab();
@@ -513,12 +519,6 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await typedInSearch('and');
   });
   await part('a restart', async () => {
-    const reload = async () => {
-      await run(() => { window.tfStale = true; });
-      await send('Page.reload');
-      for (let i = 0; i < 100 && !(await evaluate('!window.tfStale && !!window.ws?.vault?.path').catch(() => false)); i++) await sleep(50);
-      await sleep(1500);
-    };
     // A word every mock vault has, whatever was made in this one.
     await oneTab();
     const { note, word } = await run(async () => {
@@ -589,6 +589,80 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
       await sleep(1200);
       check(await world() === left, `${name} is where it was left (${left} / ${await world()})`);
     }
+  });
+
+  // Commands that put the keyboard in the file list: it has to be on screen first (review int2).
+  const FILES = '.nav-files-container:not(.bookmarks-list)';
+  const naming = () => run((files) => {
+    const at = document.activeElement, r = at.getBoundingClientRect(), dock = document.querySelector('.mod-left-split').getBoundingClientRect();
+    const seen = getComputedStyle(at).visibility === 'visible' && r.width > 0 && r.left >= dock.left && r.right <= dock.right + 1 && r.top >= dock.top && r.bottom <= dock.bottom;
+    return { field: at.matches(`${files} .tree-item-inner[contenteditable="plaintext-only"]`) && seen, list: at.matches(files) && seen, text: at.matches('.tree-item-inner') ? at.textContent : null, view: ws.active.type ?? 'note', scrolled: document.querySelector('.mod-left-split').scrollLeft };
+  }, FILES);
+  const entryAt = (path) => run((path) => ws.vault.entry(path)?.is_dir ?? null, path);
+  const noteText = () => run(() => ws.view.state.doc.toString());
+  const palette = async (name) => {
+    await chord('p');
+    if (!(await until(() => run(() => document.activeElement?.classList.contains('prompt-input'))))) throw new Error('the command palette did not open');
+    await type(name);
+    await press('Enter');
+    await sleep(500);
+  };
+  const named = async (label, was, name, path) => {
+    const at = await naming();
+    check(at.field && at.text === was && at.scrolled === 0 && !(await closed()), `${label}, the file list is shown and the keyboard is in the name (${JSON.stringify(at)})`);
+    const before = await noteText();
+    await type(name);
+    await press('Enter');
+    await sleep(500);
+    const note = await noteText();
+    check(await entryAt(path) !== null && note === before, `and the name typed goes to ${path}, not into the note (${await entryAt(path) !== null ? 'there' : 'missing'}, note ${note === before ? 'unchanged' : 'changed'})`);
+  };
+  await part('the file list from a closed sidebar', async () => {
+    await oneTab();
+    const first = await run(() => ws.vault.notes.find((n) => !n.path.startsWith('TF/')).path);
+    await run((path) => ws.open(path), first);
+    await sleep(900);
+    if (await closed()) await toggleLeft();
+    await click('.mod-left-split .workspace-tab-header[aria-label="Search"]');
+    await toggleLeft();
+    await run(() => ws.view.focus());
+    await sleep(700); // the layout is saved a moment after it changes
+    await reload();
+    const restored = await run(() => ({ search: !!document.querySelector('.search-view'), files: !!document.querySelector('.nav-files-container'), note: ws.view.hasFocus, path: ws.active.path }));
+    check(await closed() && restored.search && !restored.files && restored.note && restored.path === first, `a restart has the sidebar closed, on Search, and the keyboard in the note (${JSON.stringify(restored)})`);
+    await palette('Create new folder');
+    await named('"Files: Create new folder"', 'Untitled', 'Harbour', 'Harbour');
+    check(await entryAt('Untitled') === null, 'and no "Untitled" is left');
+
+    // The same menu item on a bookmarked folder, where the file list is not the view shown.
+    await make({ 'Shelf/One.md': 'One.\n' });
+    if (await closed()) await toggleLeft();
+    await click('.mod-left-split .workspace-tab-header[aria-label="Files"]');
+    await run((row) => document.querySelector(row).scrollIntoView({ block: 'center' }), `${FILES} [data-path="Shelf"]`);
+    await clickWith(`${FILES} [data-path="Shelf"]`, { button: 'right' });
+    await pick('Bookmark');
+    await click('.mod-left-split .workspace-tab-header[aria-label="Bookmarks"]');
+    await sleep(300);
+    await run(() => ws.view.focus());
+    await clickWith('.bookmarks-list [data-path="Shelf"]', { button: 'right' });
+    await pick('New folder');
+    await sleep(300);
+    await named('"New folder" on a bookmark', 'Untitled', 'Inner', 'Shelf/Inner');
+
+    // Two that did this already.
+    await click('.mod-left-split .workspace-tab-header[aria-label="Search"]');
+    await toggleLeft();
+    await run(() => ws.view.focus());
+    await palette('Show file explorer');
+    const list = await naming();
+    check(list.list && list.scrolled === 0 && !(await closed()), `"Files: Show file explorer" opens the list with the keyboard in it (${JSON.stringify(list)})`);
+    await open('TF/Rename me.canvas', { nodes: [], edges: [] }, 900);
+    await click('.mod-left-split .workspace-tab-header[aria-label="Search"]');
+    await toggleLeft();
+    await run(() => document.querySelector('.canvas-view').focus());
+    await press('F2');
+    await sleep(500);
+    await named('F2 on a canvas', 'Rename me', 'Renamed', 'TF/Renamed.canvas');
   });
 
   if (failed.length) throw new Error(`${failed.length} check(s) failed`);

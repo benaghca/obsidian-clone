@@ -118,7 +118,10 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
       void explorer.rename(path);
     },
     /** Create an "Untitled" folder and start renaming it. */
-    newFolderIn: (parent: string) => void explorer.newFolderIn(parent),
+    newFolderIn(parent: string) {
+      select("files");
+      void explorer.newFolderIn(parent);
+    },
     /** Open the file list and put the keyboard ring on the active file. */
     focusFiles() {
       select("files");

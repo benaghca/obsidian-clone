@@ -83,6 +83,43 @@ Branch `rebuild/s1208-tf`, from main 9b959057 (TB merged), with main cf9a999f (T
   there before the rows. On `82ae0f9c` the 6 checks of this fail, with the note changed each time, and the other 87 pass.
 - **Not done:** "Copy search results" and its limit, as above.
 
+## Integration review int2
+
+The same fault once more: "Files: Create new folder" started the rename in a file list that was closed, or that had another
+view in its place. The folder stayed "Untitled" and the name went into the note.
+
+- `appCommands.ts`, `file-explorer:new-folder`: `showLeft("files")` first, so the sidebar is open and shows Files.
+- `shell/sidebar.ts`, `newFolderIn`: selects Files itself. The menu's "New folder" (`main.ts`) opened the sidebar but didn't
+  select Files, so it failed from a folder in the Bookmarks view.
+
+**The audit**, of every command and menu action in `appCommands.ts`, `main.ts` and `shell/sidebar.ts`, both sidebars, main
+window:
+
+| Puts the keyboard in a sidebar | Before | Now |
+|---|---|---|
+| Create new folder (command, shortcut, the file list's button) | **into a closed or detached list** | fixed |
+| "New folder" in a folder's menu, outside the file list | **into a detached list** | fixed |
+| Search in all files; a click on a tag; "Search in folder"; searches from the graph, Tags and Properties | fixed in int1 | the same |
+| Rename file (F2) for a file that isn't a note; "Rename..." in a menu; "New folder with selection" | opens, selects, then focuses | the same |
+| Show file explorer | opens, selects, then focuses | the same |
+
+- **Don't take the keyboard, by design:** Reveal current file, Collapse and Expand all, Show bookmarks, the two sidebar
+  toggles, and every command that shows a view on the right (Backlinks, Outgoing links, Tags, both Properties views, Outline,
+  Calendar, Local graph). `rightSidebar.select` never focuses. It still selects before it opens, so that the view shown before
+  isn't read for nothing. F2 on a note edits the title in its pane.
+- **Only reached from a view that is already shown:** the filter fields of Backlinks, Outline and All properties, and the
+  search field's clear button.
+- **Passive, and still neutral:** restoring the layout, the sync between the docks and the sidebar's icons, turning a core
+  plugin on or off.
+- **Tests:** a new part in `test-s1208-tf.mjs`, "the file list from a closed sidebar", with real mouse and keys. After a restart
+  with the sidebar closed on Search: "Create new folder" from the palette, "New folder" on a bookmarked folder, "Show file
+  explorer", and F2 on a canvas. Each time the list is visible and has the keyboard; for the three with a name, what is typed
+  becomes the name and the note's text is the same.
+- **Red on old:** the same script on `fa67e25a`: 5 of 102 fail, those of the two new-folder routes. "Create new folder" there
+  leaves an "Untitled" and changes the note. "Show file explorer" and F2 pass there; they are guards.
+- **Not done:** a pop-out window has no sidebar, so search and "Create new folder" have nothing to focus there, as before this
+  round. The limit of "Copy search results", as above.
+
 ## Regression tests
 
 `scripts/test-s1208-tf.mjs` (new, in `npm test` after `test-s1208-tb.mjs`) drives headless Chromium with real mouse and key
@@ -116,6 +153,16 @@ The full run stopped in four older scripts because of this round. One was partly
   button is hidden there now; the script checks that and measures it with a query.
 
 ## Final checks
+
+### Integration review int2
+
+Through the gate, on the final code: `tsc` clean; `vitest` 2430 of 2430; `test-s1208-tf` 102 of 102; `test-s1208-te` 91 of 91;
+`npm run audit:offline` passed. Also, for the file list and its menus, `test-r27f` (37), `test-s1208-sz` (67), `-sx` (39) and
+`-sk` (162). `test-r27g` stops after 18 checks, as it does on main. No Rust changed, so `cargo test` was not run again.
+
+In the real app, with the binary and the final frontend as for int1: a restart with the sidebar closed on Search, Ctrl+P,
+"Create new folder", a name and Enter. The list opened with the name selected, the folder got it, and no note in the vault
+changed.
 
 ### Integration review int1
 
