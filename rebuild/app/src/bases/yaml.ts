@@ -50,10 +50,29 @@ const BLOCK = /(?:^-|:)\s+([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/;
 const depthOf = (row: string) => row.length - row.trimStart().length;
 /** How far past its dash an item's inline key starts (`-   name: x`: 4), where its mapping's other keys go too; 0 if none does. */
 const inlineKey = (body: string) => { const dash = /^-\s+/.exec(body)?.[0].length ?? 0; return dash && boundary(body.slice(dash), ":") >= 0 ? dash : 0; };
-/** The block scalar a line opens, if one: its header, and the column of its key. Its text is every line under it deeper than that, blank ones included. */
+/** The block scalar a line opens, if one: its header, and the column of its key. */
 function blockAt(body: string, indent: number) {
   const header = BLOCK.exec(body);
   return header && { header, key: indent + inlineKey(body) };
+}
+const spaces = (row: string) => /^ */.exec(row)![0].length;
+/**
+ * Which lines from `first` on are the text of the block scalar `open`, for reading and for editing alike: those up to `end`,
+ * the blank ones after `last` being its end. Its text begins at column `width`, which the header gives (`|2`) or the first
+ * line that isn't blank. A line less deep than that, a comment too, is no longer the scalar's; a `#` as deep is its text.
+ */
+function scalarLines(lines: readonly string[], first: number, open: NonNullable<ReturnType<typeof blockAt>>) {
+  const { header, key } = open, given = Number(header[3] ?? header[4] ?? 0);
+  let width = given && key + given, end = first, last = first;
+  for (; end < lines.length; end++) {
+    const row = lines[end].replace(/\r?\n$/, ""), depth = spaces(row);
+    // White space past the text's column is text.
+    if (!row.trim() && !(width && depth >= width && row.length > width)) continue;
+    if (depth <= key || depth < width) break;
+    width ||= depth;
+    last = end + 1;
+  }
+  return { width, end, last };
 }
 /** A line without its comment. */
 const uncommented = (raw: string) => { const comment = boundary(raw, "#"); return (comment < 0 ? raw : raw.slice(0, comment)).trimEnd(); };
@@ -96,27 +115,27 @@ export function blockLines(lines: readonly string[]): ReadonlySet<number> {
     let open: ReturnType<typeof blockAt> = null;
     try { const text = uncommented(lines[n].replace(/^\uFEFF/, "")); open = blockAt(text.trimStart(), depthOf(text)); } catch { /* a line readYaml refuses opens nothing */ }
     if (!open) continue;
-    let end = n;
-    for (let i = n + 1; i < lines.length && (!lines[i].trim() || depthOf(lines[i]) > open.key); i++) if (lines[i].trim() || open.header[0].includes("+")) end = i;
-    while (n < end) inside.add(++n);
+    const { end, last } = scalarLines(lines, n + 1, open), to = open.header[0].includes("+") ? end : last;
+    while (n + 1 < to) inside.add(++n);
   }
   return inside;
 }
 /** The lines under a `|` or `>`, as YAML reads them: `|` keeps the line breaks, `>` folds single ones into spaces. */
-function blockScalar(rows: string[], indent: number, folded: boolean, chomp: string): string {
-  const lines = rows.map(row => row.slice(indent));
+function blockScalar(rows: string[], width: number, folded: boolean, chomp: string): string {
+  const lines = rows.map(row => width && (row.trim() || spaces(row) >= width) ? row.slice(width) : "");
   let count = lines.length;
-  while (count && !lines[count - 1].trim()) count--;
-  const body = lines.slice(0, count), trailing = lines.length - count;
-  let text = "";
-  body.forEach((line, i) => {
-    if (!i) { text = line; return; }
-    const before = body[i - 1], spaced = (l: string) => /^\s/.test(l);
-    // A folded break is a space; blank lines are kept breaks, and so are breaks around more-indented lines.
-    if (!folded || spaced(line) || spaced(before)) text += "\n" + line;
-    else if (!line) text += "\n";
-    else text += (before ? " " : "") + line;
-  });
+  while (count && !lines[count - 1]) count--;
+  const trailing = lines.length - count, spaced = (line: string) => /^[ \t]/.test(line);
+  let text = "", before: string | null = null, breaks = 0;
+  for (const line of lines.slice(0, count)) {
+    if (line) {
+      // A folded break is a space, and blank lines are kept breaks; those around more-indented lines are all kept.
+      const fold = folded && before !== null && !spaced(line) && !spaced(before);
+      text += (fold && breaks === 1 ? " " : "\n".repeat(fold ? breaks - 1 : breaks)) + line;
+      before = line; breaks = 0;
+    }
+    breaks++;
+  }
   return text + (chomp === "-" || !count && chomp !== "+" ? "" : "\n".repeat(chomp === "+" ? trailing + (count ? 1 : 0) : 1));
 }
 export function readYaml(source: string): Record<string, Yaml> {
@@ -142,18 +161,8 @@ export function readYaml(source: string): Record<string, Yaml> {
     let body = text.trimStart();
     const open = blockAt(body, indent);
     if (open) {
-      const { header: block, key } = open;
-      const rows: string[] = [];
-      let width = Number(block[3] ?? block[4] ?? 0) && key + Number(block[3] ?? block[4]);
-      while (n + 1 < raws.length) {
-        const next = raws[n + 1];
-        if (next.trim()) {
-          if (depthOf(next) <= key) break;
-          width ||= depthOf(next);
-          if (depthOf(next) < width) throw Error(`Unexpected indentation at line ${n + 2}`);
-        }
-        rows.push(next); n++;
-      }
+      const { header: block } = open, { width, end } = scalarLines(raws, n + 1, open), rows = raws.slice(n + 1, end);
+      n = end - 1;
       body = body.slice(0, block.index + block[0].search(/[|>]/)) + JSON.stringify(blockScalar(rows, width, block[1] === ">", block[2] ?? block[5] ?? ""));
     }
     // A list's inline mapping starts at the same indentation as its following keys.

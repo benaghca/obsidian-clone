@@ -66,6 +66,8 @@ test("a task's box, a list's number, a callout's type and a block's id are taken
     // S1208 TD review r13: read as the editor and the parser read them.
     ["1. a\n2.", "12"], ["10)", "10"], ["1.\u00a0a\n", ""], ["- [A]\u00a0A\n", ""], ["- [A]\n", ""], ["- [A]\tA\n", "A"],
     [">\u00a0[!a] a\n", "a"], ["- > [!a] a\n", "a"], ["> > [!a] a\n", "a"], ["> a\n> [!a] a\n", ""], ["\u00a0> [!a] a\n", ""],
+    // S1208 TD review r14: a plain quote, as Grove draws it.
+    [">  [!a] a\n", ""], ["> [!b a] a\n", ""], ["> [!] a\n", ""], [">\t[!a]+ a\n", "a"],
   ]) expect(marks(text.replaceAll("\n", eol)), text).toBe(want);
 });
 

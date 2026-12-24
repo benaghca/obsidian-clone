@@ -289,3 +289,22 @@ A callout inside a list item is protected though Grove draws it as a plain quote
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2439 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for this fix.
 
 **Net change of the fixes:** source without tests, +15/−6 (net +9).
+
+## Review r14 fixes
+
+1. **A comment under a value of several lines.** Under `name: |-`, a `#` line deeper than the key but less deep than the text ends the value. `readYaml` refused the file there, and the edit scanner (`blockLines`) counted the comment as text, so a rename would have taken it. Both now ask `scalarLines` in `src/bases/yaml.ts` where the value ends. The text's column comes from the header (`|2`) or from the first line that isn't blank. A `#` line at that column or deeper is text, and so is one that comes first when the header gives no column. A less deep line that is no comment is still an error.
+2. **Callout header (nit).** `src/shell/noteSpans.ts` uses `calloutHeader` itself, so names in `>  [!A] title` and `> [!Plan A] title`, which Grove draws as plain quotes, are mentions again. This replaces the wider rule of r13. A callout in a list item is still protected.
+
+**Other cases of such values, changed with item 1:**
+
+- `>` lost the line breaks of blank lines at its start, and one after a more-indented line. The YAML 1.2 specification's example 8.10 is now read as it says.
+- White space past the text's column is text, also at the end. It counted as blank there.
+- Only spaces are indentation. A tab after them is text; it was counted as a column, so the next line could be refused.
+
+**Tests:** in `yaml.test.ts`, thirteen values with a comment after them: column found and given, `|` and `>`, `-` and `+`, `#` lines that are text, blank lines before and after, no text at all. Each is tried as the view's first and second key, with both line ends: read, renamed with the whole text compared, read again, and left alone by another change. A second test covers folding, white space and tabs. `noteSpans.test.ts` has the plain quotes. In the browser, a base with the column found and one with it given: it opens, a rename through Configure view is compared as the whole saved file, and it opens again under the new name.
+
+**Old code against the new tests (source of 18ee4777):** 3 unit tests fail. In the browser the first base does not open and the run stops there, so the second base was not reached on the old code.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2441 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +43/−33 (net +10).

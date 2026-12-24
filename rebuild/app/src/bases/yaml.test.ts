@@ -216,6 +216,51 @@ it("a layout chosen first is the first view's only type, however the empty views
   }
 });
 
+// S1208 TD review r14: a comment less deep than the text, but deeper than the key, ends the value.
+it("a comment ends a value of several lines where it is less deep than its text", () => {
+  // The header, its lines, and the name they give. "@" is the comment that is kept.
+  const cases: [string, string[], string][] = [
+    ["|-", ["      Inbox", "    @"], "Inbox"], ["|4-", ["      Inbox", "    @"], "Inbox"], ["|-4", ["        Inbox", "     @"], "  Inbox"],
+    [">-", ["      In", "      box", "   @"], "In box"], [">4-", ["      In", "", "      box", "   @"], "In\nbox"],
+    // As deep as the text, or the first line under an open width, it is text.
+    ["|-", ["      Inbox", "      # data", "    @"], "Inbox\n# data"], ["|-", ["    # data", "   @"], "# data"], ["|2-", ["    Inbox", "      # data", "   @"], "Inbox\n  # data"],
+    // Blank lines before and after it, and a header with a comment of its own.
+    ["|- # own", ["", "      Inbox", "", "    @", "", "      # deeper, after it"], "\nInbox"], ["|", ["      Inbox", " ", "    @"], "Inbox\n"], ["|+", ["      Inbox", "", "    @"], "Inbox\n\n"],
+    // No text at all.
+    ["|4-", ["    @"], ""], ["|4+", ["", "    @"], "\n"],
+  ];
+  for (const eol of ["\n", "\r\n"]) for (const first of [false, true]) for (const [header, rows, name] of cases) {
+    const lines = (own: string[]) => ["views:", ...(first ? [`- ${own[0].slice(2)}`, ...own.slice(1), "  type: table"] : ["- type: table", ...own]), "  order: [file.name]", ""].join(eol).replace("@", "# Keep");
+    const source = lines([`  name: ${header}`, ...rows]), what = JSON.stringify(source), view = { type: "table", name, order: ["file.name"] };
+    expect(readYaml(source), what).toEqual({ views: [view] });
+    // What is not the value's stays; under a "+" the blank lines before the comment are the value's.
+    const at = rows.findIndex((r) => r.includes("@")), blank = rows[at - 1]?.trim() === "" && !header.includes("+") ? at - 1 : at;
+    const renamed = writeView(source, "name", "New");
+    expect(renamed, what).toBe(lines(["  name: New", ...rows.slice(blank)]));
+    expect(readYaml(renamed), what).toEqual({ views: [{ ...view, name: "New" }] });
+    // Another change leaves the value and the comment.
+    expect(readYaml(writeView(source, "limit", 5)), what).toEqual({ views: [{ ...view, limit: 5 }] });
+    expect(writeView(source, "limit", 5).startsWith(source), what).toBe(true);
+  }
+  // Less deep, and no comment.
+  expect(() => readYaml("a:\n  b: |\n      x\n    y\n")).toThrow("Unexpected indentation at line 4");
+  expect(() => readYaml("a:\n  b: |\n      x\n    # c\n      y\n")).toThrow("Unexpected indentation at line 5");
+});
+
+it("folds and keeps lines, white space and tabs in a value of several lines as YAML does", () => {
+  const read = (header: string, ...rows: string[]) => readYaml(`a: ${header}\n${rows.join("\n")}\nb: 1\n`).a;
+  // The YAML 1.2 specification's example 8.10.
+  const bullets = ["", "  folded", "  line", "", "  next", "  line", "    * bullet", "", "    * list", "    * lines", "", "  last", "  line", "", "# Comment"];
+  expect(read(">", ...bullets)).toBe("\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line\n");
+  expect(read("|", ...bullets)).toBe("\nfolded\nline\n\nnext\nline\n  * bullet\n\n  * list\n  * lines\n\nlast\nline\n");
+  expect(read(">-", "  a", "", "", "  b")).toBe("a\n\nb");
+  // White space past the text's column is text, up to it a blank line; a tab is no indentation.
+  expect(read("|-", "  a", "    ", "  b", "  ", " ")).toBe("a\n  \nb");
+  expect(read("|", "  a", "    ")).toBe("a\n  \n");
+  expect(read("|-", "  \ta", "  b")).toBe("\ta\nb");
+  expect(read("|", "")).toBe("");
+});
+
 // S1208 TD review r11: a new block was written before the `---` or after the `...`.
 it("a new top-level block stays inside the file's document", () => {
   const groupBy = { property: "note.a", direction: "ASC" }, keep = ["views:", "- type: table", "  name: Keep"];

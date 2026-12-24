@@ -1,3 +1,4 @@
+import { calloutHeader } from "../editor/calloutText";
 import { splitFrontmatter } from "../editor/frontmatter";
 import { linkLabel, markdownSyntax } from "../editor/syntax";
 import { markdownLinks, type MarkdownLink } from "./linksTags";
@@ -23,8 +24,6 @@ const OTHER = /^(?:LinkReference|Autolink|URL|HTMLBlock|HTMLTag|MathBlock|Inline
  * link to a block finds (`headingPos`, any id) or Reading view hides (`blockIdStart`), so not an inline footnote, `^[`.
  */
 const BLOCK_ID = /(?<!\S)\^(?!\[)\S+[^\S\r\n]*(?=[\r\n]|$)/g;
-/** The type of a callout, from its quote's ">" (`calloutHeader`). */
-const CALLOUT = /^>\s*\[![^\]\r\n]*\]/;
 
 /** Where a link may go on to the next line. */
 const BLOCK = /^(?:Paragraph|Task|SetextHeading\d)$/;
@@ -84,8 +83,10 @@ export function* spansWork(text: string): Generator<void, NoteSpans> {
       if (node.name === "QuoteMark") blank.push(range);
       // A box has a space after it: the one the parser is given for a "\r" is none.
       if (node.name === "TaskMarker" && /[ \t]/.test(text[range.to])) other.push(range);
-      const callout = node.name === "Blockquote" && CALLOUT.exec(text.slice(range.from, range.to));
-      if (callout) other.push({ from: range.from, to: range.from + callout[0].length });
+      if (node.name === "Blockquote") {
+        const line = /^.*/.exec(text.slice(range.from, range.to))![0];
+        if (calloutHeader(line)) other.push({ from: range.from, to: range.from + line.indexOf("]") + 1 });
+      }
       const label = node.name === "LinkReference" && node.node.getChild("LinkLabel");
       if (label) defined.add(linkLabel(text.slice(start + label.from + 1, start + label.to - 1)));
       if (node.name === "FootnoteDef") defined.add(linkLabel(/\[(.*?)\]:/.exec(text.slice(range.from, range.to))![1]));

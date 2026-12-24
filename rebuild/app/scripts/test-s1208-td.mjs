@@ -590,6 +590,27 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const groupedWant = '---\nformulas: {}\nviews:\n  - type: table\n    name: View\n    groupBy:\n      property: file.name\n      direction: ASC\n...\n';
   check(await wait(async () => await saved('TD/Marked group.base') === groupedWant, 3000), `and so is a first grouping (${JSON.stringify(await saved('TD/Marked group.base'))})`);
   await press('Escape'); await press('Escape');
+  // A comment that ends a name of several lines, its text's column found or given: the base opens, and a rename keeps it.
+  for (const [i, header] of ['|-', '|4-'].entries()) {
+    const path = `TD/Lines ${i}.base`, rest = '    # Keep this comment\n  order: [file.name]\n';
+    await add({ [path]: `views:\n- type: table\n  name: ${header}\n      Inbox\n      # data\n${rest}` });
+    const name = () => run(() => [...document.querySelectorAll('.bases-view-name')].find(e => e.getClientRects().length)?.textContent);
+    const opened = async want => { await run(path => ws.open(path), path); return wait(async () => await run(() => ws.active.viewFile) === path && await name() === want && await baseShown('.bases-table'), 3000); };
+    check(await opened('Inbox\n# data'), `a base opens with a comment under a name after ${header} (${JSON.stringify(await name())})`);
+    await sleep(300);
+    await click(await visible('.bases-view-name'));
+    await move(await point('.bases-view-option'));
+    await click('.bases-view-options');
+    await wait(() => run(() => document.activeElement?.getAttribute('aria-label') === 'View name'), 2000);
+    await chord('a');
+    await send('Input.insertText', { text: 'New' });
+    const want = `views:\n- type: table\n  name: New\n${rest}`;
+    check(await wait(async () => await saved(path) === want, 3000), `a rename takes the name's lines and leaves the comment (${JSON.stringify(await saved(path))})`);
+    await press('Escape'); await press('Escape');
+    await run(async () => { ws.closeTab(ws.active); await ws.open('TD/Alias note.md'); });
+    const gone = await wait(async () => !(await baseShown('.bases-view')), 2000);
+    check(gone && await opened('New') && await saved(path) === want, 'and it opens again under the new name');
+  }
   // A list that doubles 30 times would be a billion items written out: the base opens and says so.
   const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";
   for (const type of ['table', 'cards']) {
