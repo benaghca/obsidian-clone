@@ -97,6 +97,10 @@ test("an embedded block is not looked for in a heading's text", () => {
   expect(embedSection("^abc\nmore\n---\n\nReal block. ^abc", "^abc")).toEqual({ text: "Real block.", line: 4 });
   expect(embedSection("## Title ^abc\n\nLater. ^abc", "^abc")?.text).toBe("## Title");
   expect(embedSection("Title\n^abc\n---\n", "^abc")?.text).toBe("Title");
+  // In another case, its own spelling taken off with it.
+  expect(embedSection("^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^AbC\n", "^abc")).toEqual({ text: "Real block.", line: 7 });
+  expect(embedSection("^abc\n---\n\nHERE\n\nReal block.\n\n^AbC\n", "^abc")).toEqual({ text: "Real block.", line: 5 });
+  expect(["^ABC", "^abc", "^Abc", "^aBC"].map((id) => embedSection("One. ^ABC\n\nTwo. ^abc\n\nThree.\n\n^Abc\n", id)?.text)).toEqual(["One.", "Two.", "Three.", "One."]);
   // No block has it: the heading that reads so.
   expect(embedSection("^abc\n---\nbody\n", "^abc")).toEqual({ text: "^abc\n---\nbody", line: 0 });
 });

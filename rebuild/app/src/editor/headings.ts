@@ -69,14 +69,13 @@ export function targetOf(state: EditorState, { label, from }: NoteHeading): stri
 
 /**
  * Start of the line a link's "#..." names: a heading's (`findHeading`), or for
- * "^id" that of the block carrying an inline or standalone ID.
- * Ids inside a code fence are not ids, nor is a heading's text, which is
- * gone to when no block has the id. A standalone id on line 1 resolves
+ * "^id" that of the block carrying an inline or standalone ID
+ * (`findBlock`), or of the heading that reads so when none does. A standalone id on line 1 resolves
  * there; blank lines above an id are skipped, and with no block above it
  * the id does not resolve.
  */
 export function headingPos(state: EditorState, target: string): number | null {
-  const headings = headingsIn(state), id = looseBlock(target)?.toLowerCase();
+  const headings = headingsIn(state), id = looseBlock(target);
   const heading = () => findHeading(headings, target)?.from ?? null, block = () => (id ? blockPos(state.doc, id, headings) : null);
   return isBlockTarget(target) ? block() ?? heading() : heading() ?? block();
 }
@@ -106,31 +105,34 @@ export function codeFenceMask(lines: readonly string[]): { inside: boolean[]; st
   return { inside, start };
 }
 
-/** Offset of the block named by a lowercased "^id". */
-function blockPos(doc: Text, want: string, headings: readonly NoteHeading[]): number | null {
-  const mark = ` ${want}`;
-  const lines: string[] = [];
-  const from: number[] = [];
-  let pos = 0;
-  for (const text of doc.iterLines()) {
-    lines.push(text);
-    from.push(pos);
-    pos += text.length + 1;
+/**
+ * The line (from 0) that carries a block's "^id", at its end or alone: jumps and embeds both ask here. The first in any
+ * case, unless one has it as it is written. An id in a code fence is none, nor is a heading's own text.
+ */
+export function findBlock(lines: readonly string[], headings: readonly NoteHeading[], id: string): { at: number; fenced: ReturnType<typeof codeFenceMask> } | null {
+  const fenced = codeFenceMask(lines), want = id.toLowerCase();
+  let first = -1;
+  for (let i = 0, from = 0; i < lines.length; from += lines[i].length + 1, i++) {
+    const text = lines[i].trimEnd(), own = text.slice(-id.length), before = text.slice(0, -id.length);
+    if (own.toLowerCase() !== want || (before.trim() && !before.endsWith(" ")) || fenced.inside[i] || isHeadingText(headings, from, id)) continue;
+    if (own === id) return { at: i, fenced };
+    if (first < 0) first = i;
   }
-  const fenced = codeFenceMask(lines);
-  for (let i = 0; i < lines.length; i++) {
-    if (fenced.inside[i]) continue;
-    const text = lines[i], inline = text.trimEnd().toLowerCase().endsWith(mark);
-    if (!(inline || text.trim().toLowerCase() === want) || isHeadingText(headings, from[i], want)) continue;
-    if (inline) return from[i];
-    let top = i - 1;
-    while (top >= 0 && !lines[top].trim()) top--;
-    if (top < 0) return i === 0 ? from[i] : null;
-    // The opener recorded while scanning, so a longer closer or a content
-    // line that merely starts with the marker does not move the block.
-    if (fenced.inside[top]) top = fenced.start[top];
-    else while (top > 0 && lines[top - 1].trim() && !fenced.inside[top - 1]) top--;
-    return from[top];
-  }
-  return null;
+  return first < 0 ? null : { at: first, fenced };
+}
+
+/** Offset of the block named by "^id". */
+function blockPos(doc: Text, id: string, headings: readonly NoteHeading[]): number | null {
+  const lines = [...doc.iterLines()], found = findBlock(lines, headings, id);
+  if (!found) return null;
+  const { at, fenced } = found, start = (line: number) => doc.line(line + 1).from;
+  if (lines[at].trimEnd().slice(0, -id.length).endsWith(" ")) return start(at);
+  let top = at - 1;
+  while (top >= 0 && !lines[top].trim()) top--;
+  if (top < 0) return at === 0 ? 0 : null;
+  // The opener recorded while scanning, so a longer closer or a content
+  // line that merely starts with the marker does not move the block.
+  if (fenced.inside[top]) top = fenced.start[top];
+  else while (top > 0 && lines[top - 1].trim() && !fenced.inside[top - 1]) top--;
+  return start(top);
 }

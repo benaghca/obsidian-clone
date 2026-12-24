@@ -102,6 +102,9 @@ test.each([
   ["a # heading", "## ^abc\n\nReal block. ^abc\n", 3],
   ["the first line of a heading of two", "^abc\nmore\n---\n\nReal block. ^abc\n", 5],
   ["the end of a line in a heading of two", "One ^abc\ntwo\n===\n\nReal block. ^abc\n", 5],
+  ["a heading, the id written in another case", "^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^AbC\n", 8],
+  ["a heading, the id alone and in another case", "^abc\n---\n\nHERE\n\nReal block.\n\n^AbC\n", 6],
+  ["a heading in another case itself", "^ABC\n---\n\nReal block. ^aBc\n", 4],
   ["a heading, before an id on a line of its own", "^abc\n---\n\nReal block.\n\n^abc\n", 4],
 ])("a block's id is not looked for in a heading's text: %s", (_, text, line) => {
   const state = stateOf(text);
@@ -111,4 +114,9 @@ test.each([
 test("the id at the end of a heading is its own, and one on the first line is an id", () => {
   for (const text of ["## Title ^abc\n", "Title ^abc\n---\n", "Title\n^abc\n---\n", "Title ^abc\n\nLater. ^abc\n", "^abc\n\nLater. ^abc\n", "^abc\n---\n"]) expect(headingPos(stateOf(text), "^abc")).toBe(0);
   expect(headingPos(stateOf("Intro.\n\n## Title ^my_id\n"), "^my_id")).toBe(8);
+});
+
+test("of ids alike but for their case, the one written as the target is meant", () => {
+  const state = stateOf("One. ^ABC\n\nTwo. ^abc\n\nThree.\n\n^Abc\n");
+  expect(["^ABC", "^abc", "^Abc", "^aBC"].map((id) => state.doc.lineAt(headingPos(state, id)!).number)).toEqual([1, 3, 5, 1]);
 });

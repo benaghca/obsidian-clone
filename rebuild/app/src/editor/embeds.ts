@@ -27,7 +27,7 @@ import { createPdfFrame, showPdf } from "../pdfFrame";
 import { pdfAt, pdfPlace } from "../pdfPlace";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
-import { codeFenceMask, findHeading, isBlockTarget, isHeadingText, looseBlock, type NoteHeading, noteHeadings } from "./headings";
+import { findBlock, findHeading, isBlockTarget, looseBlock, type NoteHeading, noteHeadings } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
 import { calloutHeader, calloutParts } from "./calloutText";
@@ -66,14 +66,14 @@ export interface NotePart {
  * next heading of its level or above), or for "^id" that block. An inline id
  * is the paragraph ending in " ^id", without the id. A standalone id is the
  * block above it; blank lines in between are skipped, and a code fence is
- * the whole fence. Ids inside a code fence are not ids. A standalone id on
- * the first line is an empty block at line 0. A heading's own text is no id
- * (`isHeadingText`). Null if there is no such heading or block.
+ * the whole fence. `findBlock` tells what is an id. A standalone one on
+ * the first line is an empty block at line 0. Null if there is no such
+ * heading or block.
  */
 export function embedSection(text: string, sub: string): NotePart | null {
   const lines = text.split("\n"), doc = Text.of(lines), headings = headingsOf(text, doc);
   const heading = () => headingPart(lines, doc, headings, sub);
-  const block = () => blockPart(lines, doc, headings, looseBlock(sub));
+  const block = () => blockPart(lines, headings, looseBlock(sub));
   return isBlockTarget(sub) ? block() ?? heading() : heading() ?? block();
 }
 
@@ -92,16 +92,14 @@ function headingPart(lines: string[], doc: Text, headings: NoteHeading[], sub: s
   return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
 }
 
-function blockPart(lines: string[], doc: Text, headings: NoteHeading[], id: string | undefined): NotePart | null {
-  if (!id) return null;
-  const mark = ` ${id}`;
-  const fenced = codeFenceMask(lines);
-  const at = lines.findIndex((text, i) => !fenced.inside[i] && (text.trimEnd().endsWith(mark) || text.trim() === id) && !isHeadingText(headings, doc.line(i + 1).from, id));
-  if (at < 0) return null;
+function blockPart(lines: string[], headings: NoteHeading[], id: string | undefined): NotePart | null {
+  const found = id && findBlock(lines, headings, id);
+  if (!found) return null;
+  const { at, fenced } = found;
   const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
   let a = at;
   let b = at;
-  if (lines[at].trim() === id) {
+  if (lines[at].trim().length === id.length) {
     b--;
     while (b >= 0 && !lines[b].trim()) b--;
     // Line 1 has no block above it, but the id is still there.
@@ -112,7 +110,7 @@ function blockPart(lines: string[], doc: Text, headings: NoteHeading[], id: stri
   } else {
     while (a > 0 && inPara(a - 1)) a--;
     while (b + 1 < lines.length && inPara(b + 1)) b++;
-    lines[at] = lines[at].trimEnd().slice(0, -mark.length);
+    lines[at] = lines[at].trimEnd().slice(0, -id.length - 1);
   }
   return { text: lines.slice(a, b + 1).join("\n"), line: a };
 }

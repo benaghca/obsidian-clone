@@ -440,3 +440,26 @@ All through gheavy.
 
 ## Net change with int3
 App source without tests, against 97b29469: +73 −58 over 3 files.
+
+# Integration review int4 fixes (`FIX_TG_int4.md`, `REVIEW_TG_int4.md`)
+
+The finding held up and is fixed. No Rust file changed.
+
+- **What was wrong.** A link found a block's id in any case, an embed only as written. int3 made an embed go to the heading that reads as the id when no block has it, so with `Real block. ^AbC` below such a heading
+  `![[Note#^abc]]` showed the heading's section, where `[[Note#^abc]]` went to the block. An embed whose id differs in case found nothing before int3 either.
+- **Now** (`findBlock` in `editor/headings.ts`): one search for the line that has the id, inline or alone, for links and embeds both. The id is cut off an embed as the note spells it.
+- **An id written as the target is comes first**, before one that differs in case only. Without that, an embed of `^abc` would have changed to an earlier `^ABC`. For links this is new: they went to the first of the two.
+- **Left as it is, as on main:** for an id alone on a line below a paragraph that follows a `## ` line without a blank between, the link goes to the `## ` line and the embed shows the paragraph.
+
+## Tests of int4
+All through gheavy.
+- **`test-s1208-tg`, part 13**, 4 more checks: the note of int3 with `^AbC` at the end of the block's line, and alone below it: the link's line, and the embed's text, which is `Real block.` and nothing more.
+  **On 5c51d8c9's source** both embeds fail, showing the heading's section; the links pass there and are guards.
+- **Unit tests:** `headings.test.ts` has 3 more notes for links (guards: they pass on 5c51d8c9) and one of ids alike but for their case; `blocks.test.ts` has the same for embeds. That one, and the embeds', fail on 5c51d8c9.
+- `tsc`: pass. `vitest`: 2535 of 2535. `test-s1208-tg`: 116 checks pass. `test-s1208-tf`: 103. `audit:offline`: pass.
+- Also run, the list of int3, with the same counts: `test-s1208-te`, `test-links-embeds-edge` and `-browser`, `test-link-subpaths`, `test-link-display`, `test-nested-hover`, `test-canvas-hover`, `-cards`, `-drops` and `-lazy`,
+  `test-reading`, `test-reading-blocks`, `test-s1208-sl`, `-sr`, `-sw` and `-sz`, `test-r27c`, `test-startup-chunk`: pass.
+- **Not run:** the rest of the `npm test` list, the real app, and `cargo test`, as no Rust file changed.
+
+## Net change with int4
+App source without tests, against 5c51d8c9: +43 −43 over 2 files.
