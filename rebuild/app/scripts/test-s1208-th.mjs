@@ -19,7 +19,7 @@
 // table's "Edit this block" on hover; a nested callout's fold when the text above it changes; one recording embedded twice.
 // From review r2: a clipboard that answers after the selection moved within its cell; a long table's menu, which waited for
 // the whole table to be drawn again; a playing recording whose embed is fenced out.
-// From review r4: a clipboard that answers as another cell is right-clicked; the menu of a cell its row is too short for.
+// From review r4: a clipboard that answers as another cell is right-clicked; the menu of a cell its row is too short for (from r5, in a callout's table too).
 // From review r3: a right-click, and a playing recording, in a cell after one that was typed in; the menu of a second table
 // while a long one is being edited.
 import { withBrowser, sleep } from './browser.mjs';
@@ -250,6 +250,54 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     await sleep(150);
     check(await doc() === SHORT.replace(`${row}\n`, `${want.replace('ZZ', 'q r')}\n`), `and typing goes on in it (${JSON.stringify(await doc())})`);
   }
+  // The same in a callout's table, which is drawn without the quote's prefixes and its title: the paste goes in the clicked
+  // cell's place in the quoted line. The title is long, as the table's own offsets counted from the callout's start end in it.
+  const TITLE = '[!note] A sufficiently long title to make the misplaced insertion easy to spot';
+  const cellPoint = (row, col) => run((row, col) => { const r = [...document.querySelectorAll('.cm-table-widget tr')][row]?.cells[col]?.getBoundingClientRect(); return r && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, row, col);
+  for (const [how, q, row, col, clip, want] of [
+    ['a missing cell, no closing pipe', '> ', '| one | two', 2, 'ZZ', '| one | two | ZZ |'],
+    ['a missing cell, a closing pipe', '> ', '| one | two |', 2, 'ZZ', '| one | two | ZZ |'],
+    ['a missing cell, lines and pipes pasted', '> ', '| one | two', 2, 'x | y\nz', '| one | two | x \\| y<br>z |'],
+    ['a missing cell, two short', '> ', '| one |', 2, 'ZZ', '| one |  | ZZ |'],
+    ['a missing cell of a nested callout', '> > ', '| one | two', 2, 'ZZ', '| one | two | ZZ |'],
+    ['an empty cell', '> ', '| one |  | three |', 1, 'ZZ', '| one | ZZ | three |'],
+  ]) {
+    const quoted = `Above\n\n${q === '> ' ? '' : '> [!tip] Outer\n'}${q}${TITLE}\n${q}| a | b | c |\n${q}| --- | --- | --- |\n${q}${row}\n${q}| x | y | z |\n\nBelow\n`;
+    await run((clip) => { navigator.clipboard.readText = async () => clip; }, clip);
+    await open(`TH/Quoted ${how}.md`, quoted, 400);
+    await click(await cellPoint(1, col), 'right');
+    await sleep(150);
+    check(await doc() === quoted, `a right-click in ${how} in a callout leaves the note as it was`);
+    await choose('Paste as plain text');
+    await sleep(200);
+    check(await doc() === quoted.replace(`${q}${row}\n`, `${q}${want}\n`), `Paste in ${how} in a callout makes that row ${JSON.stringify(want)}, the title and prefixes as they were (${JSON.stringify(await doc())})`);
+    await chord('z');
+    await sleep(200);
+    check(await doc() === quoted, `and one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+  }
+  // A cell with text: where the press was in it.
+  await run(() => { navigator.clipboard.readText = async () => 'ZZ'; });
+  const FULL = `Above\n\n> ${TITLE}\n> | a | b |\n> | --- | --- |\n> | one | milk |\n\nBelow\n`;
+  await open('TH/Quoted text.md', FULL, 400);
+  await click(await inText('.cm-table-widget td', 'milk', 2), 'right');
+  await sleep(150);
+  await choose('Paste as plain text');
+  await sleep(200);
+  check(await doc() === FULL.replace('milk', 'miZZlk'), `Paste in a callout's cell goes to the character right-clicked (${JSON.stringify(await doc())})`);
+  // Another file's table, embedded: its rows are not the note's to edit, whatever their text.
+  await open('TH/Other table.md', '| a | b | c |\n| --- | --- | --- |\n| one | two\n', 300);
+  const HOST = `Above\n\n![[Other table]]\n\n| a | b | c |\n| --- | --- | --- |\n| one | two\n\nBelow\n`;
+  await open('TH/Embeds a table.md', HOST, 800);
+  const inEmbed = await run(() => !!document.querySelector('.markdown-embed .cm-table-widget'));
+  await click(await cellPoint(1, 2), 'right');
+  await sleep(150);
+  now = await editor();
+  check(inEmbed && now.doc === HOST && now.from === HOST.indexOf('![[') && now.to === now.from, `a right-click in an embedded file's table has its place at the embed (${JSON.stringify([inEmbed, now.from, now.to])})`);
+  await choose('Paste as plain text');
+  await sleep(200);
+  const other = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
+  check((await doc()).endsWith(HOST.slice(HOST.indexOf('\n\n| a'))) && other === '| a | b | c |\n| --- | --- | --- |\n| one | two\n', `and Paste there changes no table, here or in that file (${JSON.stringify([await doc(), other])})`);
+  await press('Escape');
   await open('TH/Short column.md', 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two\n| x | y | z |\n', 400);
   await click(await run(() => { const r = document.querySelectorAll('.cm-table-widget tr')[1].lastElementChild.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }), 'right');
   await sleep(150);
@@ -705,17 +753,19 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     await sleep(200);
     const drawn = await played();
     // No other cell is drawn again for a key: neither the player's nor one with nothing to do with it.
-    await run(() => { window.__others = 0; window.__seen = new MutationObserver((records) => { __others += records.length; }); for (const td of document.querySelectorAll('.cm-table-widget td')) if (!td.querySelector('.cm-table-cell')) __seen.observe(td, { childList: true, subtree: true, characterData: true }); });
+    await run(() => { window.__other = [...document.querySelectorAll('.cm-table-widget td')].find((td) => td.textContent === 'other'); window.__others = 0; window.__seen = new MutationObserver((records) => { __others += records.length; }); for (const td of document.querySelectorAll('.cm-table-widget td')) if (!td.querySelector('.cm-table-cell')) __seen.observe(td, { childList: true, subtree: true, characterData: true }); });
     await keys();
     await sleep(300);
     const others = await run(() => { __others += __seen.takeRecords().length; __seen.disconnect(); return __others; });
     const text = await doc();
     const typed = await played();
     const own = await run(() => document.querySelector('.cm-content audio') === __first);
+    // The cell itself, not one drawn in its place (its row replaced whole would escape the observer).
+    const same = await run(() => !!window.__other && __other.isConnected && [...document.querySelectorAll('.cm-table-widget td')].at(-1) === __other && __other.textContent === 'other');
     await click(await playButton('.cm-content audio'));
     await sleep(300);
     const after = await played();
-    check(text === `Top\n\n| said |\n| --- |\n| ${edited} |\n| ![[Talk.wav]] |\n| other |\n\nEnd\n` && others === 0 && drawn.playing && typed.playing && typed.count === 1 && own && !after.playing && after.count === 1, `a cell above a playing recording made ${how}, its own controls still pause it (${JSON.stringify([text, others, drawn, typed, own, after])})`);
+    check(text === `Top\n\n| said |\n| --- |\n| ${edited} |\n| ![[Talk.wav]] |\n| other |\n\nEnd\n` && others === 0 && same && drawn.playing && typed.playing && typed.count === 1 && own && !after.playing && after.count === 1, `a cell above a playing recording made ${how}, its own controls still pause it (${JSON.stringify([text, others, same, drawn, typed, own, after])})`);
   }
 
   await run(() => ws.open('TH/shot.png'));

@@ -178,9 +178,33 @@ const cellBounds = new WeakMap<Text, { from: number; to: number }>();
 /**
  * A right-clicked cell its row is too short for, kept with the note text it was clicked in. Its place in the note is
  * the row's end, which is the cell before it to whoever reads the row alone; the row gets it with its first text (S1208
- * TH review r4).
+ * TH review r4). `from`: where the row starts, after a quote's prefix.
  */
-const lackedCell = new WeakMap<Text, { at: number; cell: Cell }>();
+const lackedCell = new WeakMap<Text, { from: number; at: number; cell: Cell; aimed?: boolean }>();
+/** The menu's paste into `view`, where the right-click was in a cell its row lacks (a callout's table, which has no cell editor): it goes in that cell. */
+export function aimPaste(view: EditorView) {
+  const lacked = lackedCell.get(view.state.doc), { main } = view.state.selection;
+  if (lacked && main.empty && main.head === lacked.at) lacked.aimed = true;
+}
+/** That paste, however it comes (text, rich text, a saved picture's embed): the row's missing cells with it, one step to undo (S1208 TH review r5). */
+const aimedPaste = EditorState.transactionFilter.of((tr) => {
+  const lacked = lackedCell.get(tr.startState.doc);
+  if (!lacked?.aimed) return tr;
+  if (!tr.docChanged) {
+    if (tr.selection && tr.selection.main.head !== lacked.at) lacked.aimed = false;
+    return tr;
+  }
+  const lacks = missingCell(tr.startState.sliceDoc(lacked.from, lacked.at), lacked.cell.col);
+  let body: string | null = null, n = 0;
+  tr.changes.iterChanges((from, to, _f, _t, insert) => { n++; if (from === lacked.at && to === from) body = insert.toString(); });
+  if (!lacks || body === null || n !== 1 || !tr.isUserEvent("input.paste")) return tr;
+  const text = cellSource(body);
+  return {
+    changes: { from: lacked.at, insert: lacks.insert.slice(0, lacks.caret) + text + lacks.insert.slice(lacks.caret) },
+    selection: { anchor: lacked.at + lacks.caret + text.length },
+    userEvent: "input.paste", scrollIntoView: true, annotations: isolateHistory.of("full"),
+  };
+});
 const cellEditors = new WeakMap<EditorView, EditorView>();
 /** The editor of the table cell being edited in `view`: what cuts, copies and pastes there (a paste is escaped to stay in its cell). */
 export const cellEditor = (view: EditorView) => {
@@ -241,6 +265,16 @@ export class TableWidget extends BlockWidget {
       return lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + offset;
     };
     const cellPos = (td: HTMLElement) => start() + cellOffset(td);
+    /** Whether the table's text is the note's as it stands: not in a quote's lines (a callout), nor another file's (an embed). */
+    const direct = () => view.state.sliceDoc(start(), start() + widget.text.length) === widget.text;
+    /** The table's row `row` in the note when it is not `direct`: where it starts there and in the table's text; null when it is not the note's. */
+    const quotedRow = (row: number) => {
+      const lines = widget.text.split("\n"), n = row === 0 ? 0 : row + 1;
+      const text = lines[n].trimEnd();
+      const offset = lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0);
+      const end = sourceSpan(view, dom, offset + text.length)?.to;
+      return end === undefined || view.state.sliceDoc(end - text.length, end) !== text ? null : { text, offset, from: end - text.length, to: end };
+    };
     /**
      * The re-pad due as the caret leaves the table's cells (Escape, an arrow out, a click elsewhere), as Tab and
      * Enter re-pad: the row stayed padded wider in the source (S1208 SS; Obsidian keeps a table aligned however a
@@ -328,7 +362,7 @@ export class TableWidget extends BlockWidget {
       if (lines[n] !== undefined && !missingCell(lines[n], lacking.col)) return;
       const { doc, selection: { main } } = view.state;
       const at = start() + lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + (lines[n] ?? "").trimEnd().length;
-      if (lines[n] !== undefined && main.empty && main.head === at) lackedCell.set(doc, { at, cell: lacking });
+      if (lines[n] !== undefined && main.empty && main.head === at) lackedCell.set(doc, { from: doc.lineAt(at).from, at, cell: lacking });
       else { lacking = null; lackedCell.delete(doc); }
     };
     const sync = () => {
@@ -538,7 +572,7 @@ export class TableWidget extends BlockWidget {
               if (inner !== cellView || !range) return;
               const at = range.from;
               const lacked = tr.docChanged ? lackedCell.get(view.state.doc) : undefined;
-              const lacks = lacked?.at === at ? missingCell(view.state.doc.lineAt(at).text, lacked.cell.col) : null;
+              const lacks = lacked?.at === at ? missingCell(view.state.sliceDoc(lacked.from, at), lacked.cell.col) : null;
               if (lacks) {
                 // The row's pipes come with the cell's first text, one step to undo (review r4).
                 const typed = tr.state.doc.toString(), from = at + lacks.caret, { anchor, head } = tr.state.selection.main;
@@ -657,14 +691,12 @@ export class TableWidget extends BlockWidget {
       // where typed keys went into its title (S1208 SY). An embed's table still goes to the embed.
       const row = (td.parentElement as HTMLTableRowElement).rowIndex;
       const col = td.cellIndex;
-      if (view.state.sliceDoc(start(), start() + widget.text.length) !== widget.text) {
-        const lines = widget.text.split("\n"), n = row === 0 ? 0 : row + 1;
-        const lacks = missingCell(lines[n], col);
+      if (!direct()) {
+        const lacks = missingCell(widget.text.split("\n")[row === 0 ? 0 : row + 1], col);
         if (!lacks) { editAt(view, sourceSpan(view, dom, cellOffset(td))?.to ?? start()); return; }
         // A cell the row is too short for (the caret went into the cell before it): the row gets it, in the quoted line.
-        const text = lines[n].trimEnd();
-        const end = sourceSpan(view, dom, lines.slice(0, n).reduce((sum, l) => sum + l.length + 1, 0) + text.length)?.to;
-        if (end === undefined || view.state.sliceDoc(end - text.length, end) !== text) { editAt(view, start()); return; }
+        const end = quotedRow(row)?.to;
+        if (end === undefined) { editAt(view, start()); return; }
         view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table" });
         view.focus();
         return;
@@ -704,14 +736,25 @@ export class TableWidget extends BlockWidget {
           // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
           // when the menu is on screen, or something in the menu needs it (review r2).
           dismissedAt = null;
-          const end = td && painted?.home?.at(Number(td.dataset.end));
           const row = td ? (td.parentElement as HTMLTableRowElement).rowIndex : 0;
-          lacking = td && row && missingCell(widget.text.split("\n")[row + 1], td.cellIndex) && view.state.sliceDoc(start(), start() + widget.text.length) === widget.text ? { row, col: td.cellIndex } : null;
+          const missing = td && row && missingCell(widget.text.split("\n")[row + 1], td.cellIndex) ? { row, col: td.cellIndex } : null;
+          let from = view.state.doc.lineAt(pos).from;
+          let end = td && start() + (painted?.home?.at(Number(td.dataset.end)) ?? 0);
+          if (td && !direct()) {
+            // In a callout the row is found in the quoted lines: the table's own offsets ended in the title (review r5).
+            // Another file's table is not text to edit here: the embed is.
+            const quoted = quotedRow(row);
+            const base = quoted ? quoted.from - quoted.offset : 0;
+            if (quoted) from = quoted.from;
+            pos = quoted ? base + cellOffset(td) : start();
+            end = quoted && base + Number(td.dataset.end);
+            lacking = quoted && missing;
+          } else lacking = missing;
           // The menu's items go by the note's text: said before they are made.
-          if (lacking) lackedCell.set(view.state.doc, { at: pos, cell: lacking });
+          if (lacking) lackedCell.set(view.state.doc, { from, at: pos, cell: lacking });
           else {
             lackedCell.delete(view.state.doc);
-            if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, start() + end));
+            if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, end));
           }
           waiting = true;
           revoked = !!inner;
@@ -1210,6 +1253,7 @@ export const tableKeys = [
   tableSource,
   cellGuards,
   guardHistory,
+  aimedPaste,
   tableUpdates,
   belowTable,
   cellInView,

@@ -29,7 +29,7 @@ The round brief is `rebuild/S1208_TH_TASK.md`. The findings, ranked, with steps 
 | 16 | A long table keeps the cell in view instead of jumping to its end (review r2) | `editor/tables.ts` (`cellInView`) |
 | 17 | A recording in a table can be played (review r2) | `editor/tables.ts`, `styles/blocks.css` |
 
-Net source change, reviews r1 to r4 included: +621 −192 in 16 files (+429), comments included; about 33 of the added lines are TD's hunks. Tests add +786 −2: 735 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
+Net source change, reviews r1 to r5 included: +676 −198 in 16 files (+478), comments included; about 33 of the added lines are TD's hunks. Tests add +836 −2: 785 in the new `scripts/test-s1208-th.mjs`, 50 in two unit-test files, one `package.json` entry.
 
 ## Before and after
 
@@ -50,7 +50,7 @@ Net source change, reviews r1 to r4 included: +621 −192 in 16 files (+429), co
 
 `format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 121 checks now; the 25 of review r4 were run on 52521456 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 142 checks now; the 25 of review r4 were run on 52521456 and the 21 of review r5 on 535b0431 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
 | Commit | Pass | Fail | What fails there that the next commit fixed |
 |---|---|---|---|
@@ -69,7 +69,8 @@ The real Tauri debug build in the private headless sway, by the revision last ch
 
 | Revision | Checked |
 |---|---|
-| Now (r4) | The menu of a cell its row is too short for, with and without a closing pipe: opening it, Paste, one undo, typing, leaving. A held Cut and paste answered after another cell was right-clicked |
+| Now (r5) | Paste as plain text in a callout's table, in a cell its row is too short for, with and without a closing pipe, and one undo |
+| r4 | The menu of a cell its row is too short for, with and without a closing pipe: opening it, Paste, one undo, typing, leaving. A held Cut and paste answered after another cell was right-clicked |
 | r3 | Menus with a long table's cell open; paste after an earlier cell grew and shrank; late fallback Cut, five cases; scrolling in a long table; the cell of a recording |
 | r3, before the last speed-up (`eq` in `render.ts`) | Tables in canvas cards: in a 96 px card the `[[` menu shows under the cell; in a taller one a click and typing keep the cell in view, and Tab goes to the table's end (finding D) |
 | r2 | Late Paste as plain text: the same cell, another cell, the text below, and nothing touched. Ctrl+T, Ctrl+W and F2 with a recording's tab clicked |
@@ -187,6 +188,29 @@ In Chromium, 13,233 changes were made to the tables before the menu's first fram
 - In the real app the held Cut and paste were answered some 300 ms after the right-click, not before the first frame: that moment is proved in Chromium only.
 
 `npm run audit:offline` passes. The full `npm test` chain: 134 of 139 parts pass, vitest 2393/2393. The failures are the four known on main and `test-canvas-cards` again, at "Six on-screen link cards load a frame". That one is not this branch's: run ten times each, five of them with every core busy, it failed 4 times on main (cf9a999f) and once here.
+
+## Review r5 fixes
+
+**1. The menu in a table that is not the note's own lines.** A callout's table is drawn without the quote's prefixes and the title, and the menu added the table's own offsets to the callout's start. That was so for every cell, not only a missing one: Paste in a cell with text went into the title too.
+- **In a callout:** the clicked row is found in its quoted line (`quotedRow` in `editor/tables.ts`, which the left click uses too), and checked to have the same text there. The caret goes to the character pressed, or to the cell.
+- **A cell the row is too short for:** the menu's Paste writes the missing cells and the text, its pipes and line breaks escaped, as one change (`aimedPaste`). Title and prefixes are left alone, and one Ctrl+Z takes it back. Only the menu's Paste does so: the callout shows its source by then, and what is typed there, or pasted with Ctrl+V, goes where the caret is seen.
+- **In an embedded file:** its table is not text of this note. The caret goes to the embed, as with a left click. Before, Paste went as many characters past the embed, and changed the note's own table under it.
+- Left as it was: several lines pasted in a callout's cell that is there go into the source as they are, as with Ctrl+V.
+
+**2. The typing check (nit).** The unrelated cell must also be the same element, still in its place in the table, after the typing.
+
+**Tests.** 21 new checks, 142 in all. `tsc` is clean.
+
+| Version | Pass | Fail |
+|---|---|---|
+| 535b0431 | 133 | 9 |
+| Now | 142 | 0 |
+
+- The nine: Paste in a missing cell (no closing pipe, a closing pipe, lines and pipes pasted, two cells short, a nested callout), in an empty cell and in a cell with text; the caret's place for an embedded table, and Paste there. Each compares the whole note.
+- The other twelve pass on 535b0431 too: that the right-click alone changes nothing, and that one undo takes the paste back, wherever it went.
+- The nit's check passes there as well: it guards against a redraw that is not there.
+
+`npm run audit:offline` passes. The full `npm test` chain: 134 of 139 parts pass, vitest 2393/2393. The five failures are those of review r4: four known on main, and `test-canvas-cards`, which fails now and then on main too.
 
 ## Merging
 

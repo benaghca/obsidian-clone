@@ -14,7 +14,7 @@ import { IMAGE_EXT, resetSize } from "../editor/embeds";
 import type { ImageRef } from "../editor/host";
 import { linkAt } from "../editor/linkAt";
 import { mathAt } from "../editor/mathSyntax";
-import { cellEditor, editTable, type TableOp, tableModel, tableOps } from "../editor/tables";
+import { aimPaste, cellEditor, editTable, type TableOp, tableModel, tableOps } from "../editor/tables";
 import { newBase } from "../bases/new";
 import { copyNote, deleteFile, fileSettings, moveFile, newCanvas, newDrawing, newFolder } from "../fileOps";
 import { copyDrawingPng, exportDrawing } from "../drawing/export";
@@ -245,6 +245,11 @@ export function createMenus(host: MenuHost) {
     const formula = mathAt(view.state, pos);
     // In a table cell, the cell's own editor: a paste into the note's text put its line breaks and pipes into the row (S1208 TH).
     const typing = () => (table && cellEditor(view)) || view;
+    const pasteAt = (plain: boolean) => {
+      const at = typing();
+      aimPaste(at);
+      void paste(at, plain);
+    };
     const linkItems: MenuItems = !link
       ? []
       : link.kind === "internal"
@@ -322,8 +327,8 @@ export function createMenus(host: MenuHost) {
       SEPARATOR,
       !reading && { title: "Cut", icon: "scissors", disabled: !hasSelection, action: () => copySelection(typing(), true).catch(warn("cut")) },
       { title: "Copy", icon: "copy", disabled: !hasSelection, action: () => copySelection(typing(), false).catch(warn("copy")) },
-      !reading && { title: "Paste", icon: "clipboard-check", action: () => void paste(typing(), false) },
-      !reading && { title: "Paste as plain text", icon: "clipboard-type", action: () => void paste(typing(), true) },
+      !reading && { title: "Paste", icon: "clipboard-check", action: () => pasteAt(false) },
+      !reading && { title: "Paste as plain text", icon: "clipboard-type", action: () => pasteAt(true) },
       {
         title: "Select all",
         icon: "square-dashed",
