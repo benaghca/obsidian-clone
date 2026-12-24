@@ -21,7 +21,7 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
-import { headingTargets } from "./editor/headings";
+import { headingsIn, targetOf } from "./editor/headings";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
@@ -53,6 +53,7 @@ import type { IconName } from "./shell/icons";
 import { isMenuOpen } from "./shell/menu";
 import { openMergePrompt } from "./shell/mergePrompt";
 import { openMovePrompt } from "./shell/movePrompt";
+import { notice } from "./shell/notice";
 import type { Panes } from "./shell/pane";
 import { isPromptOpen } from "./shell/prompt";
 import { openQuickSwitcher } from "./shell/quickSwitcher";
@@ -357,11 +358,17 @@ export function registerAppCommands(parts: AppParts) {
   commands.suspended = () => isPromptOpen() || isMenuOpen();
 
   const lineAtCaret = () => ws.view.state.doc.lineAt(ws.view.state.selection.main.head);
-  /** The heading of the section the caret is in, as a link writes it ("" outside any). */
+  /** The heading of the section the caret is in, if it has a text. */
   const headingAtCaret = () => {
-    if (!hasNote()) return "";
+    if (!hasNote()) return null;
     const { state } = ws.view, { head } = state.selection.main;
-    return headingTargets(state, state.doc.lineAt(head).to).findLast((it) => it.from <= head)?.target ?? "";
+    const heading = headingsIn(state, state.doc.lineAt(head).to).findLast((it) => it.from <= head);
+    return heading?.label ? heading : null;
+  };
+  const bookmarkHeading = () => {
+    const heading = headingAtCaret()!, target = targetOf(ws.view.state, heading);
+    if (target) bookmarks.add({ type: "file", path: note(), subpath: `#${target}` });
+    else notice([`“${heading.label}” was not bookmarked: the bookmark would open another place in this note that goes by the same name.`, "Change the heading's text to tell them apart."]);
   };
 
   const action = (id: string, name: string, icon: IconName | undefined, run: Command["run"], hotkeys?: Command["hotkeys"]): Command =>
@@ -543,7 +550,7 @@ export function registerAppCommands(parts: AppParts) {
       }, () => ws.groups().some((g) => g.tabs.some((t) => t.path && !bookmarks.has(t.path)))),
 
     pluginAction("bookmarks", "bookmarks:bookmark-current-heading", "Bookmarks: Bookmark heading under cursor", "bookmark-plus",
-      () => bookmarks.add({ type: "file", path: note(), subpath: `#${headingAtCaret()}` }), () => !!headingAtCaret()),
+      bookmarkHeading, () => !!headingAtCaret()),
     pluginAction("bookmarks", "bookmarks:bookmark-current-search", "Bookmarks: Bookmark current search", "bookmark-plus",
       () => bookmarks.add({ type: "search", query: parts.left.query.trim() }), () => !!parts.left.query.trim()),
 

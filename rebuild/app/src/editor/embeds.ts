@@ -13,7 +13,7 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, type EditorState, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
+import { EditorSelection, type EditorState, StateEffect, StateField, Text, type Transaction } from "@codemirror/state";
 import { type EditorView, type WidgetType } from "@codemirror/view";
 import { DocInput } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
@@ -27,7 +27,7 @@ import { createPdfFrame, showPdf } from "../pdfFrame";
 import { pdfAt, pdfPlace } from "../pdfPlace";
 import { splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost } from "./host";
-import { codeFenceMask, headingLabel, headingTarget } from "./headings";
+import { codeFenceMask, findHeading, isBlockTarget, looseBlock, noteHeadings } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
 import { calloutHeader, calloutParts } from "./calloutText";
@@ -72,7 +72,17 @@ export interface NotePart {
  */
 export function embedSection(text: string, sub: string): NotePart | null {
   const lines = text.split("\n");
-  if (sub.startsWith("^")) {
+  if (!isBlockTarget(sub)) {
+    const doc = Text.of(lines), headings = noteHeadings(markdownSyntax.language.parser.parse(text), doc);
+    const heading = findHeading(headings, sub);
+    if (heading) {
+      const end = headings.find((h) => h.from > heading.from && h.level <= heading.level)?.from;
+      const line = doc.lineAt(heading.from).number - 1;
+      return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
+    }
+  }
+  sub = looseBlock(sub) ?? "";
+  if (sub) {
     const mark = ` ^${sub.slice(1)}`;
     const fenced = codeFenceMask(lines);
     let at = -1;
@@ -99,20 +109,7 @@ export function embedSection(text: string, sub: string): NotePart | null {
     }
     return { text: lines.slice(a, b + 1).join("\n"), line: a };
   }
-  const want = headingTarget(sub.split("#").pop()!).toLowerCase();
-  let start = -1;
-  let level = 0;
-  let fence = false;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) fence = !fence;
-    const m = fence ? null : /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (start < 0 && headingTarget(headingLabel(lines[i])).toLowerCase() === want) {
-      start = i;
-      level = m[1].length;
-    } else if (start >= 0 && m[1].length <= level) return { text: lines.slice(start, i).join("\n").trimEnd(), line: start };
-  }
-  return start < 0 ? null : { text: lines.slice(start).join("\n").trimEnd(), line: start };
+  return null;
 }
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */

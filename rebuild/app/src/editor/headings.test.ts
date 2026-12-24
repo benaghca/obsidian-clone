@@ -1,7 +1,7 @@
 import { EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { frontmatterField } from "./frontmatter";
-import { headingLabel, headingPos, headingTarget, headingTargets } from "./headings";
+import { isBlockTarget, headingLabel, headingPos, headingsIn, headingTarget, targetOf } from "./headings";
 import { markdownSyntax } from "./syntax";
 
 const stateOf = (doc: string) => EditorState.create({ doc, extensions: [markdownSyntax, frontmatterField] });
@@ -51,16 +51,44 @@ test("heading targets omit block IDs and normalize pipes like Obsidian", () => {
   expect(headingPos(state, "Pipe | split")).toBe(doc.line(5).from);
 });
 
-// What "Bookmark heading under cursor" saves is a target of `headingTargets`: each has to lead back to its own line.
+// Each heading of a note, by its line, and the target "Bookmark heading under cursor" saves for it, which has to lead back there.
 test.each([
-  ["underlined, before a # line of the same text", "Intro.\n\nBudget\n------\n\n## Budget\n", [["Budget", 3], ["Budget", 6]]],
-  ["underlined with = and on two lines", "Plan\n===\n\nCosts and\n  income\n---\n", [["Plan", 1], ["Costs and income", 4]]],
-  ["not the same line in code, nor a --- under nothing", "```\n# Setup\n```\n\n---\n\n# Setup\n", [["Setup", 7]]],
-  ["not the end of the properties", "---\ntitle: x\n---\n\nBody\n---\n", [["Body", 5]]],
-  ["indented, and with a # in it", "  ## Inset\n\n## C# notes\n\n## #tagged\n", [["Inset", 1], ["C notes", 3], ["tagged", 5]]],
-  ["with a block id, emphasis and a pipe", "Has *id* ^keep\n---\n\n## a | b\n", [["Has *id*", 1], ["a b", 4]]],
-] as [string, string, [string, number][]][])("headings and their targets: %s", (_, text, want) => {
-  const state = stateOf(text), found = headingTargets(state);
-  expect(found.map((h) => [h.target, state.doc.lineAt(h.from).number])).toEqual(want);
-  for (const { target, from } of found) if (found.find((h) => h.target === target)!.from === from) expect(headingPos(state, target)).toBe(from);
+  ["underlined, before a # line of the same text", "Intro.\n\nBudget\n------\n\n## Budget\n", [[3, "Budget"], [6, null]]],
+  ["underlined with = and on two lines", "Plan\n===\n\nCosts and\n  income\n---\n", [[1, "Plan"], [4, "Costs and income"]]],
+  ["not the same line in code, nor a --- under nothing", "```\n# Setup\n```\n\n---\n\n# Setup\n", [[7, "Setup"]]],
+  ["not the end of the properties", "---\ntitle: x\n---\n\nBody\n---\n", [[5, "Body"]]],
+  ["indented, and with a # in it", "  ## Inset\n\n## C# notes\n\n## #tagged\n", [[1, "Inset"], [3, "C notes"], [5, "tagged"]]],
+  ["with a block id, emphasis and a pipe", "Has *id* ^keep\n---\n\n## a | b\n", [[1, "Has *id*"], [4, "a b"]]],
+  ["alike but for a #", "## C# notes\n\n## C notes\n", [[1, "C# notes"], [3, "C notes"]]],
+  ["alike but for a #, the other way round", "## C notes\n\n## C# notes\n", [[1, "C notes"], [3, "C# notes"]]],
+  ["alike but for a #, the later one underlined", "## C# notes\n\nC notes\n---\n", [[1, "C# notes"], [3, "C notes"]]],
+  ["alike but for a # at the start", "## #tagged\n\n## tagged\n\n#1 aim\n---\n\n## 1 aim\n", [[1, null], [3, "tagged"], [5, null], [8, "1 aim"]]],
+  ["with a # and no target of its own", "## C# notes\n\n## C notes\n\n## Notes\n", [[1, null], [3, "C notes"], [5, "Notes"]]],
+  ["beginning with a ^", "Intro.\n\n^start pattern\n---\n\n## ^two\n\n^my_id\n---\n", [[3, "start pattern"], [6, "two"], [8, "my_id"]]],
+  ["beginning with a ^, beside the same without", "^start pattern\n---\n\n## start pattern\n", [[1, "^start pattern"], [4, "start pattern"]]],
+  ["that reads as a block's id, beside the same without", "Intro.\n\n^abc\n---\n\n## abc\n", [[3, null], [6, "abc"]]],
+] as [string, string, [number, string | null][]][])("a heading's target leads back to it: %s", (_, text, want) => {
+  const state = stateOf(text), headings = headingsIn(state);
+  expect(headings.map((h) => [state.doc.lineAt(h.from).number, targetOf(state, h)])).toEqual(want);
+  for (const h of headings) { const target = targetOf(state, h); if (target) expect(headingPos(state, target)).toBe(h.from); }
+});
+
+test("a # or ^ in a heading's text is left out of the target only when no heading has it so", () => {
+  const line = (text: string, target: string) => { const state = stateOf(text), pos = headingPos(state, target); return pos === null ? null : state.doc.lineAt(pos).number; };
+  for (const [text, exact, other] of [["## C# notes\n\n## C notes\n", 3, 1], ["## C notes\n\n## C# notes\n", 1, 3], ["## C# notes\n\nC notes\n---\n", 3, 1]] as const) {
+    expect(line(text, "C notes")).toBe(exact);
+    expect(line(text, "C# notes")).toBe(other);
+    expect(line(text, "Top#C notes")).toBe(exact);
+  }
+  expect(line("## Top\n\n## C# notes\n", "C notes")).toBe(3);
+  expect(line("## Notes\n\n## C# notes\n", "C# notes")).toBe(1); // "Notes" under "C", as it always was
+});
+
+test("only an id is a block's: a heading may start with a ^", () => {
+  const state = stateOf("Intro.\n\n^start pattern\n---\n\nText ^abc\n\nMore ^my_id\n"), { doc } = state;
+  expect(["^abc", "A#^abc", "^start pattern", "Start"].map(isBlockTarget)).toEqual([true, true, false, false]);
+  expect(headingPos(state, "^start pattern")).toBe(doc.line(3).from);
+  expect(headingPos(state, "^abc")).toBe(doc.line(6).from);
+  expect(headingPos(state, "^my_id")).toBe(doc.line(8).from);
+  expect(headingPos(state, "^nope at all")).toBeNull();
 });

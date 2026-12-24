@@ -5,6 +5,7 @@
 // listed (shell/bookmarksView.ts); an entry of another kind is kept as it is.
 // A rename or move of a file carries every bookmark to it along.
 
+import { isBlockTarget } from "./editor/headings";
 import { listeners } from "./listeners";
 import { fileName, noteName } from "./paths";
 import { type BookmarkRef, countBookmarks, type Item, walkBookmarks } from "./settings/bookmarkTree";
@@ -59,7 +60,7 @@ function describe(item: Item): Omit<BookmarkNode, "ref" | "label"> | null {
   switch (item.type) {
     case "file": {
       if (!path) return null;
-      const kind = !subpath ? "file" : /^#?\^/.test(subpath) ? "block" : "heading";
+      const kind = !subpath ? "file" : isBlockTarget(subpath) ? "block" : "heading";
       return { kind, name: noteName(path) + subpath, path, subpath: subpath || undefined };
     }
     case "folder": return path ? { kind: "folder", name: fileName(path), path } : null;

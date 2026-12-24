@@ -3,41 +3,74 @@
 
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import type { EditorState, Text } from "@codemirror/state";
+import type { Tree } from "@lezer/common";
 import { frontmatterField } from "./frontmatter";
 import { headingsFromTree } from "./outline";
 
+const withoutId = (text: string) => text.replace(/[ \t]+\^[a-zA-Z0-9-]+[ \t]*$/, "");
 /** Heading source without ATX markers or a trailing block ID. */
-export const headingLabel = (text: string) => text.replace(/^#{1,6}[ \t]*/, "").replace(/[ \t]+\^[a-zA-Z0-9-]+[ \t]*$/, "").replace(/[ \t]+#+[ \t]*$/, "").trim();
-/** Obsidian drops pipes and collapses spaces in heading link targets. A # would divide the target ("A#B" is B under A), so it is a space in one. */
-export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/[\s#]+/g, " ").trim();
+export const headingLabel = (text: string) => withoutId(text.replace(/^#{1,6}[ \t]*/, "")).replace(/[ \t]+#+[ \t]*$/, "").trim();
+/** Obsidian drops pipes and collapses spaces in heading link targets. */
+export const headingTarget = (text: string) => text.replace(/\|/g, "").replace(/\s+/g, " ").trim();
+/** The same without what means something else in a target: a # divides it ("A#B" is B under A), and a ^ begins a block's id. "C# notes" is "C notes". */
+const plainTarget = (text: string) => headingTarget(text.replace(/[#^]/g, " "));
 
-/** Whether a link's "#..." target names a block ("^id", or "A#^id") rather than a heading. */
-export const isBlockTarget = (heading: string) => headingTarget(heading.split("#").pop()!).startsWith("^");
+const lastPart = (target: string) => target.split("#").pop()!.trim();
+/** Whether a link's "#..." target names a block ("^id", or "A#^id") rather than a heading, whose text may start with a ^ too. */
+export const isBlockTarget = (target: string) => /^\^[a-zA-Z0-9-]+$/.test(lastPart(target));
+/** The "^..." of a target that no heading answers to: an id Obsidian would not take, but Grove has always followed. */
+export const looseBlock = (target: string) => /^\^\S+$/.exec(lastPart(target))?.[0];
 
-/**
- * The headings down to `to`, as #targets, with the start of each one's line. What is bookmarked and what a target
- * jumps to are both read here, so that they are the same heading: `#` lines and underlined ones, not a line of code,
- * nor the properties, whose closing --- is an underline to the parser.
- */
-export function headingTargets(state: EditorState, to = state.doc.length): { target: string; from: number }[] {
-  const body = state.field(frontmatterField, false)?.end ?? 0;
-  return headingsFromTree(ensureSyntaxTree(state, to, 1000) ?? syntaxTree(state), state.doc)
-    .filter((h) => h.from >= body)
-    .map((h) => ({ target: headingTarget(headingLabel(h.source)), from: state.doc.lineAt(h.from).from }));
+export interface NoteHeading {
+  /** Its text as links write it. */
+  label: string;
+  level: number;
+  /** Start of its line. */
+  from: number;
 }
 
+/** The headings links reach: `#` lines and underlined ones; not a line of code, nor the properties (the lines before `body`), whose closing --- is an underline to the parser. */
+export const noteHeadings = (tree: Tree, doc: Text, body = 0): NoteHeading[] =>
+  headingsFromTree(tree, doc).filter((h) => h.from >= body)
+    .map(({ source, underlined, level, from }) => ({ label: underlined ? withoutId(source) : headingLabel(source), level, from: doc.lineAt(from).from }));
+
+/** Those of a note in an editor, down to `to`. */
+export const headingsIn = (state: EditorState, to = state.doc.length) =>
+  noteHeadings(ensureSyntaxTree(state, to, 1000) ?? syntaxTree(state), state.doc, state.field(frontmatterField, false)?.end);
+
 /**
- * Start of the first heading line whose text matches (case-insensitively);
- * "A#B" means B. For "^id", the block carrying an inline or standalone ID.
+ * The heading a #target means: jumps, embeds and bookmarks all ask here. The first with that text, in any case; "A#B"
+ * means B, or else a heading with a # in its own text. Only when there is none, one that has the text but for a # or ^:
+ * "C notes" is a heading of that name before it is "C# notes".
+ */
+export function findHeading(headings: readonly NoteHeading[], target: string): NoteHeading | undefined {
+  const find = (form: (label: string) => string, text: string) => {
+    const want = headingTarget(text).toLowerCase();
+    return want ? headings.find((h) => form(h.label).toLowerCase() === want) : undefined;
+  };
+  const parts = target.split("#");
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const found = find(headingTarget, parts.slice(i).join("#"));
+    if (found) return found;
+  }
+  return find(plainTarget, lastPart(target));
+}
+
+/** The #target that leads back to this heading, as Obsidian writes it if that does; null when each one leads somewhere else in the note. */
+export const targetOf = (state: EditorState, { label, from }: NoteHeading) =>
+  [plainTarget(label), headingTarget(label)].find((target) => target && headingPos(state, target) === from) ?? null;
+
+/**
+ * Start of the line a link's "#..." names: a heading's (`findHeading`), or for
+ * "^id" that of the block carrying an inline or standalone ID.
  * Ids inside a code fence are not ids. A standalone id on line 1 resolves
  * there; blank lines above an id are skipped, and with no block above it
  * the id does not resolve.
  */
-export function headingPos(state: EditorState, heading: string): number | null {
-  const want = headingTarget(heading.split("#").pop()!).toLowerCase();
-  if (!want || want === "^") return null;
-  if (isBlockTarget(heading)) return blockPos(state.doc, want);
-  return headingTargets(state).find((h) => h.target.toLowerCase() === want)?.from ?? null;
+export function headingPos(state: EditorState, target: string): number | null {
+  if (isBlockTarget(target)) return blockPos(state.doc, lastPart(target).toLowerCase());
+  const heading = findHeading(headingsIn(state), target), id = looseBlock(target);
+  return heading ? heading.from : id ? blockPos(state.doc, id.toLowerCase()) : null;
 }
 
 /**

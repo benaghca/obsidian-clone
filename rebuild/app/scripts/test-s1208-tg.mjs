@@ -18,6 +18,7 @@
 // With S1208 TE and TF merged in: a bookmark group asked for while the app starts, with the sidebar left closed on
 // another view; and the Bookmarks view, a bookmarked search and "Bookmark current search" with TF's saved sidebar.
 // After integration review int1: "Bookmark heading under cursor" and a click on what it made end at the same heading.
+// After int2: headings alike but for a #, those that begin with a ^, and links, embeds and block ids beside them.
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -544,6 +545,11 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
       ['one below code with the same line in it', 'Start.\n\n```sh\n# Setup\n```\n\n# Setup\n\nHERE\n', '# Setup', 'Setup', 7],
       ['an indented one', 'Start.\n\n  ## Inset\n\nHERE\n', '  ## Inset', 'Inset'],
       ['one with a # in it', 'Start.\n\n## C# notes\n\nHERE\n', '## C# notes', 'C notes'],
+      ['the second of two alike but for a #', '## C# notes\n\nSharp.\n\n## C notes\n\nHERE\n', '## C notes', 'C notes'],
+      ['the same the other way round', '## C notes\n\nPlain.\n\n## C# notes\n\nHERE\n', '## C# notes', 'C# notes'],
+      ['an underlined one after its like with a #', '## C# notes\n\nSharp.\n\nC notes\n---\n\nHERE\n', 'C notes', 'C notes'],
+      ['an underlined one that begins with a ^', 'Intro.\n\n^start pattern\n---\n\nHERE\n', '^start pattern', 'start pattern'],
+      ['one that reads as a block id', 'Intro.\n\n^abc\n---\n\nHERE\n', '^abc', 'abc'],
     ];
     await run(() => { grove.run('bookmarks:open'); });
     for (const [n, [what, text, line, label, number]] of cases.entries()) {
@@ -560,6 +566,29 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
       const at = await caret();
       check(made === `${name}#${label}` && at.path === `TG/${name}.md` && at.line === want && at.text === line, `${what}: a click on its bookmark goes to it (${made}, line ${at.line} of ${want}: ${JSON.stringify(at.text)})`);
     }
+    // Links and embeds that were there before go where they went.
+    const lineAt = () => run(() => { const { state } = ws.view; return `${ws.active.path} ${state.doc.lineAt(state.selection.main.head).number}`; });
+    for (const [name, target, line, shown] of [['Head 6', 'C notes', 5, 'HERE'], ['Head 7', 'C notes', 1, 'Plain.'], ['Head 8', 'C notes', 5, 'HERE'], ['Head 9', '^start pattern', 3, 'HERE']]) {
+      await note(`TG/To ${name}.md`, `First line.\n\n![[${name}#${target}]]\n`);
+      const text = () => run(() => document.querySelector('.cm-content .markdown-embed, .cm-content .internal-embed')?.textContent ?? '');
+      await until(async () => (await text()).includes(shown));
+      const got = await text();
+      check(got.includes(shown) && !['Sharp.', 'Plain.', 'Intro.', 'HERE'].some((other) => other !== shown && got.includes(other)), `![[${name}#${target}]] shows that section (${JSON.stringify(got.slice(0, 80))})`);
+      await run((target) => ws.openLink(target), `${name}#${target}`); await sleep(300);
+      check(await lineAt() === `TG/${name}.md ${line}`, `and [[${name}#${target}]] goes to line ${line} (${await lineAt()})`);
+    }
+    await note('TG/Head ids.md', 'First line.\n\n^start pattern\n---\n\nA block. ^abc\n\nAnother.\n\n^def\n');
+    for (const [id, line] of [['^abc', 6], ['^def', 8]]) {
+      await run((target) => ws.openLink(target), `Head ids#${id}`); await sleep(300);
+      check(await lineAt() === `TG/Head ids.md ${line}`, `a block's id still goes to its block (${id}: ${await lineAt()})`);
+    }
+    // Two of the same text: no target tells the second from the first.
+    await note('TG/Head twice.md', '## Tasks\n\nOne.\n\n## Tasks\n\nHERE\n');
+    const kept = await run(() => JSON.stringify(settings.bookmarks));
+    await run(() => { ws.view.dispatch({ selection: { anchor: ws.view.state.doc.length } }); grove.run('bookmarks:bookmark-current-heading'); });
+    await sleep(150);
+    const said = await run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent).join(' '));
+    check(await run(() => JSON.stringify(settings.bookmarks)) === kept && said.includes('“Tasks” was not bookmarked'), `the second of two headings with one text is not bookmarked, and that is said (${JSON.stringify(said)})`);
     // The line that ends the properties underlines the one above it, but that is no heading.
     await note('TG/Head props.md', '---\ntitle: x\n---\n\nHERE\n');
     const before = (await rows()).length;

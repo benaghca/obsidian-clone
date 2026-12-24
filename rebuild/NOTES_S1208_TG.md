@@ -385,3 +385,34 @@ All through gheavy.
 
 ## Net change with int1
 App source without tests, against db22b74e: +32 −27 over 4 files.
+
+# Integration review int2 fixes (`FIX_TG_int2.md`, `REVIEW_TG_int2.md`)
+
+Both findings held up and are fixed. No Rust file changed.
+
+- **1, headings alike but for a #.** int1 put its "a # is a space" into `headingTarget`, which links, embeds and completion share, so `[[Note#C notes]]` and its embed went to an earlier `## C# notes`.
+  `headingTarget` is main's again. `findHeading` (`editor/headings.ts`) looks for the heading with exactly the target's text first, and only when there is none for one that has it but for a `#` or `^`.
+- **2, headings that begin with a ^.** A target is a block's only if it is an id: `^` with letters, digits and dashes to its end. `^start pattern` is a heading's. A looser id without spaces (`^my_id`),
+  which main follows and Obsidian doesn't, is looked for after the headings. A bookmark is saved without the `^` (`#start pattern`), so even a heading that reads as an id (`^abc`) has a target of its own.
+- **The command checks what it saves** (`targetOf`): the target, as Obsidian writes it or else as the heading is written, has to lead back to that heading. When neither does, nothing is saved and a notice says why.
+  So the second of two headings with the same text is refused; before, its bookmark opened the first.
+- **Embeds and hover previews use the same headings** (`embedSection`), read from the parsed note. An embed of an underlined heading's section now works, and a section also ends at an underlined heading.
+  This takes 2.0 ms where it took 0.2 in a note of 300 headings, once each time the embed is drawn, not while typing.
+
+## Known limits of int2
+- The int1 limit on embeds of underlined headings is gone. Still there: a link to one of two headings with the same text goes to the first, and link completion (TE's) offers a heading of two lines by its first.
+- `[[Note#C# notes]]` goes to a heading "Notes" if there is one ("Notes" under "C", as on main), and to `C# notes` otherwise. `![[Note#C# notes]]` does the same.
+- `#C# notes`, saved when both `C# notes` and `C notes` are there, is told apart by Grove; Obsidian reads it as "notes" under "C".
+
+## Tests of int2
+All through gheavy.
+- **Part 13 of `test-s1208-tg`**, 16 more checks: bookmarks of the second heading in both orders, underlined, with a leading `^` and as an id; the links and embeds beside them, drawn and followed; `^id` links to
+  a line's and a block's own id; the refusal, with its notice. **On 509c83bd's source** 12 fail; the 4 that pass there are guards (the order that worked, and block ids).
+- **Unit tests:** `headings.test.ts` has 14 notes, each heading with the target saved for it and the jump back, and two tests of the order of matching and of ids. `blocks.test.ts` has the same for embeds, which fails on 509c83bd.
+- `tsc`: pass. `vitest`: 2520 of 2520. `test-s1208-tg`: 109 checks pass. `test-s1208-tf`: 103. `audit:offline`: pass.
+- Also run, for links, embeds and previews: `test-s1208-te` (91), `test-links-embeds-edge` (144) and `-browser` (49), `test-link-subpaths` (47), `test-link-display` (29), `test-nested-hover` (34), `test-canvas-hover` (34),
+  `test-reading` (61), `test-reading-blocks` (64), `test-s1208-sl` (31), `-sr` (25), `-sw` (27), `-sz` (67), `test-r27c` (22), `test-startup-chunk`: pass.
+- **Not run:** the rest of the `npm test` list, the real app, and `cargo test`, as no Rust file changed.
+
+## Net change with int2
+App source without tests, against 509c83bd: +91 −62 over 5 files.
