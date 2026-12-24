@@ -13,7 +13,8 @@ import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 import { icon } from "./icons";
-import { wikilinkTargets } from "./linksTags";
+import { outgoingTargets } from "./linksTags";
+import { spansInSliced } from "./noteSpans";
 import { propertyIndex } from "./propertyIndex";
 import { afterPaint, highlighted, pagedRows, section, type SideView } from "./sideView";
 import { linkAt } from "./tableLink";
@@ -39,9 +40,13 @@ export function createOutgoingView(ws: Workspace): SideView {
   let shownUnlinked = "";
   let timer = 0;
 
-  function renderLinks() {
+  let linksRun = 0;
+  async function renderLinks() {
+    const mine = ++linksRun;
     const path = ws.active.path;
-    const targets = path ? wikilinkTargets(ws.view.state.doc.toString(), true) : [];
+    const text = path ? ws.view.state.doc.toString() : "";
+    const targets = path ? outgoingTargets(await spansInSliced(text)) : [];
+    if (mine !== linksRun || !active || ws.active.path !== path) return;
     const resolved = new Map<string, string | null>();
     const counts = new Map<string, { path: string | null; name: string; target: string; n: number }>();
     for (const target of targets) {
@@ -181,7 +186,7 @@ export function createOutgoingView(ws: Workspace): SideView {
       afterPaint(renderLinks);
       if (unlinkedOpen) afterPaint(() => schedule(0));
     } else if (change === "links" || change === "files") {
-      renderLinks();
+      void renderLinks();
       schedule(DELAY);
     } else if (change === "doc") schedule(DELAY);
   });

@@ -65,6 +65,13 @@ export function keyOf(line: string): string | null {
     return typeof key === "string" ? key : null;
   } catch { return null; }
 }
+/** A `views:` line that holds an empty list or a null on it, without that value and with its comment, for views to go under; null if it holds none. */
+export function emptied(line: string): string | null {
+  const bare = line.replace(/\r?\n$/, ""), text = uncommented(bare), colon = boundary(text, ":"), value = text.slice(colon + 1).trim();
+  if (colon < 0 || !value) return null;
+  const read = scalar(value);
+  return read === null || Array.isArray(read) && !read.length ? text.slice(0, colon + 1) + bare.slice(text.length) : null;
+}
 /**
  * Which of a file's lines are the text of a block scalar, where `#` starts no comment and a blank line may count:
  * the blank lines at its end are the value's only under `|+` and `>+`.

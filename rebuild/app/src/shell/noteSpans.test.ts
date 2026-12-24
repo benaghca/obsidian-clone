@@ -1,0 +1,52 @@
+import { expect, test } from "vitest";
+import { outgoingTargets } from "./linksTags";
+import { spansIn, type NoteSpans } from "./noteSpans";
+
+/** Which of a text's words "x1", "x2"… are code, or taken. */
+const which = (is: (spans: NoteSpans, from: number) => boolean) => (text: string) => {
+  const spans = spansIn(text);
+  expect(spans.prose.length).toBe(text.length);
+  return [...text.matchAll(/x\d/g)].filter((m) => is(spans, m.index)).map((m) => m[0]).join(" ");
+};
+const code = which(({ prose }, from) => prose.slice(from, from + 2) === "  "), taken = which((spans, from) => spans.taken(from, from + 2));
+
+test("code is found as the notes' parser reads the whole note", () => {
+  expect(code("x1\n```js\nx2\n```\nx3 `x4` x5 ``x6 ` x7`` x8\n")).toBe("x2 x4 x6 x7");
+  expect(code("~~~\nx1\n```\nx2\n~~~\nx3\n")).toBe("x1 x2");
+  expect(code("- item\n\n  ```\n  x1\n  ```\n  x2\n\n> ```\n> x3\n> ```\n> x4\n")).toBe("x1 x3");
+  expect(code("x1\n\n    x2\n\n\tx3\n\nx4 `one\nx5` x6\n")).toBe("x2 x3 x5");
+  expect(code("x1 ` x2\n\nx3 ` x4\n")).toBe("");
+  expect(code("```\nx1")).toBe("x1");
+});
+
+test("Windows line ends and properties do not move or make code", () => {
+  expect(code("x1\r\n```\r\nx2\r\n```\r\nx3 `x4`\r\n")).toBe("x2 x4");
+  expect(code("---\na: |\n  ```\n  x1\n---\nx2\n```\nx3\n```\nx4\n")).toBe("x3");
+});
+
+// S1208 TD review r6.
+test("a link or image is taken whole, over lines too; words in brackets alone are text", () => {
+  expect(taken("[see\nx1](Plan-x2.md)\n\nx3\n")).toBe("x1 x2");
+  expect(taken("> ![see\n> x1](<Plan x2.md>\n> \"x3\") x4\n")).toBe("x1 x2 x3");
+  expect(taken("[![x1](x2.png)\nx3](x4.md) x5 [x6] [x7][ref]\n\n[ref]: x8.md\n")).toBe("x1 x2 x3 x4 x7 x8");
+  expect(taken("[see\r\nx1](Plan-x2.md)\r\n\r\nx3\r\n")).toBe("x1 x2");
+  // Brackets in the label, over lines and beside a list's next item.
+  expect(taken("[see [v2]\nx1](Plan_(a)-x2.md 'its\nx3') x4\n")).toBe("x1 x2 x3");
+  expect(taken("- [see x1\n- x2](Plan-x3.md)\n")).toBe("");
+  expect(taken("[no\n\nx1](Plan-x2.md)\n")).toBe("");
+});
+
+test("addresses, HTML tags and math are taken, code too", () => {
+  expect(taken('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x2 x3 x5 x6");
+  expect(code('x1 https://a.b/x2 <a href="x3.md">x4</a> $x5$ `x6` x7\n')).toBe("x6");
+});
+
+test("outgoing targets are those outside code, as the whole note has it", () => {
+  const of = (text: string) => outgoingTargets(spansIn(text));
+  const pair = "[demo](Ghost.md) [[Two]]";
+  expect(of(`${pair}\n`)).toEqual(["Ghost.md", "Two"]);
+  expect(of(`> \`\`\`\n> ${pair}\n> \`\`\`\n\nsee \`code\n${pair}\` end\n\n${pair}\n`)).toEqual(["Ghost.md", "Two"]);
+  expect(of(`- a\n\n  ~~~\n  ${pair}\n  ~~~\n\n    ${pair}\n`)).toEqual(["Ghost.md", "Two"]);
+  expect(of("[`code`](A.md) [see\nmore](B.md) `[[no` [[C]]\n")).toEqual(["A.md", "B.md", "C"]);
+  expect(of('---\nup: "[[Up]]"\n---\n[[A#h|b]] [[#here]] [web](https://a.b/c.md)\n')).toEqual(["Up", "A"]);
+});

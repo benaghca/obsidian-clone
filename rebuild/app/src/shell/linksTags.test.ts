@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { frontmatterTags, tagsInLine, tagsInText, tagTree, wikilinkTargets } from "./linksTags";
+import { frontmatterTags, tagsInLine, tagsInText, tagTree, outgoingTargets, wikilinkTargets } from "./linksTags";
+import { spansIn } from "./noteSpans";
 
 test("wikilink targets skip fenced code and keep repeats", () => {
   const text = "See [[A]] and [[B#Head|alias]], [[A]]\n```\n[[Nope]]\n```\n![[C]] [[ ]]";
@@ -110,12 +111,12 @@ test("frontmatterTags and tagsInText skip a leading UTF-8 BOM", () => {
 
 test("Markdown links to notes count as links when asked for; web links, code and other files' text don't (S1208 TD)", () => {
   const text = "[a](Notes/One.md) [[Two]] ![b](<My note.md#Part>)\n[web](https://example.com/x.md) `[no](Code.md)`\n```\n[no](Fence.md)\n```";
-  expect(wikilinkTargets(text, true)).toEqual(["Two", "Notes/One.md", "My note.md"]);
+  expect(outgoingTargets(spansIn(text))).toEqual(["Notes/One.md", "Two", "My note.md"]);
   expect(wikilinkTargets(text)).toEqual(["Two"]);
 });
 
 test("a Markdown link's destination keeps its parentheses, in pairs or escaped (S1208 TD review r1)", () => {
-  const of = (text: string) => wikilinkTargets(text, true);
+  const of = (text: string) => outgoingTargets(spansIn(text));
   expect(of("[plan](Plan_(draft).md) and [b](B.md)")).toEqual(["Plan_(draft).md", "B.md"]);
   expect(of("[plan](Plan_((a)_(b)).md \"A title\")")).toEqual(["Plan_((a)_(b)).md"]);
   expect(of("[plan](Plan_\\(draft.md) [c](<C (1).md> 'T')")).toEqual(["Plan_\\(draft.md", "C (1).md"]);

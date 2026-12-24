@@ -180,3 +180,32 @@ it("finds a key however it is quoted, and the views under a byte order mark", ()
     expect(readYaml(out).views).toBeTruthy();
   }
 });
+
+// S1208 TD review r6: what the comment on `views:` says is no value.
+it.each([
+  ["at the key's own indentation", "views: # default: []\n- type: cards\n  name: Inbox\n# end\n", 2],
+  ["two spaces in", "views: # default: []\n  - type: cards\n    name: Inbox\n# end\n", 4],
+  ["with CRLF", "views:   # was views: []\r\n- type: cards\r\n  name: Inbox\r\n# end\r\n", 2],
+])("a comment ending in `: []` does not empty the views, %s", (_, source, column) => {
+  const views = (text: string) => readYaml(text).views, eol = source.includes("\r\n") ? "\r\n" : "\n", pad = " ".repeat(column);
+  const view = { type: "cards", name: "Inbox" }, groupBy = { property: "note.a", direction: "ASC" };
+  const end = `# end${eol}`, body = source.slice(0, -end.length);
+  expect(writeView(source, "name", "New")).toBe(source.replace("Inbox", "New"));
+  const grouped = writeViewSetting(source, "groupBy", groupBy), added = addView(source, "Two");
+  expect(grouped).toBe(`${body}${pad}groupBy:${eol}${pad}  property: note.a${eol}${pad}  direction: ASC${eol}${end}`);
+  expect(added).toBe(`${body}${pad.slice(2)}- type: table${eol}${pad}name: Two${eol}${end}`);
+  expect(views(grouped)).toEqual([{ ...view, groupBy }]);
+  expect(views(added)).toEqual([view, { type: "table", name: "Two" }]);
+});
+
+it("fills views that are empty, however that is written, and keeps the comment there", () => {
+  for (const [value, comment] of [["[]", " # mine: []"], ["[ ]", ""], ["null", "  # none yet"], ["~", ""]]) {
+    const source = `a: 1\nviews: ${value}${comment}\n# end\n`, table = { type: "table", name: "View" };
+    const outs = [writeView(source, "limit", 5), writeViewSetting(source, "groupBy", { property: "note.a" }), addView(source, "Two")];
+    for (const out of outs) {
+      expect(out.startsWith(`a: 1\nviews:${comment}\n  - `)).toBe(true);
+      expect(out.endsWith("\n# end\n")).toBe(true);
+    }
+    expect(outs.map((out) => readYaml(out).views)).toEqual([[{ ...table, limit: 5 }], [{ ...table, groupBy: { property: "note.a" } }], [table, { type: "table", name: "Two" }]]);
+  }
+});

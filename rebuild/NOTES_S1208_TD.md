@@ -122,3 +122,35 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +136/−13 (net +123).
+
+## Review r6 fixes
+
+1. **A comment with `: []` on the `views:` line.** `emptied` in `bases/yaml.ts` looks at the line's value without its comment, and all three writers (`writeView`, `addView`, `writeViewSetting`) use it. A base with `views: # default: []` and a list below it keeps its views and its comment.
+2. **Link in a Markdown link over several lines.** `shell/noteSpans.ts` replaces r5's `shell/code.ts`. It reads the whole note once with the notes' own parser, blanks the code and the quotes' `>`, and then finds links and images with the panes' own scanner, line by line and in each paragraph as a whole. (The parser alone would not do: it takes no brackets in a label, `[plan [v2]](…)`.) Both panes ask it which mentions to show, and again just before Link writes.
+3. **Links in code in Outgoing.** The pane's list of links, both `[[wikilinks]]` and Markdown links, now comes from the same read, so code of any kind has none. `wikilinkTargets`, which must match the backend's link index, finds what it did before.
+
+**Fixed along with them, outside the review:** a note with a Markdown image over two lines did not open. Live Preview tried to replace text across a line's end, which the editor refuses with an error. In `editor/livePreview.ts` such an image now stays as written, and a link over two lines hides its marks line by line.
+
+**Changed behaviour:**
+
+- Mentions in web addresses, HTML, math and link definitions get no Link button any more.
+- Outgoing lists a link whose label is on two lines, which it left out before.
+- Links in quoted fences, indented code and code over two lines are gone from Outgoing. The backend's link index was not changed and has its own line-by-line rule, so Backlinks and the graph may still count some of them.
+- A comment on an empty `views: []` line is kept when the first view is written; it was dropped before.
+- Outgoing's list is worked out a few milliseconds at a time, so it can come a moment after the note. The cost for a very long note was not measured.
+
+**Tests:** a comment ending in `: []` at both indentations and with Windows line ends: rename, group and add, with the text compared exactly, the number of views, and the file read back. Empty views as `[]`, `[ ]`, `null` and `~`. `noteSpans.test.ts` for links over lines (in quotes, with brackets, with a title), code, addresses, HTML and math. In the browser, the two-line link and image in a closed and an open note in Backlinks, and in Outgoing, where only the text changes; a line that becomes the end of a link after its row is drawn; an identical link in a quoted fence, in two-line code and in text, counted once.
+
+**Old code against the new tests (source of 5a0f0c01):**
+
+- 10 unit tests fail. Three of them (two in `linksTags.test.ts`, one in `noteSpans.test.ts`) fail only because `outgoingTargets` did not exist. The `noteSpans.ts` file itself is new, so its tests of addresses, HTML and math have no old code to fail on.
+- The browser test stops at the image that kept the note from opening. With only `livePreview.ts` from this round, 7 checks fail, for items 2 and 3, among them Link writing `[see⏎out details](Plan-[[Alias note|Quokka]].md)`.
+- "Link in a closed/open note changes the text and not the link" passes on the old code too, as it presses Link on the text. The checks that fail for Backlinks are the ones on its rows and on the late rows.
+
+**Checks, all through `gheavy`:** `tsc`, `vitest` (2430 tests), `test-s1208-td.mjs` (three times in a row) and `audit:offline` with its build pass on the committed code. 48 other steps ran on the same source: the `posttest` list, the table-link and bases tests, and the tests in the `test` list that use the Backlinks pane or unlinked mentions. 47 pass, `test-bases-card-links` among them, though its race is not fixed. `test-r27a` (status bar) fails, as it does on 67f3a800.
+
+In that long run `test-s1208-td.mjs` itself failed at one check. The cause was in the test: the row it clicked was under the status bar, and the rows were still moving after the Link before it. Only the test script changed after that run.
+
+The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +195/−108 (net +87).

@@ -3,7 +3,7 @@ import { checked, displayValue, FormulaDate, FormulaDuration, FormulaFile, Formu
 import { parseDate } from "./dates";
 import type { Row } from "./model";
 import { DASH, keyLevel, unchanged, writeFilters, writesKey } from "./write";
-import { blockLines, keyOf, type Yaml } from "./yaml";
+import { blockLines, emptied, keyOf, type Yaml } from "./yaml";
 import { h, pressable } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Workspace } from "../workspace";
@@ -207,11 +207,12 @@ export function writeViewSetting(source: string, key: "groupBy" | "summaries", v
   const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
   const block = (level: number) => value === undefined ? "" : (key + writeFilters("", value).slice(7)).split("\n").slice(0, -1).map(line => " ".repeat(level) + line).join(eol) + eol;
   const views = lines.findIndex(line => keyOf(line) === "views");
-  if (views < 0 || /:\s*\[\]\s*(?:#.*)?$/.test(text(views))) {
+  const header = views < 0 ? "views:" : emptied(lines[views]);
+  if (header !== null) {
     if (value === undefined) return source;
     if (viewIndex) throw Error("View does not exist");
-    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("") + (text(views).startsWith("\uFEFF") ? "\uFEFF" : "");
-    return prefix + `views:${eol}  - type: table${eol}    name: View${eol}` + block(4) + (views < 0 ? "" : lines.slice(views + 1).join(""));
+    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("");
+    return prefix + `${header}${eol}  - type: table${eol}    name: View${eol}` + block(4) + (views < 0 ? "" : lines.slice(views + 1).join(""));
   }
   let end = views + 1;
   while (end < lines.length && (!significant(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;

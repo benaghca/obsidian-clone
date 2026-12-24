@@ -1,6 +1,6 @@
 // Replace only an edited YAML block; never reserialize the file.
 import { yamlString } from "../editor/frontmatter";
-import { blockLines, keyOf, readYaml, type Yaml } from "./yaml";
+import { blockLines, emptied, keyOf, readYaml, type Yaml } from "./yaml";
 
 /** Deep equality for parsed YAML. Key order does not matter; list order does. */
 export function yamlEqual(a: Yaml | undefined, b: Yaml | undefined): boolean {
@@ -54,12 +54,13 @@ export function writeView(source: string, key: "order" | "sort" | "filters" | "c
   // A list may sit at its key's own indentation (`views:` over `- type: table`).
   const listItem = (i: number, level: number) => indent(i) === level && DASH.test(text(i));
   const views = lines.findIndex(line => keyOf(line) === "views");
-  if (views < 0 || /:\s*\[\]\s*(?:#.*)?$/.test(text(views))) {
+  const header = views < 0 ? "views:" : emptied(lines[views]);
+  if (header !== null) {
     if (value === undefined) return source;
     if (viewIndex) throw Error("View does not exist");
-    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("") + (text(views).startsWith("\uFEFF") ? "\uFEFF" : "");
+    const prefix = views < 0 ? source + (source && !source.endsWith("\n") ? eol : "") : lines.slice(0, views).join("");
     const suffix = views < 0 ? "" : lines.slice(views + 1).join("");
-    return prefix + `views:${eol}  - type: table${eol}` + (key==="name"?"":`    name: View${eol}`) + block(4) + suffix;
+    return prefix + `${header}${eol}  - type: table${eol}` + (key==="name"?"":`    name: View${eol}`) + block(4) + suffix;
   }
   let end = views + 1;
   while (end < lines.length && (!content(end) || scalars.has(end) || indent(end) > 0 || listItem(end, 0))) end++;
@@ -151,7 +152,8 @@ export function addView(source: string, name: string): string {
   const at = lines.findIndex(line => keyOf(line) === "views");
   const item = (indent: number) => `${" ".repeat(indent)}- type: table${eol}${" ".repeat(indent + 2)}name: ${yamlString(name)}${eol}`;
   if (at < 0) return source + (source && !source.endsWith("\n") ? eol : "") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2);
-  if (/:\s*\[\]\s*(?:#.*)?$/.test(lines[at].trimEnd())) return lines.slice(0,at).join("") + (lines[at].startsWith("\uFEFF") ? "\uFEFF" : "") + `views:${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
+  const header = emptied(lines[at]);
+  if (header !== null) return lines.slice(0,at).join("") + `${header}${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
   let end = at + 1;
   while (end < lines.length && (/^(?: +\S|-(?:\s|$))/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
   const indent = /^ */.exec(lines.slice(at+1,end).find(line => DASH.test(line)) ?? "  ")![0].length;

@@ -17,11 +17,11 @@ import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
 import type { Workspace } from "../workspace";
-import { codeIn, codeInSliced, type InCode } from "./code";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
 import { linkSpans, nameSpans, type Span } from "./mentions";
 import { showMenu } from "./menu";
+import { spansIn, spansInSliced, type NoteSpans } from "./noteSpans";
 import { propertyIndex } from "./propertyIndex";
 import { linkAt } from "./tableLink";
 import { afterPaint, bindResultKeys, collapseResultsButton, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup, section, type SideView } from "./sideView";
@@ -61,8 +61,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   const opened = new Set<string>();
   const closed = new Set<string>();
   let noteCache = new Map<string, string>();
-  /** Where the notes of `noteCache` are code, once asked. */
-  let codeCache = new Map<string, InCode>();
+  /** What the notes of `noteCache` are where, once asked. */
+  let spansCache = new Map<string, NoteSpans>();
   let unlinkedOpen = false;
   let moreContext = false;
   let sort: SortOrder = "alphabetical";
@@ -306,7 +306,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     }
     let mentions: Mention[];
     try {
-      mentions = await outsideCode(found, () => seq === unlinkedSeq);
+      mentions = await inText(found, () => seq === unlinkedSeq);
     } catch (err) {
       if (err instanceof VaultMoved && seq === unlinkedSeq) refreshWhenOwned();
       else if (!(err instanceof VaultMoved)) console.error("Could not read unlinked mentions", err);
@@ -318,28 +318,28 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
   }
 
-  /** The mentions that are not code, which only a note's whole text tells. */
-  async function outsideCode(found: { m: Mention; span: Span }[], wanted: () => boolean): Promise<Mention[]> {
-    const texts = noteCache, codes = codeCache;
+  /** The mentions that are plain text, not in code or a link over several lines: only a note's whole text tells. */
+  async function inText(found: { m: Mention; span: Span }[], wanted: () => boolean): Promise<Mention[]> {
+    const texts = noteCache, read = spansCache;
     const missing = [...new Set(found.map(({ m }) => m.from))].filter((p) => !texts.has(p));
     if (missing.length) {
-      const read = await pageRead(() => Promise.all(missing.map(async (p) => [p, await noteText(ws, p)] as const)));
-      for (const [p, text] of read) texts.set(p, text);
+      const got = await pageRead(() => Promise.all(missing.map(async (p) => [p, await noteText(ws, p)] as const)));
+      for (const [p, text] of got) texts.set(p, text);
     }
     const starts = new Map<string, number[]>();
     const out: Mention[] = [];
     for (const { m, span } of found) {
       const text = texts.get(m.from)!;
-      let inCode = codes.get(m.from);
-      if (!inCode) codes.set(m.from, (inCode = await codeInSliced(text)));
+      let spans = read.get(m.from);
+      if (!spans) read.set(m.from, (spans = await spansInSliced(text)));
       if (!wanted()) return [];
       const at = kept(starts, m.from, () => {
         const lines = [0];
         for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines.push(i + 1);
         return lines;
       })[m.line - 1];
-      // A line the search found that has changed since is not known to be code: Link looks again.
-      if (at !== undefined && text.startsWith(m.text, at) && inCode(at + span.from, at + span.to)) continue;
+      // A line the search found that has changed since is not known to be either: Link looks again.
+      if (at !== undefined && text.startsWith(m.text, at) && spans.taken(at + span.from, at + span.to)) continue;
       out.push(m);
     }
     return out;
@@ -395,10 +395,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (!still) return;
     const word = line.slice(span.from, span.to);
     const at = lines.slice(0, m.line - 1).reduce((sum, l) => sum + l.length + 1, span.from);
-    // Code is no text to link in; the line may have become some since its row was drawn.
-    if (codeIn(note)(at, at + word.length)) {
+    // Code or a link is no text to link in; the line may have become part of one since its row was drawn.
+    if (spansIn(note).taken(at, at + word.length)) {
       noteCache.delete(m.from);
-      codeCache.delete(m.from);
+      spansCache.delete(m.from);
       return scheduleUnlinked(0);
     }
     const insert = linkAt(note, at, ws.linkTo(target, m.from, word));
@@ -462,7 +462,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const mine = ++linkedSeq;
     const path = pathOf();
     noteCache = new Map();
-    codeCache = new Map();
+    spansCache = new Map();
     // Another note's list starts over at once; the same note's stays until the new read is in.
     if (path !== linkedPath) {
       linkedPath = path;

@@ -4,6 +4,13 @@ import { splitFrontmatter } from "../editor/frontmatter";
 import { isNotePath } from "../links/external";
 import { kept } from "../memo";
 import { compareNames } from "../paths";
+import type { NoteSpans } from "./noteSpans";
+
+export interface MarkdownLink {
+  from: number;
+  to: number;
+  dest: string;
+}
 
 const WIKILINK = /!?\[\[([^\]]*)\]\]/g;
 /** Obsidian tags: # then letters, digits, _ - /, not only digits, after a space or line start. */
@@ -24,7 +31,7 @@ function withoutInlineCode(line: string): string {
 }
 
 /** What may follow a [markdown](link)'s destination: a title (its own quotes escaped) or none, then the end. */
-const MD_LINK_END = /(?:\s+(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\)))?\s*\)/y;
+const MD_LINK_END = /(?:\s+(?:"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'|\((?:\\[^]|[^()\\])*\)))?\s*\)/y;
 
 /** The destination written from `start`, after a link's "(", and where the link ends; null if that is no link. */
 function destinationAt(line: string, start: number): { dest: string; to: number } | null {
@@ -48,11 +55,11 @@ function destinationAt(line: string, start: number): { dest: string; to: number 
 }
 
 /**
- * A line's [markdown](links) and images, whole, each with its destination as written: in <>, or bare with its
+ * The [markdown](links) and images of a line, or of a paragraph's lines, whole, each with its destination as written: in <>, or bare with its
  * parentheses in pairs or escaped. A label's brackets go in pairs or escaped too, and those in its code don't count.
  */
-export function markdownLinks(line: string): { from: number; to: number; dest: string }[] {
-  const out: { from: number; to: number; dest: string }[] = [];
+export function markdownLinks(line: string): MarkdownLink[] {
+  const out: MarkdownLink[] = [];
   let open: { from: number; image: boolean }[] = [];
   for (let i = 0; i < line.length; i++) {
     if (line[i] === "\\") i++;
@@ -75,21 +82,30 @@ export function markdownLinks(line: string): { from: number; to: number; dest: s
   return out;
 }
 
-/** The [[link]] targets in a note, in order, skipping fenced and inline code; with `markdown`, those of [links](to notes.md) after each line's. */
-export function wikilinkTargets(text: string, markdown = false): string[] {
+/** The note a [[link]] is to, "" for a place in its own note. */
+const wikiTarget = (inner: string) => inner.replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
+
+/** The targets of a note's [[links]] and its [links](to notes.md), in order, but for those in code. */
+export function outgoingTargets({ prose, links }: NoteSpans): string[] {
+  const found = links.flatMap(({ to, dest }) => (isNotePath(dest) ? [{ to, target: dest.split("#")[0].trim() }] : []));
+  let start = 0;
+  for (const line of prose.split("\n")) {
+    if (line.includes("[[")) for (const m of line.matchAll(WIKILINK)) found.push({ to: start + m.index + m[0].length, target: wikiTarget(m[1]) });
+    start += line.length + 1;
+  }
+  return found.filter(({ target }) => target).sort((a, b) => a.to - b.to).map(({ target }) => target);
+}
+
+/** The [[link]] targets in a note, in order, skipping fenced and inline code, as the backend's link index finds them. */
+export function wikilinkTargets(text: string): string[] {
   const out: string[] = [];
   const fences = new Fences();
   for (const raw of text.split("\n")) {
     // Same trailing-CR drop as tagsInText: the fence pattern's `.` does not match CR.
     const line = raw.replace(/\r$/, "");
-    if (fences.step(line) || !(line.includes("[[") || (markdown && line.includes("](")))) continue;
-    const plain = withoutInlineCode(line);
-    for (const m of plain.matchAll(WIKILINK)) {
-      const target = m[1].replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
-      if (target) out.push(target);
-    }
-    if (markdown) for (const { dest } of markdownLinks(plain)) {
-      const target = isNotePath(dest) ? dest.split("#")[0].trim() : "";
+    if (fences.step(line) || !line.includes("[[")) continue;
+    for (const m of withoutInlineCode(line).matchAll(WIKILINK)) {
+      const target = wikiTarget(m[1]);
       if (target) out.push(target);
     }
   }

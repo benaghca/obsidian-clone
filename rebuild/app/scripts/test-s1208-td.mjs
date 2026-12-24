@@ -200,8 +200,10 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const pressLink = async text => {
     const row = await run(text => {
       const button = [...document.querySelectorAll('.backlink-view .search-result-file-match-replace-button')].find(b => b.parentElement.textContent.includes(text));
-      button.scrollIntoView({ block: 'nearest' });
-      const r = button.closest('.search-result-file-match').getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 };
+      // The row, as its button has no place until the pointer is on it; not at the bottom, under the status bar.
+      const row = button.closest('.search-result-file-match');
+      row.scrollIntoView({ block: 'center' });
+      const r = row.getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 };
     }, text);
     await move(row);
     await click(await run(text => { const r = [...document.querySelectorAll('.backlink-view .search-result-file-match-replace-button')].find(b => b.parentElement.textContent.includes(text)).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, text));
@@ -257,6 +259,8 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   const inLinks = '[plan](Plan_(draft)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md) [plan](Plan_\\(draft\\)-Quokka.md) [plan [v2]](Plan_(draft)-Quokka.md "A \\"draft\\"")';
   await add({ 'TD/Shut table.md': table('shut quokka'), 'TD/Open table.md': table('open quokka'), 'TD/In links.md': `${inLinks}\n\nOutside quokka ${inLinks}\n` });
   await run(async () => { await ws.open('TD/Open table.md', { where: 'tab' }); ws.activate(window.aliasTab); });
+  // A linked row goes with the next refresh, and the rows below it move up.
+  const rowGone = text => wait(async () => !(await mentions()).some(t => t.includes(text)), 5000);
   const hasRow = text => wait(async () => (await mentions()).some(t => t.includes(text)), 5000);
   check(await hasRow('shut quokka') && await hasRow('open quokka') && await hasRow('Outside quokka'), 'the tables and the text outside the links have mentions');
   const inside = await run(() => [...document.querySelectorAll('.backlink-view .backlink-section:last-child .search-result-file-match-text')].filter(e => e.textContent.includes('Plan_')).map(e => [...e.querySelectorAll('.search-result-file-matched-text')].map(m => m.textContent).join()));
@@ -275,33 +279,43 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
 
   // Code has no mentions to link, in a closed note and an open one: only the text beside it changes.
   const codeNote = who => ['---', 'label: "```"', '---', '```js', `const ${who} = "Quokka";`, '```', '', `${who} prose quokka and \`${who} span quokka\`.`, '', '- item', '', '  ```', `  ${who} listed quokka`, '  ```', ''].join('\n');
-  await add({ 'TD/Shut code.md': codeNote('shut'), 'TD/Open code.md': codeNote('open'), 'TD/Only code.md': '```\nonly quokka\n```\n', 'TD/Late shut.md': 'Top\nlate shut quokka\n', 'TD/Late open.md': 'Top\nlate open quokka\n' });
-  await run(async () => { for (const p of ['TD/Open code.md', 'TD/Late open.md']) await ws.open(p, { where: 'tab' }); ws.activate(window.aliasTab); });
+  const split = who => `[see\n${who} details](Plan-Quokka.md) ![a\n${who} picture](Quokka.png)\n\n${who} parted quokka\n`;
+  await add({ 'TD/Shut code.md': codeNote('shut'), 'TD/Open code.md': codeNote('open'), 'TD/Only code.md': '```\nonly quokka\n```\n', 'TD/Late shut.md': 'Top\nlate shut quokka\n', 'TD/Late open.md': 'Top\nlate open quokka\n', 'TD/Late split.md': 'Top\nlate split](Plan-quokka.md)\n', 'TD/Late split open.md': 'Top\nlate parted](Plan-quokka.md)\n', 'TD/Shut split.md': split('shut'), 'TD/Open split.md': split('open') });
+  await run(async () => { for (const p of ['TD/Open code.md', 'TD/Late open.md', 'TD/Late split open.md', 'TD/Open split.md']) await ws.open(p, { where: 'tab' }); ws.activate(window.aliasTab); });
   check(await hasRow('shut prose') && await hasRow('open prose') && await hasRow('late shut') && await hasRow('late open'), 'text beside code has mentions');
   await sleep(1000);
-  const codeRows = (await mentions()).filter(t => /shut|open|only/.test(t) && !t.includes('late'));
+  const codeRows = (await mentions()).filter(t => /shut|open|only/.test(t) && !/late|parted|details|picture/.test(t));
   check(codeRows.length === 2 && codeRows.every(t => t.includes('prose')), `and code has none, fenced, in a list or inline (${JSON.stringify(codeRows)})`);
   for (const [who, path] of [['shut', 'TD/Shut code.md'], ['open', 'TD/Open code.md']]) {
     const isOpen = await run(path => !!ws.editors.doc(path), path);
     await pressLink(`${who} prose`);
     const want = codeNote(who).replace('prose quokka', `prose ${linked}`);
     check(isOpen === (who === 'open') && await wait(async () => await saved(path) === want, 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes the text and not the code (${JSON.stringify(await saved(path))})`);
-    await sleep(1000);
+    await rowGone(`${who} prose`);
   }
-  // A row drawn before its line became code.
-  for (const [who, path] of [['late open', 'TD/Late open.md'], ['late shut', 'TD/Late shut.md']]) {
+  // A Markdown link or image over two lines is one too: no mention in its destination.
+  check(!(await mentions()).some(t => /(shut|open) (details|picture)/.test(t)), 'a link over two lines has no mention in its destination');
+  for (const [who, path] of [['shut', 'TD/Shut split.md'], ['open', 'TD/Open split.md']]) {
+    const isOpen = await run(path => !!ws.editors.doc(path), path);
+    await pressLink(`${who} parted`);
+    const want = split(who).replace('parted quokka', `parted ${linked}`);
+    check(isOpen === (who === 'open') && await wait(async () => await saved(path) === want, 4000), `Link in ${isOpen ? 'an open' : 'a closed'} note changes the text and not the link (${JSON.stringify(await saved(path))})`);
+    await rowGone(`${who} parted`);
+  }
+  // A row drawn before its line became code, or the end of a link.
+  for (const [who, path, top = '```', rest = `${who} quokka`] of [['late open', 'TD/Late open.md'], ['late shut', 'TD/Late shut.md'], ['late split', 'TD/Late split.md', '[see', 'late split](Plan-quokka.md)'], ['late parted', 'TD/Late split open.md', '[see', 'late parted](Plan-quokka.md)']]) {
     check(await hasRow(who), `${who}: the row is there`);
     await sleep(1000);
-    const fenced = `\`\`\`\n${who} quokka\n`;
-    await run(async (path, text) => {
-      if (ws.editors.doc(path)) return void ws.editors.change(path, { changes: { from: 0, to: 3, insert: '```' } });
+    const fenced = `${top}\n${rest}\n`;
+    await run(async (path, text, top) => {
+      if (ws.editors.doc(path)) return void ws.editors.change(path, { changes: { from: 0, to: 3, insert: top } });
       const { api } = await import('/src/api.ts');
       await api.writeNote(path, text);
-    }, path, fenced);
+    }, path, fenced, top);
     await pressLink(who);
     check(await wait(async () => !(await mentions()).some(t => t.includes(who)), 4000), `${who}: Link on it takes the row away`);
     await sleep(1500);
-    check(await saved(path) === fenced, `${who}: and leaves the code alone (${JSON.stringify(await saved(path))})`);
+    check(await saved(path) === fenced, `${who}: and leaves the note alone (${JSON.stringify(await saved(path))})`);
   }
   const cells = () => run(() => [...ws.view.dom.querySelectorAll('table tr:last-child td')].map(e => e.textContent.trim()));
   await run(() => ws.open('TD/Shut table.md'));
@@ -328,6 +342,23 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check((await outgoing()).join() === 'Plan_(draft)-Quokka', `Outgoing links lists a link whose title has quotes in it (${JSON.stringify(await outgoing())})`);
   await click('.unlinked-mention-link');
   check(await wait(async () => await saved('TD/Titled.md') === `${titled} and ${linked}\n`, 4000), `and Link leaves it as it is (${JSON.stringify(await saved('TD/Titled.md'))})`);
+
+  // A link over two lines, in this pane.
+  await open('TD/Out split.md', split('out'), 200);
+  await wait(async () => (await linkButtons()).join() === 'out parted quokka' && (await outgoing()).length === 2, 3000);
+  check((await linkButtons()).join() === 'out parted quokka' && (await outgoing()).join() === 'Plan-Quokka,Quokka.png', `Outgoing links lists a link over two lines, with no mention in it (${JSON.stringify([await outgoing(), await linkButtons()])})`);
+  await click('.unlinked-mention-link');
+  check(await run(() => ws.view.contentDOM.textContent.includes('picture](Quokka.png)')), 'the note is drawn, its image over two lines as written');
+  const outSplit = split('out').replace('parted quokka', `parted ${linked}`);
+  check(await wait(async () => await saved('TD/Out split.md') === outSplit, 4000), `and Link changes the text alone (${JSON.stringify(await saved('TD/Out split.md'))})`);
+  // Links in code are none, whatever the code is in: each is counted once, for the one in the text.
+  const demo = '[demo](Ghost.md) [[Ghost two]]';
+  await open('TD/Out code.md', `> \`\`\`\n> ${demo}\n> \`\`\`\n\nsee \`code\n${demo}\` end\n\n${demo}\n`, 200);
+  const counted = () => run(() => [...document.querySelectorAll('.outgoing-link-pane .backlink-section:first-child .outgoing-link-item')].map(e => `${e.querySelector('.tree-item-inner').textContent}:${e.querySelector('.tree-item-flair').textContent}`).join());
+  await wait(async () => (await counted()).startsWith('Ghost:'), 3000);
+  check(await counted() === 'Ghost:1,Ghost two:1', `Outgoing links leaves out links in quoted and two-line code (${await counted()})`);
+  await open('TD/Out all code.md', `> \`\`\`\n> ${demo}\n> \`\`\`\n`, 200);
+  check(await wait(async () => await counted() === '', 2000), 'and has none for a note with links in code alone');
 
   // The rows stay while the next note's are worked out: Link on one of them changes neither note.
   const first = 'Top\nThat quokka here\nEnd\n', second = '```\nThat quokka here\n```\n';

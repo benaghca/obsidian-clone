@@ -478,7 +478,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     hide(node.from, textFrom);
     const unresolved = !!href && reading && isNotePath(href) && missing(href);
     mark(`cm-link cm-rendered-link${unresolved ? " is-unresolved" : ""}`, textFrom, textTo, href);
-    hide(textTo, node.to);
+    // Its address may be on the next line, and only what is on one line can be hidden here.
+    for (let at = textTo; at < node.to; at = doc.lineAt(at).to + 1) hide(at, Math.min(doc.lineAt(at).to, node.to));
     // Only links that leave the vault get the external-link arrow (Obsidian's links to notes and headings have none).
     if (href && /^[a-z][a-z0-9+.-]*:/i.test(href.trim())) decos.push(externalIcon.range(node.to));
   }
@@ -490,7 +491,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   function decorateImage(node: SyntaxNode) {
     const url = node.getChild("URL");
     const marks = node.getChildren("LinkMark");
-    if (!url || marks.length < 2) return;
+    // One over two lines stays as written: a drawn image can't take the place of a line break here.
+    if (!url || marks.length < 2 || node.to > doc.lineAt(node.from).to) return;
     const raw = doc.sliceString(url.from, url.to), href = markdownURL(raw);
     const alt = doc.sliceString(marks[0].to, marks[1].from);
     if (isRemoteUrl(href)) {

@@ -112,6 +112,16 @@ test("an audio or video embed is a player, a PDF is the document, and a script s
   expect(widgets.some((widget) => widget.src === "run.sh")).toBe(false);
 });
 
+// The editor refuses to draw a plugin's replacement over a line's end: such a note did not open (S1208 TD review r6).
+test("an image or a link over two lines hides nothing across the line's end", () => {
+  const text = "first\n\n![a\npicture](b.png) ![c](\nd.png) ![e\nf](https://g.h/i.png) ![j\nk](l.pdf) [see\nmore](\nNote.md)\n";
+  for (const reading of [true, false]) {
+    const { lp } = editor(text, 0, reading), hidden: string[] = [];
+    lp.decorations.between(0, text.length, (from, to, d) => void (!d.spec.class && to > from && hidden.push(text.slice(from, to))));
+    expect(hidden).toEqual(["[", "](", "Note.md)"]);
+  }
+});
+
 // S1208 SW (SR item 8): with the caret at the start of an embed's line, the line read "!" and a
 // drawn link. Obsidian shows the whole source there, as Grove does from inside the brackets.
 test("a caret on an embed's ! shows the embed's whole source, as one inside its brackets does", () => {
