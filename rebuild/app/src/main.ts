@@ -29,7 +29,7 @@ import { setEditorConfig } from "./editor/config";
 import { countsField, selectionCounts } from "./editor/counts";
 import { frontmatterField } from "./editor/frontmatter";
 import { openDailyNote } from "./editorHost";
-import { noteWindowCloser, readNoteWindow, reopenNoteWindows, saveNoteWindow } from "./noteWindows";
+import { closeNews, noteWindowCloser, onCloseNews, readNoteWindow, reopenNoteWindows, saveNoteWindow } from "./noteWindows";
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
@@ -77,6 +77,7 @@ import { createSidedocks } from "./shell/sidedock";
 import { fileName, isNoteFile, noteName, parentDir, trimSlashes } from "./paths";
 import { tabTitle } from "./tabs";
 import { readStored, store } from "./storage";
+import type { NoteVersion } from "./noteEditors";
 import { Workspace } from "./workspace";
 
 const ws = new Workspace();
@@ -633,15 +634,33 @@ if (isTauri) {
       // The main window takes the notes' own windows with it, first: alone, they had no way back to
       // the vault, and Grove went on running (S1208 TJ).
       const win = getCurrentWindow();
-      const closeOthers = noteWindowCloser(async () => (await import("@tauri-apps/api/window")).getAllWindows(), () => ws.vault.path);
-      const closing: Parameters<typeof bindCloseFlush>[0] = popoutNote ? win : {
-        destroy: () => win.destroy(),
+      const others = noteWindowCloser(async () => (await import("@tauri-apps/api/window")).getAllWindows(), () => ws.vault.path);
+      if (!popoutNote) onCloseNews(others.heard);
+      const tell = popoutNote ? closeNews() : null;
+      let destroyed = false;
+      const closing: Parameters<typeof bindCloseFlush>[0] = {
+        // Only here is a note's own window sure to go: until now the user could keep it open.
+        async destroy() {
+          if (popoutNote) rememberNoteWindow(true);
+          await win.destroy();
+          destroyed = true;
+        },
         onCloseRequested: (handler) => win.onCloseRequested(async (event) => {
           event.preventDefault();
-          if (await closeOthers()) await handler(event);
+          tell?.({ label: win.label, state: "closing" });
+          if (!popoutNote && !(await others.close())) return;
+          try {
+            await handler(event);
+          } finally {
+            if (!destroyed) {
+              if (popoutNote) rememberNoteWindow();
+              else await others.undo();
+              tell?.({ label: win.label, state: "stayed" });
+            }
+          }
         }),
       };
-      await bindCloseFlush(closing, () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, popoutNote ? () => rememberNoteWindow(true) : rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      await bindCloseFlush(closing, () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
@@ -651,7 +670,11 @@ if (isTauri) {
     flushNotes: () => ws.editors.flush(),
     dirty: () => savesPending(ws.editors),
     // A note's own window belongs to the vault it was opened in: it goes, and is there again when that vault is.
-    reload: () => (popoutNote ? void getThisWindow().then((win) => win.destroy()) : location.reload()),
+    reload() {
+      if (!popoutNote) return location.reload();
+      rememberNoteWindow();
+      void getThisWindow().then((win) => win.destroy());
+    },
   }).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     hold(under) {
@@ -700,7 +723,23 @@ window.addEventListener("beforeunload", () => {
 });
 // What was just typed is saved as the window loses the keyboard, not a second later: the same note in another of
 // Grove's windows has it before typing goes on there (S1208 TJ), and so has another program.
+// The save can take its time, though, so the other windows are told of the text itself first.
+const noteChannel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("grove-notes");
+let otherWindows = false;
+if (noteChannel) {
+  noteChannel.onmessage = ({ data }: MessageEvent<"hello" | "here" | (NoteVersion & { vault: string })>) => {
+    otherWindows = true;
+    if (data === "hello") noteChannel.postMessage("here");
+    else if (data !== "here" && data.vault === ws.vault.path) ws.editors.hear(data);
+  };
+  noteChannel.postMessage("hello");
+  ws.editors.tell = (version) => {
+    if (otherWindows) noteChannel.postMessage({ ...version, vault: ws.vault.path });
+    return otherWindows;
+  };
+}
 window.addEventListener("blur", () => {
+  ws.editors.shareUnsaved();
   if (savesPending(ws.editors)) void flushOpenSaves(() => ws.editors.flush());
 });
 
@@ -721,8 +760,8 @@ try {
   }
   await replayHandoff();
   // The vault's own settings (its .grove folder) before the first note shows.
-  await settings.load();
   settings.shareWithWindows();
+  await settings.load();
   // A vault Grove hasn't set up yet takes Cinder's folders (once, in the main window); an Obsidian vault is read live.
   if (!popoutNote) await importForeignSettings();
   bookmarks.load();

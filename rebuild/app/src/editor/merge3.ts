@@ -70,6 +70,20 @@ export function merge3(base: string, local: string, remote: string): Merged {
 }
 
 /**
+ * The same for a version from another of Grove's own windows, typed there just before what was typed here: one
+ * person's typing, one after the other. So both are kept also on one line, and at one place the other window's comes
+ * first ("one" there and "two" here after "zero" is "zero one two"). Null when one side changed what the other
+ * replaced: then there is no telling (the disk's version settles it, by merge3).
+ */
+export function mergeTyped(base: string, local: string, remote: string): ChangeSet | null {
+  const ours = minimalChanges(base, local);
+  const same = (a: TextEdit, b: TextEdit) => a.from === b.from && a.to === b.to && a.insert === b.insert;
+  const theirs = minimalChanges(base, remote).filter((edit) => !ours.some((own) => same(own, edit)));
+  if (theirs.some((a) => ours.some((b) => a.from < b.to && b.from < a.to))) return null;
+  return ChangeSet.of(theirs, base.length).map(ChangeSet.of(ours, base.length), true);
+}
+
+/**
  * Path without its extension for the copy that keeps an outside version:
  * "Notes/Compost (conflicted copy 2026-12-08 0915)". No colons: Obsidian and other systems refuse them.
  */

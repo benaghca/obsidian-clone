@@ -260,16 +260,17 @@ export const api = {
   readClipboardImage: () =>
     call<ArrayBuffer | null>("read_clipboard_image").then((packed) => (packed ? new Uint8Array(packed) : null)),
   /**
-   * The clipboard's text and HTML, and whether it holds copied files, for a paste the page has to make itself of
+   * The clipboard's text and HTML, and whether it holds copied files (not the files), for a paste the page has to make itself of
    * what another program copied (S1208 TJ: WebKitGTK refuses `navigator.clipboard.readText` for it). Null without
    * a key or a mouse button just pressed in this window, and where the webview reads the clipboard.
    */
   readClipboardText: () => call<{ text: string; html: string; files: boolean } | null>("read_clipboard_text"),
   /**
    * The files copied in a file manager, for `readOutsideFile` (S1208 TE: WebKitGTK gives such a
-   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window.
+   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window. `at` says
+   * which press this paste is of: its time, in milliseconds since 1970.
    */
-  clipboardFiles: () => call<Handed>("clipboard_files"),
+  clipboardFiles: (at: number) => call<Handed>("clipboard_files", { at }),
   /** One of the files of a paste or drop, once (any other is refused), at most 20 MB. Rejects with why not. */
   readOutsideFile: (grant: number, path: string) => call<ArrayBuffer>("read_outside_file", { grant, path }),
   createNote: (path: string, content: string, vault?: string) =>

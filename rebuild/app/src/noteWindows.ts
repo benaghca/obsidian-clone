@@ -4,6 +4,7 @@
 // rest of Grove's saved layout. One the user closed is marked, and forgotten at the next start.
 
 import { api } from "./api";
+import { notice } from "./shell/notice";
 import { readStored, store } from "./storage";
 
 export interface NoteWindow {
@@ -38,12 +39,23 @@ function windowsOf(vault: string): [string, NoteWindow][] {
   }
 }
 
+/** What a saved layout's tabs show (savedLayout.ts), wherever they are in its tree. */
+function filesIn(layout: unknown): string[] {
+  if (Array.isArray(layout)) return layout.flatMap(filesIn);
+  if (!layout || typeof layout !== "object") return [];
+  const { path, file } = layout as { path?: unknown; file?: unknown };
+  return [path, file].filter((at): at is string => typeof at === "string").concat(Object.values(layout).flatMap(filesIn));
+}
+
+const reopen = (id: string, note: string) =>
+  api.openNoteWindow(note, id).catch((err) => console.warn(`Could not open ${note} in its window again`, err));
+
 /**
  * The main window started on `vault`: open the windows that were open when Grove last closed (or
  * left the vault). Once for each time the vault is opened: a page that only loads again still has them.
- * A window whose note is gone does not come back.
+ * A window comes back with the tabs whose files are still there; one with none left does not.
  */
-export async function reopenNoteWindows(vault: string, exists: (note: string) => boolean): Promise<void> {
+export async function reopenNoteWindows(vault: string, exists: (file: string) => boolean): Promise<void> {
   try {
     if (sessionStorage.getItem(OPENED) === vault) return;
     sessionStorage.setItem(OPENED, vault);
@@ -51,9 +63,9 @@ export async function reopenNoteWindows(vault: string, exists: (note: string) =>
     return;
   }
   for (const [id, saved] of windowsOf(vault)) {
-    if (saved.closed || !exists(saved.note)) {
-      try { localStorage.removeItem(PREFIX + id); } catch { /* it stays marked */ }
-    } else await api.openNoteWindow(saved.note, id).catch((err) => console.warn(`Could not open ${saved.note} in its window again`, err));
+    const note = saved.closed ? undefined : [saved.note, ...filesIn(saved.layout)].find(exists);
+    if (note) await reopen(id, note);
+    else try { localStorage.removeItem(PREFIX + id); } catch { /* it stays marked */ }
   }
 }
 
@@ -62,46 +74,111 @@ export interface OtherWindow {
   close(): Promise<void>;
 }
 
-/** After this long, a second close of the main window goes ahead without a window that does not go. */
+/** What a note's own window says of its close: it has begun, or it stays open after all ("Keep open"). */
+export interface CloseNews {
+  label: string;
+  state: "closing" | "stayed";
+}
+const CHANNEL = "grove-note-windows";
+
+/** Tell the main window how this one's close goes. */
+export function closeNews(): (news: CloseNews) => void {
+  const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHANNEL);
+  return (news) => channel?.postMessage(news);
+}
+/** Hear it. */
+export function onCloseNews(heard: (news: CloseNews) => void) {
+  if (typeof BroadcastChannel !== "undefined") new BroadcastChannel(CHANNEL).onmessage = ({ data }) => heard(data as CloseNews);
+}
+
+/** After this long, a second close of the main window goes ahead without a window whose page never answered. */
 const STUCK_MS = 5_000;
 
-/**
- * What the main window does first when it is closed: ask the notes' windows to close, each with its own
- * saves, and wait until they are gone. One can stay, to ask about text that can't be saved: then this
- * waits with it, and the main window can still be used. Resolves false for a second close meanwhile,
- * unless a window has been stuck for a while.
- */
-export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () => string): () => Promise<boolean> {
-  let since = 0;
-  let given = false;
+export interface Closer {
+  /**
+   * What the main window does first when it is closed: ask the notes' windows to close, each with its own saves, and
+   * wait until they are gone. True: go on. False: don't. That is when one stays, because the user kept it open with
+   * text that can't be saved: then the quit is off, and those that had gone already are opened again. It is also the
+   * answer to a second close meanwhile, unless a window has not answered at all for a while.
+   */
+  close(): Promise<boolean>;
+  heard(news: CloseNews): void;
+  /** The main window stays after all: open again those that went for its close. */
+  undo(): Promise<void>;
+}
+
+export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () => string): Closer {
+  interface Quit {
+    since: number;
+    /** The windows open when it began, by id: they come back with the main window, or at once if the quit is off. */
+    open: string[];
+    answered: Set<string>;
+    stayed: Set<string>;
+    forced: boolean;
+  }
+  let quit: Quit | null = null;
+  /** Those that went for a close of the main window that is not done yet. */
+  const gone: (readonly [id: string, note: string])[] = [];
   const others = async () => (await list()).filter((win) => win.label.startsWith("note-"));
-  return async () => {
-    if (since) {
-      if (Date.now() - since < STUCK_MS) return false;
-      return given = true;
+  /** Those of `open` that closed are not closed for good. */
+  const unmark = ({ open }: Quit) => open.flatMap((id) => {
+    const saved = readNoteWindow(id);
+    if (!saved?.closed) return [];
+    saveNoteWindow(id, { ...saved, closed: false });
+    return [[id, saved.note] as const];
+  });
+  /** Ask each to close; resolves once each is gone or stays (or the quit is forced). */
+  async function settle(mine: Quit) {
+    const asked = new Set<string>();
+    let off = 0;
+    for (;;) {
+      const left = (await others()).filter((win) => !mine.stayed.has(win.label));
+      if (!left.length || mine.forced) return;
+      // The quit is off already: a window still saving may finish that, but nothing waits on one that asks.
+      if (mine.stayed.size && Date.now() - (off ||= Date.now()) > STUCK_MS) return;
+      for (const win of left) if (!mine.stayed.size && !asked.has(win.label)) { asked.add(win.label); await win.close(); }
+      if (mine.stayed.size && left.every((win) => !asked.has(win.label))) return;
+      await new Promise((done) => setTimeout(done, 30));
     }
-    since = Date.now();
-    given = false;
-    try {
-      // They were not closed one by one: they come back with the main window.
-      const open = windowsOf(vault()).filter(([, saved]) => !saved.closed).map(([id]) => id);
-      const asked = new Set<string>();
-      for (let left = await others(); left.length; left = await others()) {
-        if (given) return false; // The second close took over.
-        for (const win of left) if (!asked.has(win.label)) { asked.add(win.label); await win.close(); }
-        await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  return {
+    heard({ label, state }) {
+      quit?.answered.add(label);
+      if (state === "stayed") quit?.stayed.add(label);
+    },
+    async undo() {
+      for (const [id, note] of gone.splice(0)) await reopen(id, note);
+    },
+    async close() {
+      if (quit) {
+        const now = quit, silent = (await others()).some((win) => !now.answered.has(win.label));
+        if (quit !== now) return false;
+        if (silent && Date.now() - now.since >= STUCK_MS) {
+          now.forced = true;
+          unmark(now);
+          return true;
+        }
+        // Its question may be behind another window, or on another workspace.
+        notice(["Grove is waiting for a note's own window to close.", "It may be asking about text it could not save."]);
+        return false;
       }
-      if (given) return false;
-      for (const id of open) {
-        const saved = readNoteWindow(id);
-        if (saved) saveNoteWindow(id, { ...saved, closed: false });
+      const mine: Quit = quit = {
+        since: Date.now(), answered: new Set(), stayed: new Set(), forced: false,
+        open: windowsOf(vault()).filter(([, saved]) => !saved.closed).map(([id]) => id),
+      };
+      try {
+        await settle(mine);
+        if (mine.forced) return false; // The second close took over.
+        gone.push(...unmark(mine));
+        if (!mine.stayed.size) return true;
+        await this.undo();
+        return false;
+      } catch (err) {
+        console.warn("Could not close the notes' windows first", err);
+        return true;
+      } finally {
+        if (quit === mine) quit = null;
       }
-      return true;
-    } catch (err) {
-      console.warn("Could not close the notes' windows first", err);
-      return true;
-    } finally {
-      since = 0;
-    }
+    },
   };
 }

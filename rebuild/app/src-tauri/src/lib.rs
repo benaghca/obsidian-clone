@@ -725,10 +725,11 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
 
 /// The files copied in a file manager that a paste into this window means, which the page may then
 /// read with `read_outside_file`. Empty when the clipboard holds none, and when the user pressed no
-/// paste key here just now (`outside`). Off the GTK thread: it waits on the app that owns the clipboard.
+/// paste key here just now (`outside`). `at`: when that key was pressed, by the page's clock. Off the
+/// GTK thread: it waits on the app that owns the clipboard.
 #[tauri::command(async)]
-fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> outside::Handed {
-    outside.paste(window.label())
+fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>, at: f64) -> outside::Handed {
+    outside.paste(window.label(), at)
 }
 
 /// The clipboard's text for a paste WebKitGTK does not let the page make: a menu's Paste, "Paste as

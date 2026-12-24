@@ -85,7 +85,7 @@ fn split_packed(packed: &[u8]) -> Option<(&str, &[u8])> {
 pub struct ClipboardText {
     pub text: String,
     pub html: String,
-    /// Files copied in a file manager: `clipboard_files` gives them.
+    /// It holds files copied in a file manager. Only a paste key gives those (`outside`).
     pub files: bool,
 }
 
@@ -95,29 +95,25 @@ const OWNER_LASTS: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The clipboard's text, HTML and whether it holds files, through GTK (S1208 TJ): WebKitGTK
 /// refuses the page's own read of what another program copied. All of it is asked for at once, so
-/// it is one program's copy. The file list counts as a paste key's (`outside`). Waits for the
-/// clipboard's owner, so not on the GTK thread.
+/// it is one program's copy. It gives the page no files, only whether there are any: those take a
+/// paste key (`outside`). Waits for the clipboard's owner, so not on the GTK thread.
 #[cfg(target_os = "linux")]
 pub fn read_text(window: &tauri::WebviewWindow) -> Result<ClipboardText, String> {
-    use crate::outside::{files_in, OutsideFiles};
+    use crate::outside::files_in;
     use gtk::{gdk, prelude::WidgetExt};
-    use tauri::Manager;
     enum Part {
         Text(String),
         Html(String),
         Files(bool),
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let copied = window.state::<OutsideFiles>().pressed(window.label());
     window
         .with_webview(move |webview| {
             let clipboard = webview.inner().clipboard(&gdk::SELECTION_CLIPBOARD);
             let (text, html) = (tx.clone(), tx.clone());
             clipboard.request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {
-                // Below zero: the clipboard has no such thing.
-                let files = (list.length() >= 0).then(|| files_in(&String::from_utf8_lossy(&list.data())));
-                let _ = tx.send(Part::Files(files.as_ref().is_some_and(|files| !files.is_empty())));
-                let _ = copied.send(files);
+                // Zero or less: the clipboard has no such thing.
+                let _ = tx.send(Part::Files(list.length() > 0 && !files_in(&String::from_utf8_lossy(&list.data())).is_empty()));
             });
             clipboard.request_contents(&gdk::Atom::intern("text/html"), move |_, data| {
                 let _ = html.send(Part::Html(if data.length() > 0 { decode_html(&data.data()) } else { String::new() }));

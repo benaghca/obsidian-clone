@@ -1,0 +1,151 @@
+// The same note in two of Grove's windows (S1208 TJ review r1). Each window has its own copy of the modules, as two
+// pages do; they share the disk, which refuses a save whose `base` is not what it holds, and the channel between them.
+import type { EditorState } from "@codemirror/state";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { NoteEditors, NoteVersion } from "./noteEditors";
+
+const PATH = "A.md";
+let disk: Map<string, string>;
+let windows: { notes: NoteEditors }[];
+/** How long the channel takes. */
+let lag: number;
+
+async function openWindow() {
+  vi.resetModules();
+  // Its own, not one for both: a mock's factory is kept across resetModules.
+  const api = { readNote: vi.fn(), writeNote: vi.fn(), createNote: vi.fn() };
+  vi.doMock("./api", () => ({ isTauri: false, api }));
+  const { NoteEditors: Editors } = await import("./noteEditors");
+  const win = {
+    /** A save of this window waits for it before the disk sees it. */
+    slow: null as Promise<void> | null,
+    notes: new Editors({} as never, { shown() {}, loaded() {}, changed() {}, saved() {}, copied() {} }),
+    text: () => win.notes.doc(PATH)!.toString(),
+    type: (insert: string, at = win.text().length) => win.notes.change(PATH, { changes: { from: at, insert }, userEvent: "input.type" }),
+    state: () => (win.notes as unknown as { states: Map<string, EditorState> }).states.get(PATH)!,
+    /** The keyboard goes to another window. */
+    leave() { win.notes.shareUnsaved(); void win.notes.flush(); },
+  };
+  api.readNote.mockImplementation(async (path: string) => {
+    if (!disk.has(path)) throw new Error(`not found: ${path}`);
+    return disk.get(path)!;
+  });
+  api.writeNote.mockImplementation(async (path: string, content: string, _expected?: unknown, _vault?: string, _approved?: string[], base?: string) => {
+    await win.slow;
+    const now = disk.get(path);
+    if (base !== undefined && now !== undefined && now !== base) throw new Error(`note-changed-since-read\n${now}`);
+    disk.set(path, content);
+    // The backend tells the others.
+    for (const other of windows) if (other !== win) setTimeout(() => void other.notes.reload(path), 5);
+  });
+  api.createNote.mockImplementation(async (path: string, content: string) => {
+    disk.set(path, content);
+    return { path, name: path, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: content.length };
+  });
+  win.notes.tell = (version: NoteVersion) => {
+    for (const other of windows) if (other !== win) setTimeout(() => other.notes.hear(version), lag);
+    return true;
+  };
+  await win.notes.load(PATH);
+  windows.push(win);
+  return win;
+}
+const copies = () => [...disk.keys()].filter((path) => path !== PATH);
+const slowly = () => { let go!: () => void; return { gate: new Promise<void>((resolve) => { go = resolve; }), go }; };
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", globalThis);
+  disk = new Map([[PATH, "top\nzero"]]);
+  windows = [];
+  lag = 2;
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+test("typing goes on in the second window while the first one's save is slow, on the same line", async () => {
+  const one = await openWindow(), two = await openWindow();
+  const { gate, go } = slowly();
+  one.slow = gate;
+  one.type(" one");
+  one.leave();
+  await vi.advanceTimersByTimeAsync(5);
+  expect(two.text()).toBe("top\nzero one");
+  two.type(" two");
+  await vi.advanceTimersByTimeAsync(1000); // the second window has saved; the first still waits
+  expect(disk.get(PATH)).toBe("top\nzero one two");
+  go();
+  one.slow = null;
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([disk.get(PATH), one.text(), two.text()]).toEqual(Array(3).fill("top\nzero one two"));
+  expect(copies()).toEqual([]);
+  expect([one.notes.hasUnsaved(), two.notes.hasUnsaved()]).toEqual([false, false]);
+});
+
+test("the first window's save may also land in the middle of the second one's typing", async () => {
+  const one = await openWindow(), two = await openWindow();
+  const { gate, go } = slowly();
+  one.slow = gate;
+  one.type(" one");
+  one.leave();
+  await vi.advanceTimersByTimeAsync(5);
+  two.type(" two");
+  go();
+  one.slow = null;
+  await vi.advanceTimersByTimeAsync(50);
+  expect(disk.get(PATH)).toBe("top\nzero one");
+  two.type("!");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([disk.get(PATH), one.text(), two.text()]).toEqual(Array(3).fill("top\nzero one two!"));
+  expect(copies()).toEqual([]);
+});
+
+test("a key pressed before word of the first window's typing arrives is kept with it", async () => {
+  const one = await openWindow(), two = await openWindow();
+  lag = 40;
+  one.type(" one");
+  one.leave();
+  two.type(" two");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([disk.get(PATH), one.text(), two.text()]).toEqual(Array(3).fill("top\nzero one two"));
+  expect(copies()).toEqual([]);
+});
+
+test("what a window that then went away had typed is saved by the one that shows it", async () => {
+  const one = await openWindow(), two = await openWindow();
+  one.slow = new Promise(() => {});
+  one.type(" one");
+  one.leave();
+  await vi.advanceTimersByTimeAsync(4000);
+  expect([two.text(), disk.get(PATH)]).toEqual(["top\nzero one", "top\nzero"]);
+  windows.splice(0, 1);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(disk.get(PATH)).toBe("top\nzero one");
+});
+
+test("back and forth between the windows", async () => {
+  const one = await openWindow(), two = await openWindow();
+  for (const [win, word] of [[one, " a"], [two, " b"], [one, " c"], [one, " d"], [two, " e"]] as const) {
+    win.type(word);
+    win.leave();
+    await vi.advanceTimersByTimeAsync(5);
+  }
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([disk.get(PATH), one.text(), two.text()]).toEqual(Array(3).fill("top\nzero a b c d e"));
+  expect(copies()).toEqual([]);
+});
+
+test("another program's change still merges, and still keeps a copy where it meets typing", async () => {
+  const one = await openWindow(), two = await openWindow();
+  one.type(" one");
+  one.leave();
+  await vi.advanceTimersByTimeAsync(500);
+  disk.set(PATH, "TOP\nzero one");
+  for (const win of windows) void win.notes.reload(PATH);
+  await vi.advanceTimersByTimeAsync(10);
+  expect([one.text(), two.text()]).toEqual(["TOP\nzero one", "TOP\nzero one"]);
+  two.type(" two");
+  disk.set(PATH, "TOP\nzero 1");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(disk.get(PATH)).toBe("TOP\nzero one two");
+  expect(copies().map((path) => disk.get(path))).toEqual(["TOP\nzero 1"]);
+});

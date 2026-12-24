@@ -49,7 +49,7 @@ function reloadHost() {
   let doc = Text.of(["original"]);
   // NoteEditors' own methods, over just the state a reload reads.
   const host = Object.assign(Object.create(NoteEditors.prototype) as object, {
-    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(), disk: new Map(), absorbing: new Map(),
+    states: new Map([["a.md", EditorState.create({ doc: "original" })]]), owners: new Map(), saveTimers: new Map(), retryTimers: new Map(), dirty: new Set(), slots: new Map(), reloads: new Map(), loadEpoch: new Map(), disk: new Map(), told: new Map(), absorbing: new Map(),
     doc: () => doc,
     change: vi.fn((_path: string, spec: { changes: ChangeSpec }) => { doc = ChangeSet.of(spec.changes, doc.length).apply(doc); }),
     places: () => [],

@@ -21,8 +21,9 @@ typing there. The note then has the main window's words only. The other window's
 
 **Cause:** typing is saved about a second later, so the second window went on from a text without the last words, on the same line.
 
-**Fix (`main.ts`):** a window saves what is waiting as soon as it loses the keyboard. The other window has it before the first
-key there. Boards, drawings and settings are saved with it, and other programs see it sooner too.
+**Fix (`main.ts`, `noteEditors.ts`):** a window saves what is waiting as soon as it loses the keyboard, and tells the other
+windows the text itself at that moment. So typing goes on after the last words there, also while the save is slow, and either
+window's save may land first. Boards, drawings and settings are saved too, and other programs see it all sooner.
 
 ### 2. A settings change in one window didn't reach the other, and could be undone there — fixed
 
@@ -32,7 +33,8 @@ window writes its older values of all the others over the file; that part was re
 in `.obsidian`, where changes are merged key by key.
 
 **Fix (`settings/store.ts`):** a change is told to the other windows and applies there at once. Only the window it was made in
-writes it.
+writes it. A window that starts takes over what the others changed while it was reading the files, and of two changes to one
+setting the later stands.
 
 ## Broken daily flow
 
@@ -54,9 +56,12 @@ from the menu either. Nothing said why.
 **Cause:** WebKitGTK refuses both `execCommand("paste")` and `navigator.clipboard.readText` for what another program copied.
 
 **Fix (`clipboard.rs`, `outside.rs`, `editor/clipboard.ts`):** when the page's own read is refused, the backend reads the
-clipboard's text and HTML through GTK. Rich text becomes Markdown, copied files are embedded and pictures attached, as with
-Ctrl+V. The backend answers only just after a key or a mouse button was pressed in that window, once for each press, so a
-script can't read the clipboard by itself. If the answer is late and the note was edited meanwhile, nothing is pasted.
+clipboard's text and HTML through GTK. Rich text becomes Markdown and pictures are attached, as with Ctrl+V. The backend answers
+only just after a key or a mouse button was pressed in that window, once for each press, so a script can't read the clipboard
+by itself. If the text is late and the note was edited meanwhile, nothing is pasted; a picture goes where it was pasted.
+
+**Copied files need Ctrl+V.** The menu says so. Files are handed over only for a paste key, which script can't press; the click on
+a menu's Paste can't be told from any other click (review r1).
 
 ### 5. A note's own windows weren't part of the session — fixed
 
@@ -64,15 +69,16 @@ script can't read the clipboard by itself. If the answer is late and the note wa
 running. Or quit and start again: the note's windows are gone. Or close the last tab of such a window: it stays, on "New tab".
 
 **Fix (`noteWindows.ts`, `workspace.ts`, `main.ts`):** as in Obsidian, the main window takes them with it, after each has saved. If
-one stays to ask about text it can't save, the main window stays too. The next start brings them back with their tabs. Closing the
+one asks about text it can't save and the user keeps it open, the quit is off, and windows that had gone already are opened again.
+The next start brings them back with the tabs whose files are still there. Closing the
 last tab closes the window, and one closed that way doesn't come back. Switching the vault closes them, and they are there
 again when their vault is opened.
 
 ### 6. Files from a file manager did nothing on a board or a drawing — fixed
 
-Logged by TE. **Fix (`canvas/cards.ts`, `drawing/editor.ts`, `editor/outsideFiles.ts`):** copied or dropped files become cards,
-where they are dropped, saved as attachments. A web link dropped on a board is a web page card. A drawing takes the first
-picture and nothing else.
+Logged by TE. **Fix (`canvas/cards.ts`, `drawing/editor.ts`, `editor/outsideFiles.ts`):** files pasted with Ctrl+V or dropped become
+cards, where they are dropped, saved as attachments. A web link dragged from a browser is a web page card, and other dragged text
+a text card. A drag of both a link and a file gives both, in a note too. A drawing takes the first picture and nothing else.
 
 ## Rough spots
 
@@ -94,14 +100,18 @@ line that says where a file was cut (at a million lines).
 
 ### 10. A drawing's toolbar lay over the zoom buttons in half a window — fixed
 
-With two windows side by side, "+" could not be reached. **Fix (`drawing.css`):** the toolbar moves left to stay clear of them.
+With two windows side by side, "+" could not be reached. **Fix (`drawing.css`):** the toolbar moves left to stay clear of them, and
+in a narrower pane it takes two or three rows, with the style panel below.
 
 ## Left to other rounds, or as they are
 
 - **Properties (TI):** "Paste" in a property's menu (`editor/properties.ts`) reads `navigator.clipboard.readText` too, so it
   does nothing with another program's text. `api.readClipboardText` is there for it.
 - **Only notes open in a window of their own.** In Obsidian a canvas can too.
-- **A note in two windows** follows the other after a save, about a second after a pause in typing, not key by key.
+- **A note in two windows** follows the other when a pause in typing starts a save, or when the keyboard changes windows, not key
+  by key. A board or a drawing open in two windows follows on the save alone.
+- **Two pastes of copied files in quick succession** keep their own files, but can land in the note the other way round: a held
+  paste stays before what goes in at the same place (TE's `heldRange.ts`).
 - **Rich text on a board** is pasted as its plain text.
 - **An open settings window** doesn't show a change made meanwhile in another window until it is opened again.
 - **A file dropped in the middle of a fast drag** lands a few steps behind the pointer, as WebKitGTK tells the page of a drag now

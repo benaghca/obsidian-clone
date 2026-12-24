@@ -29,7 +29,7 @@ import { countsField } from "./editor/counts";
 import { gateEffects, gateOf } from "./editor/embeds";
 import { commitPropertyDraft } from "./editor/properties";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
-import { merge3 } from "./editor/merge3";
+import { merge3, mergeTyped } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
@@ -79,6 +79,17 @@ interface SaveSlot {
   /** Set just before the restore edit. The next local change binds `expected`. */
   expectPending?: boolean;
 }
+
+/** A note's text as one of Grove's windows has it, and the one it was made from. */
+export interface NoteVersion {
+  path: string;
+  base: string;
+  text: string;
+}
+/** How long a version from another window may take to arrive, once the disk has it. */
+const TOLD_MS = 150;
+/** How long another window has to save what it told of. After that this one, which shows it, saves it too. */
+const TAKE_OVER_MS = 5_000;
 
 /** What the editors tell the workspace. */
 interface EditorEvents {
@@ -144,6 +155,14 @@ export class NoteEditors {
    * editor holds typing that is not saved yet.
    */
   private disk = new Map<string, string>();
+  /**
+   * Versions of a note newer than the disk's that this window told Grove's others or heard from them, oldest first.
+   * This window's text is made from the last of them. So one that then turns up on disk is no outside change, whichever
+   * window's save was first (S1208 TJ review r1).
+   */
+  private told = new Map<string, string[]>();
+  /** Tell the other windows of a version; false when there are none. */
+  tell: ((version: NoteVersion) => boolean) | null = null;
   /** One merge of an outside version at a time per note, so two cannot both keep a copy of it. */
   private absorbing = new Map<string, Promise<void>>();
   /** Bumped when a note changes on disk, so an in-flight `load` does not publish the old text. */
@@ -531,6 +550,50 @@ export class NoteEditors {
     finally { this.applyMode(owner, mode); }
   }
 
+  // ----- the same note in another of Grove's windows -----
+
+  /** `text` is what the disk has: the versions told up to it are done with, or all, when it is none of them. */
+  private nowOnDisk(path: string, text: string) {
+    const told = this.told.get(path), at = told?.lastIndexOf(text) ?? -1;
+    if (told && at >= 0 && at < told.length - 1) told.splice(0, at + 1);
+    else this.told.delete(path);
+    this.disk.set(path, text);
+  }
+
+  /** The version this window's text is made from. */
+  private origin(path: string): string | undefined {
+    return this.told.get(path)?.at(-1) ?? this.disk.get(path);
+  }
+
+  private share(path: string) {
+    const base = this.origin(path), text = this.doc(path)?.toString();
+    if (!this.tell || base === undefined || text === undefined || text === base || !this.tell({ path, base, text })) return;
+    this.told.set(path, [...(this.told.get(path) ?? []), text]);
+  }
+
+  /** The keyboard leaves this window: the others have what was typed here at once, before any save of it has landed. */
+  shareUnsaved() {
+    for (const path of this.pending(() => true)) this.share(path);
+  }
+
+  /**
+   * What another window has typed in a note open here too. It is that window's to save; what is typed here from now on
+   * is on top of it. One made from another text than this window's is left alone: it comes by way of the disk.
+   */
+  hear({ path, base, text }: NoteVersion) {
+    const doc = this.doc(path);
+    if (!doc || !pageOwnsDisk() || editsFrozen() || this.origin(path) !== base) return;
+    const local = doc.toString();
+    const changes = local === base ? ChangeSet.of(minimalChanges(base, text, () => this.places(path)), base.length) : mergeTyped(base, local, text);
+    if (!changes) return;
+    this.told.set(path, [...(this.told.get(path) ?? []), text]);
+    if (!changes.empty) this.applyOutside(path, changes);
+    // That window may be gone by then, or have dropped it: nothing on screen here stays unsaved without a word.
+    window.setTimeout(() => {
+      if (this.told.get(path)?.includes(text) && !this.unsaved(path)) this.scheduleSave(path);
+    }, TAKE_OVER_MS);
+  }
+
   // ----- notes -----
 
   async load(path: string): Promise<EditorState | null> {
@@ -572,7 +635,7 @@ export class NoteEditors {
       if (raced) return raced;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
       this.states.set(path, created);
-      this.disk.set(path, created.doc.toString());
+      this.nowOnDisk(path, created.doc.toString());
       return created;
     }
   }
@@ -640,7 +703,7 @@ export class NoteEditors {
    */
   acceptDisk(path: string, text: string, revision?: number) {
     if (revision !== undefined && pathGen(path) !== revision) return;
-    if (this.states.has(path)) this.disk.set(path, normalizeLineBreaks(text));
+    if (this.states.has(path)) this.nowOnDisk(path, normalizeLineBreaks(text));
     const doc = this.doc(path);
     if (doc && doc.toString() !== text) {
       this.change(path, { changes: { from: 0, to: doc.length, insert: text }, userEvent: "external" });
@@ -708,9 +771,13 @@ export class NoteEditors {
     // Checked before anything else, so a watcher event for an unchanged note reads no layout.
     const text = normalizeLineBreaks(read), was = current.toString();
     if (text === was) {
-      if (!this.unsaved(path)) this.disk.set(path, text);
+      if (!this.unsaved(path)) this.nowOnDisk(path, text);
       return;
     }
+    const told = this.told.get(path);
+    if (told?.includes(text)) return this.nowOnDisk(path, text);
+    // Heard from another window, whose save has not landed yet.
+    if (told && text === this.disk.get(path)) return;
     if (this.unsaved(path) || current !== before) {
       await this.absorb(path, text, cleanBefore ? before!.toString() : undefined).catch((err) => {
         // The outside version could not be kept, so it was not merged; the next save finds it again.
@@ -720,7 +787,7 @@ export class NoteEditors {
     }
     // The cursor and scroll positions are read only when an edit inserts text, which could land on one.
     const sync = ChangeSet.of(minimalChanges(was, text, () => this.places(path)), was.length);
-    this.disk.set(path, text);
+    this.nowOnDisk(path, text);
     if (sync.empty) return;
     this.applyOutside(path, sync);
   }
@@ -764,7 +831,13 @@ export class NoteEditors {
     const base = this.disk.get(path) ?? fallback;
     // Nothing new on disk since this page's own read or write (or no base to merge against).
     if (base === undefined || base === text || !this.doc(path)) return;
-    if (merge3(base, this.doc(path)!.toString(), text).conflicts) {
+    const ours = () => !!this.told.get(path)?.includes(text);
+    const conflicts = () => !ours() && merge3(base, this.doc(path)!.toString(), text).conflicts > 0;
+    // It may be another window's of Grove, with word of it still on its way.
+    if (this.tell && conflicts()) await new Promise((resolve) => setTimeout(resolve, TOLD_MS));
+    if (ours()) return this.nowOnDisk(path, text);
+    if (!this.doc(path) || this.disk.get(path) !== undefined && this.disk.get(path) !== base) return;
+    if (conflicts()) {
       const copy = await this.keepCopy(path, text);
       this.tellSaveNotice(() => notice([
         `${fileName(path)} changed on disk while you were typing, and both changed the same lines.`,
@@ -776,7 +849,7 @@ export class NoteEditors {
     if (!doc || (known !== undefined && known !== base)) return;
     // Typing during the copy's write is in `doc` too: merge against the text as it is now.
     const { changes } = merge3(base, doc.toString(), text);
-    this.disk.set(path, text);
+    this.nowOnDisk(path, text);
     if (!changes.empty) this.applyOutside(path, changes);
     // The merged text is not on disk yet. A reload (no save pending) must still write it.
     if (this.doc(path)!.toString() !== text && !this.unsaved(path)) this.scheduleSave(path);
@@ -851,6 +924,7 @@ export class NoteEditors {
     this.rekey(this.states, under, swap);
     this.rekey(this.scrollTops, under, swap);
     this.rekey(this.disk, under, swap);
+    this.rekey(this.told, under, swap);
     this.rekey(this.owners, under, swap);
     this.rekey(this.saveTimers, under, swap);
     this.rekey(this.retryTimers, under, swap);
@@ -882,6 +956,7 @@ export class NoteEditors {
     for (const p of [...this.states.keys()].filter(under)) this.states.delete(p);
     for (const p of [...this.scrollTops.keys()].filter(under)) this.scrollTops.delete(p);
     for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
+    for (const p of [...this.told.keys()].filter(under)) this.told.delete(p);
     this.dropSaves(under);
   }
 
@@ -1042,6 +1117,7 @@ export class NoteEditors {
     // writer's version that reached disk first, before the watcher told this page, is merged in
     // below instead of overwritten. A restore save checks the file's identity instead.
     const base = expected ? undefined : this.disk.get(path);
+    if (!expected) this.share(path);
     const source = slot.vault || sourceVault();
     let failed = false;
     let rejection: unknown;
@@ -1098,7 +1174,7 @@ export class NoteEditors {
     }
     const latest = this.states.get(landed);
     const moved = !!latest && latest.doc.toString() !== text;
-    if (!failed) this.disk.set(landed, text);
+    if (!failed) this.nowOnDisk(landed, text);
     if (failed) {
       this.dirty.add(landed);
       // Arm the next write before reading the rejection. A notice problem must not cancel the retry.

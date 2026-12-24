@@ -1229,7 +1229,7 @@ test("a close that could not save keeps the changes for the next open, with the 
   expect(preserve.mock.invocationCallOrder[0]).toBeLessThan(destroy.mock.invocationCallOrder[0]);
   expect(editsFrozen()).toBe(true);
   // The main window's `closing` is getCurrentWindow() with the notes' own windows closed first (S1208 TJ).
-  expect(mainSource).toMatch(/const win = getCurrentWindow\(\);[\s\S]{0,400}const closing[^=]*= popoutNote \? win : \{\s*destroy: \(\) => win\.destroy\(\),/);
+  expect(mainSource).toMatch(/const win = getCurrentWindow\(\);[\s\S]{0,500}const closing[^=]*= \{[\s\S]{0,300}await win\.destroy\(\);/);
   expect(mainSource).toMatch(/bindCloseFlush\(closing, \(\) => flushForClose\([^;]*confirmCloseUnsaved, \(\) => savesPending\(ws\.editors\) \|\| workPending\(\), freezeForClose\);/);
 });
 

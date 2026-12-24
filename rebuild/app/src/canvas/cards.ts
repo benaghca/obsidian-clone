@@ -229,14 +229,18 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     if (done && !cancelled && inside) queueMicrotask(() => dropFiles(files, point(x, y)));
   };
   window.addEventListener("grove:explorer-drag", explorerDrag);
-  // Files dragged from a file manager become cards where they are dropped, web links web page cards (S1208 TJ).
+  // Files dragged from a file manager become cards where they are dropped, web links web page cards, and text text cards (S1208 TJ).
+  const dropped = (nodes: CanvasNode[]) => { add(nodes); el.focus({ preventScroll: true }); };
   const stopDrops = takeDrops(el, {
     ready: () => !gone && !canvasReadOnly.has(el),
     files: (files, x, y) => void placeFiles({ ...point(x, y), atStart: true }, files, false),
     links(links, x, y) {
       const at = point(x, y);
-      add(links.map((url, i) => makeNode("link", { x: at.x + i * (400 + 45), y: at.y, atStart: true }, 400, 120, { url })));
-      el.focus({ preventScroll: true });
+      dropped(links.map((url, i) => makeNode("link", { x: at.x + i * (400 + 45), y: at.y, atStart: true }, 400, 120, { url })));
+    },
+    text(text, x, y) {
+      const url = loneWebUrl(text), at = { ...point(x, y), atStart: true };
+      dropped([url ? makeNode("link", at, 400, 120, { url }) : makeNode("text", at, 250, 60, { text })]);
     },
   });
   function connect(edge: CanvasEdge, at: { x: number; y: number }, finished: () => void) {

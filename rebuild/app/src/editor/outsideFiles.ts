@@ -34,8 +34,8 @@ export async function* readOutside({ grant, paths }: Handed): AsyncGenerator<Fil
   }
 }
 
-/** The files a paste with a uri-list means (none for a list of web links). */
-export const copiedFiles = async (): Promise<AsyncGenerator<File>> => readOutside(await api.clipboardFiles());
+/** The files the paste made with a key pressed at `at` means (none for a list of web links). */
+export const copiedFiles = async (at: number): Promise<AsyncGenerator<File>> => readOutside(await api.clipboardFiles(at));
 
 /** The note editor at a point of the window: the outermost one there that can save attachments. */
 function noteAt(x: number, y: number): EditorView | null {
@@ -53,8 +53,26 @@ export interface DropTaker {
   ready(): boolean;
   files(files: Incoming | Promise<Incoming>, x: number, y: number): void;
   links?(links: string[], x: number, y: number): void;
+  /** Text, which is also how a browser on Wayland gives a link: as its address. */
+  text?(text: string, x: number, y: number): void;
 }
 const takers = new WeakMap<Element, DropTaker>();
+const webLinks = (items: string[]) => items.filter((item) => /^https?:/i.test(item));
+
+/** One drop can come both from the page and from the window (`dropOutside`): the second word of it is passed over. */
+let dropped: { from: "page" | "window"; what: string; at: number } | null = null;
+function droppedTwice(from: "page" | "window", items: string[]): boolean {
+  // The page has a file's name, the window its path.
+  const what = items.map((item) => (webLinks([item]).length ? item : safeName(item))).sort().join("\n");
+  const twice = !!dropped && dropped.from !== from && dropped.what === what && performance.now() - dropped.at < 1000;
+  dropped = twice ? null : { from, what, at: performance.now() };
+  return twice;
+}
+
+/** A drag that began on this page (text of a note, a link in a card) is not from outside. */
+let own = false;
+globalThis.document?.addEventListener?.("dragstart", () => { own = true; }, true);
+globalThis.document?.addEventListener?.("dragend", () => { own = false; }, true);
 
 /** Let `el` take files from a file manager. Returns what stops it. */
 export function takeDrops(el: HTMLElement, taker: DropTaker): () => void {
@@ -63,16 +81,22 @@ export function takeDrops(el: HTMLElement, taker: DropTaker): () => void {
   // A note being edited inside `el` (a card's text) has its own handler, and comes first (clipboard.ts).
   el.addEventListener("dragover", (event) => {
     const types = event.dataTransfer?.types;
-    if (event.defaultPrevented || !types || ![...types].some((type) => type === "Files" || type === URI_LIST)) return;
+    if (own || event.defaultPrevented || !types || ![...types].some((type) => type === "Files" || type === URI_LIST || type === "text/plain" && taker.text)) return;
     event.preventDefault();
     event.dataTransfer!.dropEffect = taker.ready() ? "copy" : "none";
   }, { signal: events.signal });
-  // Where the webview gives the page the files itself.
+  // Where the webview gives the page the files, or the links, itself.
   el.addEventListener("drop", (event) => {
-    const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
-    if (event.defaultPrevented || !files.length) return;
+    const data = event.dataTransfer;
+    if (own || event.defaultPrevented || !data) return;
+    const files = [...data.files], links = webLinks(data.getData(URI_LIST).split(/\r?\n/)), text = data.getData("text/plain");
+    if (!files.length && !links.length && !(taker.text && text.trim())) return;
     event.preventDefault();
-    if (taker.ready()) taker.files(files, event.clientX, event.clientY);
+    if (!taker.ready() || droppedTwice("page", files.length ? files.map((file) => file.name) : links.length ? links : [text.trim()])) return;
+    // A picture dragged out of a page is a file, with its address beside it: the picture is what was dragged.
+    if (files.length) taker.files(files, event.clientX, event.clientY);
+    else if (links.length) taker.links?.(links, event.clientX, event.clientY);
+    else taker.text?.(text, event.clientX, event.clientY);
   }, { signal: events.signal });
   return () => { takers.delete(el); events.abort(); };
 }
@@ -96,23 +120,27 @@ export function dropOutside(handed: Handed, x: number, y: number) {
   const items = handed.paths;
   if (!items.length) return;
   const view = noteAt(x, y);
-  const links = items.filter((item) => /^(?:https?|mailto):/i.test(item));
-  const files = () => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside(handed))));
+  // A drag can carry both: a browser's, of a page and a file.
+  const links = items.filter((item) => /^(?:https?|mailto):/i.test(item)), paths = items.filter((item) => !links.includes(item));
+  const files = () => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside({ grant: handed.grant, paths }))));
   const taker = view ? null : takerAt(x, y);
   if (taker) {
-    const pages = links.filter((link) => /^http/i.test(link));
+    if (droppedTwice("window", items)) return;
+    const pages = webLinks(links);
     if (pages.length) taker.links?.(pages, x, y);
-    else if (!links.length) taker.files(files(), x, y);
+    // Below the pages' cards, not over them.
+    if (paths.length) taker.files(files(), x, pages.length && taker.links ? y + 160 : y);
     return;
   }
   if (!view || view.state.readOnly) return;
-  const at = view.posAtCoords({ x, y }, false);
+  let at = view.posAtCoords({ x, y }, false);
   view.focus();
   if (links.length) {
     const insert = links.join(view.state.lineBreak);
     view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.drop", scrollIntoView: true });
-    return;
+    at += insert.length;
   }
+  if (!paths.length) return;
   void view.state.facet(editorHost)!.saveAttachments!(view, files(), at, true);
 }
 

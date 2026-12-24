@@ -1,0 +1,96 @@
+// Two windows on one vault, each with its own settings store, over one disk (S1208 TJ review r1).
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+const disk = vi.hoisted(() => ({ files: new Map<string, string>(), gate: null as Promise<void> | null }));
+vi.mock("../api", () => ({
+  api: {
+    readConfig: async (name: string) => {
+      if (name.startsWith("obsidian/")) throw new Error("no-obsidian-folder");
+      const text = disk.files.get(name) ?? null;
+      await disk.gate; // the answer is on its way while things go on
+      return text;
+    },
+    readConfigVersioned: async () => { throw new Error("no-obsidian-folder"); },
+    writeConfig: async (name: string, text: string) => void disk.files.set(name, text),
+  },
+}));
+vi.mock("../shell/notice", () => ({ notice: vi.fn() }));
+
+import { setBackendRoot, setPageVault } from "../vaultRoot";
+import { SettingsStore } from "./store";
+
+const stores: SettingsStore[] = [];
+const start = () => {
+  const store = new SettingsStore();
+  stores.push(store);
+  store.shareWithWindows();
+  return { store, loaded: store.load() };
+};
+const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+const onDisk = (name = "canvas.json") => JSON.parse(disk.files.get(name) ?? "{}") as Record<string, unknown>;
+/** Hold every read's answer; the returned function lets them come. */
+function hold() {
+  let go!: () => void;
+  disk.gate = new Promise<void>((resolve) => { go = resolve; });
+  return () => { disk.gate = null; go(); };
+}
+
+beforeEach(() => {
+  vi.stubGlobal("window", globalThis);
+  disk.files.clear();
+  disk.gate = null;
+  setBackendRoot("/v");
+  setPageVault("/v");
+});
+afterEach(() => {
+  for (const store of stores.splice(0)) store.leaveWindows();
+  vi.unstubAllGlobals();
+});
+
+test("a change made while another window reads the files is not lost by that window's next save", async () => {
+  const main = start();
+  await main.loaded;
+  const was = main.store.get("canvas.json").snapToGrid, objects = main.store.get("canvas.json").snapToObjects;
+  const go = hold();
+  const note = start();
+  await heard(); // it has read the old file, and its answer waits
+  main.store.set("canvas.json", "snapToGrid", !was);
+  await main.store.flush();
+  await heard();
+  go();
+  await note.loaded;
+  expect(note.store.get("canvas.json").snapToGrid).toBe(!was);
+  note.store.set("canvas.json", "snapToObjects", !objects);
+  await note.store.flush();
+  // After a restart both are there.
+  const next = start();
+  await next.loaded;
+  expect(next.store.get("canvas.json")).toMatchObject({ snapToGrid: !was, snapToObjects: !objects });
+});
+
+test("a change not written yet, or just written, when a window starts reaches it", async () => {
+  const main = start();
+  await main.loaded;
+  const was = main.store.get("canvas.json").snapToGrid;
+  main.store.set("canvas.json", "snapToGrid", !was); // written half a second later
+  main.store.setHotkeys("app:go-back", [{ modifiers: ["Mod"], key: "J" }]);
+  expect(onDisk()).toEqual({});
+  const note = start();
+  await note.loaded;
+  await heard();
+  expect(note.store.get("canvas.json").snapToGrid).toBe(!was);
+  expect(note.store.hotkeys["app:go-back"]?.[0].key).toBe("J");
+});
+
+test("of two changes to one setting the later stands, in both windows", async () => {
+  const main = start(), note = start();
+  await Promise.all([main.loaded, note.loaded]);
+  const now = vi.spyOn(Date, "now");
+  now.mockReturnValue(2000);
+  note.store.set("app.json", "tabSize", 8);
+  now.mockReturnValue(1000); // made earlier, told later
+  main.store.set("app.json", "tabSize", 2);
+  now.mockRestore();
+  await heard();
+  expect([main.store.get("app.json").tabSize, note.store.get("app.json").tabSize]).toEqual([8, 8]);
+});

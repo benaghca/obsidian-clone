@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { conflictCopyStem, merge3 } from "./merge3";
+import { conflictCopyStem, merge3, mergeTyped } from "./merge3";
 
 /** The local text with the merge applied, and how many hunks conflicted. */
 function run(base: string, local: string, remote: string) {
@@ -58,4 +58,17 @@ test("nothing changed outside, or nothing changed here", () => {
 test("the copy keeps the note's folder and has no colon", () => {
   expect(conflictCopyStem("Notes/Compost.md", new Date(2026, 11, 8, 9, 5))).toBe("Notes/Compost (conflicted copy 2026-12-08 0905)");
   expect(conflictCopyStem("v1.2/README", new Date(2026, 0, 2, 13, 0))).toBe("v1.2/README (conflicted copy 2026-01-02 1300)");
+});
+
+test("typing in one window and then the next keeps both on one line, the first one's first", () => {
+  const typed = (base: string, local: string, remote: string) => {
+    const changes = mergeTyped(base, local, remote);
+    return changes && changes.apply(Text.of(local.split("\n"))).toString();
+  };
+  expect(typed("zero", "zero two", "zero one")).toBe("zero one two");
+  expect(typed("a b", "a b!", "x a b")).toBe("x a b!");
+  // The same change on both sides is made once.
+  expect(typed("see [[Old]]", "see [[New]] too", "see [[New]]")).toBe("see [[New]] too");
+  // One side replaced what the other changed: not for this to say.
+  expect(typed("Meet at 9", "Meet at ten", "Meet at 10")).toBe(null);
 });
