@@ -381,7 +381,7 @@ test("a rename leaves fenced code in lists and quotes alone, and ends the fence 
 test("links to files that did not move keep opening them (S1208 TI)", () => {
   const style = { format: "shortest" as const, wikilinks: true };
   const run = (text: string, from: string, before: string[], old: string, now: string, format: "shortest" | "relative" = "shortest") => {
-    const files = { before: vaultOf(...before), after: vaultOf(...before.map((p) => (p === old ? now : p))) };
+    const files = { before: vaultOf(...before), after: vaultOf(...before.map((p) => (p === old ? now : p)).sort()), at: new Map(before.map((p) => [p, p === old ? now : p])) };
     const moves = [{ moved: new Map([[old, { to: now, order: 0 }]]), before: files.before, after: files.after }];
     const fromAfter = from === old ? now : from;
     const r = rewriteLinks(text, from, moves, { ...style, format }, fromAfter, undefined, files);
@@ -398,4 +398,15 @@ test("links to files that did not move keep opening them (S1208 TI)", () => {
   expect(run(own, "Work/Plan.md", vault, "Work/Plan.md", "Work/Q4/Plan.md", "relative").text).toBe("[r](../../Notes/Compost.md) ![p](../../Attachments/pic.png) [[Compost]] [[Q4/Budget]] [w](https://a.b/../c)");
   // Same depth: "../" still opens the same files, so nothing is written.
   expect(run(own, "Work/Plan.md", vault, "Work/Plan.md", "Archive/Plan.md").count).toBe(0);
+  // Of two notes with a name at one depth, the first in the vault's order opens (review r1): "Z/Plan" moves ahead of "M/Plan".
+  expect(run("[[Plan]] [p](Plan.md#A) [[Plan#A|x]]", "Home.md", ["Home.md", "M/Plan.md", "Z/Plan.md"], "Z/Plan.md", "A/Plan.md").text).toBe("[[M/Plan]] [p](M/Plan.md#A) [[M/Plan#A|x]]");
+  // And with part of a path, which only the first file that ends in it answers.
+  expect(run("[[Sub/Plan]]", "Home.md", ["Home.md", "M/Sub/Plan.md", "Z/Sub/Plan.md"], "Z/Sub/Plan.md", "A/Sub/Plan.md").text).toBe("[[M/Sub/Plan]]");
+  // A link is written another way when the usual one opens another note (review r1): "Topic" would open the one in the vault folder.
+  const topics = ["Sub/Deep/Plan.md", "Sub/Topic.md", "Topic.md"];
+  const up = (format: "shortest" | "relative") => run("[[../Topic]] [[../Topic#A|t]] [t](../Topic.md) [t](../Topic.md#A%20b) [t](<../Topic.md#A>)", "Sub/Deep/Plan.md", topics, "Sub/Deep/Plan.md", "Sub/Plan.md", format).text;
+  expect(up("relative")).toBe("[[./Topic]] [[./Topic#A|t]] [t](./Topic.md) [t](./Topic.md#A%20b) [t](<./Topic.md#A>)");
+  expect(up("shortest")).toBe("[[Sub/Topic]] [[Sub/Topic#A|t]] [t](Sub/Topic.md) [t](Sub/Topic.md#A%20b) [t](<Sub/Topic.md#A>)");
+  // The same for a link to the file that moved.
+  expect(run("[[Old]]", "Sub/Plan.md", ["Sub/Old.md", "Sub/Plan.md", "Topic.md"], "Sub/Old.md", "Sub/Topic.md", "relative").text).toBe("[[./Topic]]");
 });

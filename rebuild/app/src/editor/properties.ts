@@ -27,6 +27,7 @@ import { confirmDialog } from "../shell/confirm";
 import { h, keyButton } from "../shell/dom";
 import { dateGlyph, icon } from "../shell/icons";
 import { type MenuItems, SEPARATOR, showMenu } from "../shell/menu";
+import { notice } from "../shell/notice";
 import type { SuggestItem } from "../shell/suggest";
 import {
   addLines,
@@ -475,7 +476,8 @@ class Block {
   private move(key: string, before: string | null) {
     const at = this.current(key);
     const change = at && moveProperty(at.fm, at.p, before === null ? null : (this.current(before)?.p ?? at.p));
-    if (change) this.dispatch(change, { key, part: "row" });
+    if (typeof change === "string") notice([change]);
+    else if (change) this.dispatch(change, { key, part: "row" });
   }
 
   /** Alt+Up and Alt+Down on a row. */

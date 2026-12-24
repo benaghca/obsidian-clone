@@ -9,9 +9,10 @@ import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { isMoving, movesSettled, updateNoteText } from "../fileOps";
 import { writesSealed } from "../saveSeal";
-import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
+import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
 import type { Workspace } from "../workspace";
-import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, type WrittenLink, resolveLink, rewriteLinks } from "./internal";
+import { pathCmp } from "../listPatch";
+import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, opens, type WrittenLink, resolveLink, rewriteLinks } from "./internal";
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
 
@@ -24,9 +25,9 @@ function movesFor(pairs: readonly MovePair[], before: NoteRef[], notesAfter: Not
   return out;
 }
 
-/** The files after the move, in the order of `before`. */
-const moveFiles = (before: readonly NoteRef[], from: string, to: string): NoteRef[] =>
-  before.map((n) => (isUnder(n.path, from) ? { name: noteName(movedPath(n.path, from, to)), path: movedPath(n.path, from, to) } : n));
+/** `files` with each path changed by `swap`, in the order the vault lists them then: of two notes a link could open, the first wins. */
+const moveFiles = (files: readonly NoteRef[], swap: (path: string) => string): NoteRef[] =>
+  files.map((n) => { const path = swap(n.path); return path === n.path ? n : { name: noteName(path), path }; }).sort((a, b) => pathCmp(a.path, b.path));
 
 /**
  * What a move of `from` to `to` can change besides the links to the moved files (S1208 TI), as arguments for
@@ -53,18 +54,14 @@ type Misread = { to: string; target: string; lands: string | null };
 
 /**
  * A link `rewriteLinks` wrote from the note at `from` that would not open its file among `files`
- * (as they are after the move), or null. A link to a note is only checked for a name no link can hold ("Issue #12",
- * S1208 TI): left on the old name it works again once the note is renamed back. A wikilink fails if its
+ * (as they are after the move), or null. A wikilink fails if its
  * target holds `[ ] | #`, which end or split the link; any link fails if the lookup finds another
  * file or none: a folder named "Site%20A" is read as "Site A", and "plan.png" finds the note
- * "plan.png.md" first (S1208 SV review r3, r4).
+ * "plan.png.md" first (S1208 SV review r3, r4). So does a note's name no link can hold ("Issue #12",
+ * S1208 TI): left on the old name, the link works again once the note is renamed back.
  */
 function misread(link: WrittenLink, from: string, files: NoteLike[]): Misread | null {
-  if (isNoteFile(link.to)) {
-    const broken = link.wiki ? /[[\]|#]/.test(link.target) : (link.target.includes("/") ? link.to : fileName(link.to)).includes("#");
-    return broken ? { to: link.to, target: link.target, lands: null } : null;
-  }
-  const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : resolveLink(link.target, from, files);
+  const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : (isNoteFile(link.to) ? opens : resolveLink)(link.target, from, files);
   return lands === link.to ? null : { to: link.to, target: link.target, lands };
 }
 
@@ -81,7 +78,8 @@ export async function wrongRewrite(
   const swap = (p: string) => movedPath(p, from, to);
   const pairs = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
   if (!pairs.some((p) => !p.note) || !sources.length) return null;
-  const filesAfter = moveFiles(before, from, to);
+  const filesAfter = moveFiles(before, swap);
+  const keep: KeptFiles = { before, after: filesAfter, at: new Map(before.map((n) => [n.path, swap(n.path)])) };
   const moves = movesFor(pairs, before, filesAfter.filter((n) => isNoteFile(n.path)), filesAfter);
   const style = ws.linkStyle();
   for (const src of new Set(sources)) {
@@ -89,7 +87,7 @@ export async function wrongRewrite(
     if (text === null) text = await ws.editors.text(src).catch(() => null);
     if (text === null) continue; // the update reports a note it cannot read
     let wrong: Misread | null = null;
-    rewriteLinks(text, src, moves, style, swap(src), (link) => void (isNoteFile(link.to) || (wrong ??= misread(link, swap(src), filesAfter))), { before, after: filesAfter });
+    rewriteLinks(text, src, moves, style, swap(src), (link) => void (isNoteFile(link.to) || (wrong ??= misread(link, swap(src), filesAfter))), keep);
     if (wrong) return wrong;
   }
   return null;
@@ -143,10 +141,11 @@ export async function updateLinks(
   // other files among every file, which after the move are the same files, moved.
   // Each move keeps its place in `before`: a link that both groups resolve takes the earlier move, as before.
   let notesAfter: NoteRef[] = ws.vault.notes;
-  let filesAfter = moveFiles(before, from, to);
+  let filesAfter = moveFiles(before, swap);
   const build = () => movesFor(pairs, before, notesAfter, filesAfter);
   let moves = build();
-  const kept = (): KeptFiles => ({ before, after: filesAfter });
+  // Made once for each move, not for each note.
+  let keep: KeptFiles = { before, after: filesAfter, at: new Map(before.map((n) => [n.path, swap(n.path)])) };
   // Sources were collected before the rename, so a note that moved with the
   // folder is still named by its old path: links resolve from `src`, and
   // `path` is where the note is now.
@@ -158,14 +157,11 @@ export async function updateLinks(
   const changed = new Map<string, number>();
   const stopMoves = ws.onMove((later) => {
     generation++;
-    const follow = (n: NoteRef) => {
-      const path = later(n.path);
-      return path === n.path ? n : { name: noteName(path), path };
-    };
     for (const p of pairs) p.now = later(p.now);
-    notesAfter = notesAfter.map(follow);
-    filesAfter = filesAfter.map(follow);
+    notesAfter = moveFiles(notesAfter, later);
+    filesAfter = moveFiles(filesAfter, later);
     moves = build();
+    keep = { before, after: filesAfter, at: new Map([...keep.at].map(([was, now]) => [was, later(now)])) };
     for (const n of notes) n.path = later(n.path);
     const was = [...changed];
     changed.clear();
@@ -190,7 +186,7 @@ export async function updateLinks(
     n.read = text;
     n.generation = generation;
     n.links = [];
-    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void n.links.push(link), kept());
+    const r = rewriteLinks(text, n.src, moves, style, n.path, (link) => void n.links.push(link), keep);
     return (n.result = unsafe(n) ? { text, count: 0, unsafe: true } : r);
   };
 

@@ -445,32 +445,89 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
 /** The part of a path a move outside must keep for Grove to take it as the same file: a note stays a note. */
 const extensionOf = (path: string) => (/\.[^./]+$/.exec(path)?.[0] ?? "").toLowerCase();
 
+type OutsideChange = { kind: string; paths: string[] };
+/** Renames made outside, by the change's own `paths`: saves to the old name wait until `followOutside` has moved them on. */
+const outsideHolds = new Map<readonly string[], () => void>();
+/** A file list that never comes must not keep a note from being saved. */
+const OUTSIDE_HOLD_MS = 10_000;
+
+/**
+ * A change made outside Grove, as it arrives. Until the file list shows a rename, a save to the old name would make
+ * that file again, and the tab would stay on it (S1208 TI review r1).
+ */
+export function holdOutside(ws: Workspace, kind: string, paths: readonly string[]) {
+  const [from, to] = paths;
+  if (kind !== "rename" || !from || !to) return;
+  const under = (p: string) => isUnder(p, from);
+  const end = () => {
+    if (!outsideHolds.delete(paths)) return;
+    clearTimeout(timer);
+    releaseSaves(ws, under);
+  };
+  const timer = setTimeout(end, OUTSIDE_HOLD_MS);
+  holdSaves(ws, under);
+  outsideHolds.set(paths, end);
+}
+
 /**
  * Changes made outside Grove, once the file list shows them (S1208 TI). A file or folder renamed there takes its open
  * tabs, unsaved text, history and bookmarks with it. Before, the tab stayed on the old name, and the next key wrote a
  * second note there. Links are left as they are: whoever renamed the file may be updating them too. A note that was
  * deleted stays open with its text, which may be the only copy left, and a notice says so.
  */
-export function followOutside(ws: Workspace, batch: readonly { kind: string; paths: string[] }[]) {
-  const vault = sourceVault();
-  if (staleRoot(vault)) return;
-  for (const { kind, paths: [from, to] } of batch) {
+export function followOutside(ws: Workspace, batch: readonly OutsideChange[]) {
+  try {
+    const vault = sourceVault();
+    if (!staleRoot(vault)) followChanges(ws, batch, vault);
+  } finally {
+    for (const { paths } of batch) outsideHolds.get(paths)?.();
+  }
+}
+
+function followChanges(ws: Workspace, batch: readonly OutsideChange[], vault: string) {
+  const renames = batch.flatMap(({ kind, paths: [from, to] }) => (kind === "rename" && from && to ? [[from, to] as const] : []));
+  /** Where the renames, one after another ("A" to "B" to "C"), took the file that was at `path`. Null: another took its place on the way. */
+  const taken = (path: string): string | null => {
+    for (const [from, to] of renames) {
+      if (isUnder(path, from)) path = movedPath(path, from, to);
+      else if (isUnder(path, to)) return null;
+    }
+    return path;
+  };
+  const known = new Map<string, string>();
+  /** The path a tab, a buffer or a bookmark at `path` goes on with. Asked again after the move, it answers as before it. */
+  const swap = (path: string): string => {
+    let now = known.get(path);
+    if (now !== undefined) return now;
+    now = path;
     // Only a finished move: "Note.md" set aside and written again (a safe save, a sync) is still where it was.
-    if (kind !== "rename" || !from || !to || ws.vault.entry(from) || !ws.vault.entry(to)) continue;
-    if (!ws.vault.isFolder(to) && extensionOf(from) !== extensionOf(to)) continue;
-    const under = (p: string) => isUnder(p, from), swap = (p: string) => movedPath(p, from, to);
-    // It took the place of a note that is open too: that tab shows what is there now, and this one's file is gone.
-    if (ws.vault.fileRefs().some((f) => isUnder(f.path, to) && ws.editors.isLoaded(f.path) && ws.editors.isLoaded(from + f.path.slice(to.length)))) continue;
+    if (!ws.vault.entry(path)) {
+      const to = taken(path), there = to === null ? undefined : ws.vault.entry(to);
+      // Where a note that is open too was, that tab shows what is there now, and this one's file is gone.
+      if (to !== null && there && (there.is_dir || extensionOf(path) === extensionOf(to)) && !(ws.editors.isLoaded(path) && ws.editors.isLoaded(to))) now = to;
+    }
+    known.set(path, now);
+    return now;
+  };
+  const under = (path: string) => swap(path) !== path;
+  /** Each rename's own file by its first name. The deepest first: a note renamed in a renamed folder goes its own way. */
+  const first = renames.map(([from], i) => renames.slice(0, i).reduceRight((path, [was, now]) => (isUnder(path, now) ? movedPath(path, now, was) : path), from));
+  const moves = [...new Set(first)].sort((a, b) => b.length - a.length).flatMap((from) => (under(from) ? [[from, swap(from)] as const] : []));
+  if (moves.length) {
     ws.editors.move(under, swap);
     retargetCanvases(under, swap);
-    followBoardMove(from, to);
+    for (const [from, to] of moves) followBoardMove(from, to);
     retargetDrawings(under, swap);
     retargetHandoff(vault, under, swap);
-    void track(moving, ws.followMove(swap)).catch((err) => console.warn(`Could not follow ${from} to ${to}`, err));
+    void track(moving, ws.followMove(swap)).catch((err) => console.warn("Could not follow a rename made outside Grove", err));
   }
-  const removed = batch.filter((change) => change.kind === "remove").flatMap((change) => change.paths);
-  if (!removed.length) return;
-  const gone = new Set(ws.layout.tabs().flatMap(({ path }) => (path && removed.some((p) => isUnder(path, p)) && !ws.vault.entry(path) && !ws.editors.recoveryStatus(path).dirty ? [path] : [])));
+  const removed = batch.flatMap(({ kind, paths }) => (kind === "remove" ? paths : []));
+  const lost = (path: string) => {
+    if (ws.vault.entry(path)) return false;
+    const to = taken(path);
+    return removed.some((p) => isUnder(path, p)) || to === null || (to !== path && !ws.vault.entry(to));
+  };
+  const gone = new Set(ws.layout.tabs().flatMap(({ path }) => (path && lost(path) && !ws.editors.recoveryStatus(path).dirty ? [path] : [])));
   if (!gone.size) return;
   const names = [...gone].map((path) => `“${noteName(path)}”`), one = names.length === 1;
   const shown = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");

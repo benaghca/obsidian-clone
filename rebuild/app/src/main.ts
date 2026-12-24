@@ -33,7 +33,7 @@ import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
 import { refreshPropertyTypes } from "./editor/properties";
-import { fileSettings, followBoardMove, followOutside, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
+import { fileSettings, followBoardMove, followOutside, holdOutside, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
 import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
@@ -412,6 +412,7 @@ fileSettings.confirmMerge = async (from, into) => {
   if (r.dontAskAgain) settings.set("note-composer.json", "askBeforeMerging", false);
   return r.ok;
 };
+ws.vault.onDiskChange((kind, paths) => holdOutside(ws, kind, paths));
 ws.vault.onOutside((batch) => followOutside(ws, batch));
 fileSettings.renamed = (from, to, before, sources) => {
   const ask = appSettings().alwaysUpdateLinks

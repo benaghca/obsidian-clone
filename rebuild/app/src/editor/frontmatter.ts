@@ -484,18 +484,48 @@ export function removeProperty(fm: Frontmatter, p: Property): Change {
   return { from: fm.starts[p.line], to: next < fm.lines.length ? fm.starts[next] : fm.closeFrom, insert: "" };
 }
 
+/** How many blank lines follow line `end` (excluded) in `lines`. */
+function blanksAt(lines: readonly string[], end: number): number {
+  let n = 0;
+  while (end + n < lines.length && !lines[end + n].trim()) n++;
+  return n;
+}
+/** Whether the blank lines after a property are part of its value: a block of text with `|+` or `>+` keeps them. */
+const keepsBlanks = (lines: readonly string[], p: Property) => lines.slice(p.line, p.line + p.count).some((l) => /(^|[\s:-])[|>]\d?\+\d?\s*(#.*)?$/.test(l));
+/** The names a property's YAML gives a value (`&name`) and takes one from (`*name`). Text that only looks like one counts too. */
+function anchorsOf(lines: readonly string[], p: Property) {
+  const all = [...lines.slice(p.line, p.line + p.count).join("\n").matchAll(/(?:^|[\s,[{:-])([&*])([^\s,[\]{}]+)/g)];
+  const names = (mark: string) => new Set(all.filter((m) => m[1] === mark).map((m) => m[2]));
+  return { given: names("&"), used: names("*") };
+}
+
 /**
  * Move a property to just before `before` (null: after the last one), as dragging its row does. Only its own lines move:
- * blank lines and comments between properties stay where they are. Null when it is there already.
+ * blank lines and comments between properties stay where they are. Null when it is there already. A text when the move
+ * would change what the YAML says, and why: `*name` reads the `&name` above it, and a `|+` text ends with its blank lines.
  */
-export function moveProperty(fm: Frontmatter, p: Property, before: Property | null): Change | null {
-  const props = fm.props ?? [], at = props.indexOf(p), last = props[props.length - 1];
+export function moveProperty(fm: Frontmatter, p: Property, before: Property | null): Change | string | null {
+  const props = fm.props ?? [], { lines } = fm, at = props.indexOf(p), last = props[props.length - 1];
   if (at < 0 || before === p || before === (props[at + 1] ?? null)) return null;
-  const own = fm.lines.slice(p.line, p.line + p.count);
-  const to = before ? before.line : last.line + last.count;
-  const [first, end] = to <= p.line ? [to, p.line + p.count] : [p.line, to];
-  const others = to <= p.line ? fm.lines.slice(to, p.line) : fm.lines.slice(p.line + p.count, to);
-  return { from: fm.starts[first], to: fm.starts[end - 1] + fm.lines[end - 1].length, insert: (to <= p.line ? [...own, ...others] : [...others, ...own]).join("\n") };
+  const endOf = (q: Property) => q.line + q.count + (keepsBlanks(lines, q) ? blanksAt(lines, q.line + q.count) : 0);
+  const own = lines.slice(p.line, endOf(p));
+  const to = before ? before.line : endOf(last), up = to <= p.line;
+  const mine = anchorsOf(lines, p);
+  for (const q of props) {
+    if (q === p || (up ? q.line < to || q.line > p.line : q.line < p.line || q.line >= to)) continue;
+    const its = anchorsOf(lines, q);
+    if ([...mine.given].some((n) => its.used.has(n) || its.given.has(n)) || [...mine.used].some((n) => its.given.has(n)))
+      return `“${p.key}” and “${q.key}” share a YAML anchor, so their order can't change.`;
+  }
+  const [first, end] = up ? [to, endOf(p)] : [p.line, to];
+  const moved = up ? [...own, ...lines.slice(to, p.line)] : [...lines.slice(endOf(p), to), ...own];
+  const after = [...lines.slice(0, first), ...moved, ...lines.slice(end)];
+  for (const q of props) {
+    if (!keepsBlanks(lines, q)) continue;
+    const now = readProperties(after)?.find((r) => r.key === q.key);
+    if (!now || blanksAt(after, now.line + now.count) !== blanksAt(lines, q.line + q.count)) return `“${q.key}” keeps the blank lines after its text, so this move would change it.`;
+  }
+  return { from: fm.starts[first], to: fm.starts[end - 1] + lines[end - 1].length, insert: moved.join("\n") };
 }
 
 /**

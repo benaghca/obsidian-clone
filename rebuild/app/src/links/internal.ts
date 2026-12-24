@@ -378,13 +378,15 @@ export interface LinkMoves {
 }
 
 /**
- * The vault's files before and after a move, in the same order: `after[i]` is where `before[i]` is now. With it a rewrite
- * also keeps the links to files that did not move on those files, as Obsidian does (S1208 TI): a note that takes another
- * note's name would take its `[[links]]`, and a note that changes folder would lose what its own `../` links open.
+ * The vault's files before and after a move, each list in the vault's own order: of two notes a link could open, the first
+ * wins. `at` says where each file of `before` is now. With it a rewrite also keeps the links to files that did not move on
+ * those files, as Obsidian does (S1208 TI): a note that takes another note's name would take its `[[links]]`, and a note
+ * that changes folder would lose what its own `../` links open. Every link written is one that opens its file in `after`.
  */
 export interface KeptFiles {
   before: NoteLike[];
   after: NoteLike[];
+  at: ReadonlyMap<string, string>;
 }
 
 const noteLists = new WeakMap<NoteLike[], NoteLike[]>();
@@ -395,7 +397,7 @@ function notesIn(files: NoteLike[]): NoteLike[] {
   return notes;
 }
 /** The file a link opens: a note if there is one, else any file (Workspace.resolve). */
-const opens = (target: string, from: string, files: NoteLike[]) => resolveLink(target, from, notesIn(files)) ?? resolveLink(target, from, files);
+export const opens = (target: string, from: string, files: NoteLike[]) => resolveLink(target, from, notesIn(files)) ?? resolveLink(target, from, files);
 
 /**
  * Rewrite the links in `text` (the note at `from`) that point at `oldPath`
@@ -413,7 +415,8 @@ const opens = (target: string, from: string, files: NoteLike[]) => resolveLink(t
  * the rewritten link is then offered to the later moves, which may move it
  * again. Each of those steps counts as a changed link, as each pass did.
  * `fromAfter` is where `from` is after the move. With `keep`, a link that no
- * move takes is rewritten too when it would open another file, or none, now.
+ * move takes is rewritten too when it would open another file, or none, now,
+ * and one a move takes is written another way when that one would.
  */
 export function rewriteLinks(
   text: string,
@@ -452,13 +455,24 @@ export function rewriteLinks(
     }
     return best && { path: linkPath(best.to, fromAfter, best.after, style.format), order: best.order, to: best.to };
   };
-  const nowAt = keep && new Map(keep.before.map((n, i) => [n.path, keep.after[i].path]));
-  /** Where a link that no move took must point to go on opening its file: the new link path, or null when it still does. */
-  const kept = (target: string): { path: string; to: string } | null => {
-    const was = keep ? opens(target, from, keep.before) : null;
-    const to = was === null ? undefined : nowAt!.get(was);
-    if (!to || opens(target, fromAfter, keep!.after) === to) return null;
-    return { path: linkPath(to, fromAfter, isNoteFile(to) ? notesIn(keep!.after) : keep!.after, style.format), to };
+  /**
+   * The file the link `was` (as written before the move) must open now, and a path for it when `now`, what the moves made
+   * of it, does not: in the style asked for if that one opens it, else its whole path, or from the note's own folder.
+   * `moved` is the file the moves took it to. Null when nothing says which file it is.
+   */
+  const settle = (was: string, now: string, moved: string, spell: (path: string) => string): { to: string; path?: string } | null => {
+    if (!keep) return null;
+    const { after } = keep;
+    // A name that a note and an image both answer may go to either; a link a later move took on from there may not.
+    const taken = moved && indexed.some((g) => g.moved.get(resolveIndexed(g.index, was, from) ?? "")?.to === moved);
+    const to = taken ? moved : keep.at.get(opens(was, from, keep.before) ?? "");
+    if (!to) return null;
+    const lands = (target: string) => opens(target, fromAfter, after) === to;
+    if (lands(now)) return { to };
+    const near = relativePath(parentDir(fromAfter), to);
+    const own = near.startsWith("../") ? near : `./${near}`;
+    const paths = [linkPath(to, fromAfter, isNoteFile(to) ? notesIn(after) : after, style.format), ...(style.format === "relative" ? [own, to] : [to, own])];
+    return { to, path: paths.find((path) => lands(spell(path))) ?? paths[0] };
   };
   let count = 0;
   const lines = text.split("\n");
@@ -475,6 +489,7 @@ export function rewriteLinks(
     const edits: { at: number; end: number; text: string; steps: number }[] = [];
     for (const m of masked.matchAll(WIKILINK)) {
       let target = line.slice(m.index! + m[1].length + 2, m.index! + m[1].length + 2 + m[2].length);
+      const was = target;
       let steps = 0;
       let dest = "";
       for (let order = -1; target.trim(); steps++) {
@@ -485,11 +500,11 @@ export function rewriteLinks(
         order = to.order;
         dest = to.to;
       }
-      const stays = steps ? null : kept(target);
-      if (stays) {
-        target = stripMd(stays.path);
-        dest = stays.to;
-        steps = 1;
+      const settled = settle(was, target, dest, stripMd);
+      if (settled) dest = settled.to;
+      if (settled?.path !== undefined) {
+        target = stripMd(settled.path);
+        steps ||= 1;
       }
       if (!steps) continue;
       written?.({ wiki: true, target, to: dest });
@@ -505,22 +520,25 @@ export function rewriteLinks(
       if (/^[a-z][a-z0-9+.-]*:/i.test(dest)) continue; // a URL is not a link
       let steps = 0;
       let moved = "";
-      const point = (path: string, to: string) => {
+      const spell = (path: string) => (angle ? angleDest(path) : encodeDest(path, /\\[()]/.test(dest)));
+      const point = (path: string) => {
         const hash = dest.indexOf("#");
-        dest = (angle ? angleDest(path) : encodeDest(path, /\\[()]/.test(dest))) + (hash < 0 ? "" : dest.slice(hash));
-        moved = to;
+        dest = spell(path) + (hash < 0 ? "" : dest.slice(hash));
       };
       const bare = () => dest.split("#", 1)[0];
+      const was = bare();
       for (let order = -1; ; steps++) {
         const to = next(bare(), order);
         if (!to) break;
-        point(to.path, to.to);
+        point(to.path);
+        moved = to.to;
         order = to.order;
       }
-      const stays = steps ? null : kept(bare());
-      if (stays) {
-        point(stays.path, stays.to);
-        steps = 1;
+      const settled = settle(was, bare(), moved, spell);
+      if (settled) moved = settled.to;
+      if (settled?.path !== undefined) {
+        point(settled.path);
+        steps ||= 1;
       }
       if (!steps) continue;
       written?.({ wiki: false, target: dest, to: moved });

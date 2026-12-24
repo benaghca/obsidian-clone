@@ -1,4 +1,5 @@
-import { replaceAll, search, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { history, undo } from "@codemirror/commands";
+import { getSearchQuery, replaceAll, search, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { EditorState, type Transaction, type TransactionSpec } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { expect, test } from "vitest";
@@ -65,4 +66,28 @@ test("a plain search and its replacement are the text as typed, backslashes too 
   const at = view.state.doc.toString().indexOf("nabla");
   view.dispatch({ selection: { anchor: at, head: at + 9 } });
   expect(find({ search: "nabla\\nend" })).toEqual(["nabla\nend"]);
+});
+
+test("replacing a selection of several lines puts the text in as typed, in one undo step (S1208 TI review r1)", () => {
+  const doc = "a \\theta\nb\nrest\na \\theta\nb\n";
+  const view = {
+    state: EditorState.create({ doc, extensions: [search(), literalSearch, history()] }),
+    dispatch(tr: Transaction | TransactionSpec) { this.state = ("state" in tr ? (tr as Transaction) : this.state.update(tr as TransactionSpec)).state; },
+  };
+  const query = (spec: ConstructorParameters<typeof SearchQuery>[0]) => view.dispatch({ effects: setSearchQuery.of(new SearchQuery(spec)) });
+  view.dispatch({ selection: { anchor: 0, head: 10 } });
+  query({ search: "a \\theta\\nb" }); // as Find fills it in
+  view.dispatch({ selection: { anchor: 0 } });
+  // Typed in the replace field, a letter at a time, with the selection gone.
+  for (const replace of ["\\", "\\n", "\\nabla"]) query({ search: "a \\theta\\nb", replace });
+  expect(getSearchQuery(view.state).search).toBe("a \\theta\\nb");
+  expect(searchMatches(view.state)).toHaveLength(2);
+  replaceAll(view as unknown as EditorView);
+  expect(view.state.doc.toString()).toBe("\\nabla\nrest\n\\nabla\n");
+  undo({ state: view.state, dispatch: (tr) => view.dispatch(tr) });
+  expect(view.state.doc.toString()).toBe(doc);
+  // Find opened again on such a selection keeps its line breaks too.
+  query({ search: "b\nrest", literal: true });
+  expect(getSearchQuery(view.state).search).toBe("b\\nrest");
+  expect(searchMatches(view.state)).toHaveLength(1);
 });

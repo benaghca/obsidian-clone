@@ -139,20 +139,32 @@ export function searchMatchAtOrAfter(matches: ReturnType<typeof searchMatches>, 
   return matches.find((m) => m.from >= from) ?? matches[0];
 }
 
+/** The lines a query was made from, when it is a selection of several: the find field has one line, and shows each break as `\n`. */
+const pickedLines = new WeakMap<SearchQuery, string>();
+
 /**
  * Text is searched for and put in as typed: CodeMirror reads `\n`, `\t` and `\\` as escapes also without the regular
  * expression option, so `\theta` was never found and replacing with `\nabla` broke the line (S1208 TI). Its panel makes
- * a query of its own at each key, so the literal one is set right after it. A selection of several lines keeps the
- * `\n` CodeMirror writes for its line breaks: the field has only one line.
+ * a query of its own at each key, so the literal one is set right after it. A selection of several lines is searched for
+ * as it is, for as long as the find field is left as it was filled in; what replaces it is still as typed (review r1).
  */
 export const literalSearch = EditorState.transactionExtender.of((tr) => {
   const query = tr.effects.findLast((e) => e.is(setSearchQuery))?.value as SearchQuery | undefined;
-  if (!query || query.regexp || query.literal) return null;
-  const { from, to } = tr.startState.selection.main;
-  const picked = to - from <= 100 ? tr.startState.sliceDoc(from, to) : "";
-  if (picked.includes("\n") && picked.replace(/\n/g, "\\n") === query.search) return null;
-  const { search, replace, caseSensitive, wholeWord, test } = query;
-  return { effects: setSearchQuery.of(new SearchQuery({ search, replace, caseSensitive, wholeWord, test, literal: true })) };
+  if (!query || query.regexp || (query.literal && !query.search.includes("\n"))) return null;
+  const { replace, caseSensitive, wholeWord, test } = query;
+  const search = query.search.replace(/\n/g, "\\n"); // opened again on a selection, it has the breaks themselves
+  const before = getSearchQuery(tr.startState), { from, to } = tr.startState.selection.main;
+  const selected = to - from <= 100 ? tr.startState.sliceDoc(from, to) : "";
+  const lines = query.literal ? query.search
+    : before.search === search && pickedLines.has(before) ? pickedLines.get(before)!
+    : selected.includes("\n") && selected.replace(/\n/g, "\\n") === search ? selected : null;
+  const next = new SearchQuery({ search, replace, caseSensitive, wholeWord, test, literal: true });
+  if (lines !== null) {
+    // What its cursor looks for. CodeMirror fills it from `search`, which has to be what the field shows.
+    (next as unknown as { unquoted: string }).unquoted = lines;
+    pickedLines.set(next, lines);
+  }
+  return { effects: setSearchQuery.of(next) };
 });
 
 /** Ctrl+F. From a button or toggle of the open panel it only goes back to the field: CodeMirror would replace the query with the match it selected. */

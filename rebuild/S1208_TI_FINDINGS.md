@@ -2,7 +2,7 @@
 
 A day in the real Tauri app on merged main ab4e78d8, in a private headless sway, with real keys, clicks, right-clicks and drags. Vault: `/tmp/grove-s1208-ti-vault` (299 notes). Obsidian 1.15.1, offline, did the same steps on a copy of the vault.
 
-The app was round TE's debug binary (from before its merge) with its dev server port changed, showing this worktree's frontend: ab4e78d8's for the "before" results, this branch's for the "after" ones. No Rust changed in this round, and no binary was built from it.
+The app was round TE's debug binary (from before its merge) with its dev server port changed, showing this worktree's frontend: ab4e78d8's for the "before" results, this branch's for the "after" ones. No Rust changed in this round. The fixes from review r1 were checked in a binary built from this branch (see the notes).
 
 No crash, and no text lost from a file. Findings 1 to 6 silently made links open the wrong file or no file, wrote to the wrong place, or wrote something other than what was typed.
 
@@ -15,12 +15,12 @@ No crash, and no text lost from a file. Findings 1 to 6 silently made links open
 
 **Obsidian:** "Updated 89 links in 18 files", to `[[Notes/Deep work]]`.
 
-**After:** links that would now open the renamed note are written as `[[Notes/Deep work]]`. Links that still open the right note are left alone, such as those in `Notes/`, where the note in the same folder wins. Attachments work the same way.
+**After:** links that would now open the renamed note are written as `[[Notes/Deep work]]`. Links that still open the right note are left alone, such as those in `Notes/`, where the note in the same folder wins. Attachments work the same way. A folder rename that only changes which of two equal notes comes first is covered too (review r1).
 
 ### 2. Moving a note breaks its own relative links (fixed)
 **Steps:** move `Work/Orion plan` to `Work/Q4`. It has `[relative](../Notes/Compost.md)` and `![pic](../Attachments/diagram-0.png)`.
 
-**Before:** both links were dead. **After, and Obsidian:** `Compost.md` and `diagram-0.png`. Links that still work are not touched.
+**Before:** both links were dead. **After, and Obsidian:** `Compost.md` and `diagram-0.png`. Links that still work are not touched. Where the short link would open a note of the same name in the vault folder, `./` is written (review r1).
 
 ### 3. A table's `[[Note\|alias]]` does not follow a rename (fixed)
 The index counted these links, so nothing warned. TH has the same one-line fix on its branch. This branch uses TH's line, so the two merge cleanly.
@@ -40,7 +40,7 @@ A fence indented in a list item, or after `>`, was not seen as code, so `[[Orion
 ### 6. Find and Replace read `\n`, `\t` and `\\` as escapes (fixed)
 **Before:** `\theta` and `C:\new` were never found (0 / 0). Replacing "Greek" with `\nabla` wrote a line break and "abla".
 
-**After:** plain search and replace use the text as typed. The regular expression option keeps its escapes.
+**After:** plain search and replace use the text as typed. The regular expression option keeps its escapes. The same holds when Find is opened on several selected lines (review r1).
 
 ## Broken daily flow
 
@@ -49,7 +49,7 @@ A fence indented in a list item, or after `>`, was not seen as code, so `[[Orion
 
 **Before:** the tab stayed on the old name, and the next key made a second `Color theory.md`. **Obsidian:** the tab goes back to another note.
 
-**After:** the tab, unsaved text, undo, recent files and bookmarks follow the file. Also tested with a rename in the middle of typing, a move to another folder, and a renamed parent folder. An editor's safe save (`mv Note.md Note.md~`, then a new `Note.md`) is not taken for a rename.
+**After:** the tab, unsaved text, undo, recent files and bookmarks follow the file. Also tested with a rename in the middle of typing, a move to another folder, a renamed parent folder, and several renames in a row (review r1). A save within about 0.4 s of the rename, before Grove hears of it, can still make the old file again; see the notes. An editor's safe save (`mv Note.md Note.md~`, then a new `Note.md`) is not taken for a rename.
 
 ### 8. 1e5 in a number property makes it uneditable (fixed)
 **Before:** `1e5` was written as is, which Grove shows as a read-only unknown value. **After, and Obsidian:** `100000`. `.5` and `007.50` are written as `0.5` and `7.5`. A number with no plain form (`1e300`) is not written, and the field shows the note's own number again.
@@ -58,7 +58,7 @@ A fence indented in a list item, or after `>`, was not seen as code, so `[[Orion
 A comma ended an item in every list, aliases included. Now only tags end on a comma. Obsidian keeps the comma in a list; its aliases field was not tried.
 
 ### 10. Properties cannot be reordered (fixed)
-Obsidian moves one when its icon is dragged. **After:** so does Grove, with a line showing where it will go. Escape calls it off, and Alt+Up and Alt+Down on a row do the same. Only that property's lines move; comments and blank lines stay. One undo.
+Obsidian moves one when its icon is dragged. **After:** so does Grove, with a line showing where it will go. Escape calls it off, and Alt+Up and Alt+Down on a row do the same. Only that property's lines move; comments and blank lines stay. One undo. A property does not move past one it shares a YAML anchor with, and a notice says so (review r1).
 
 ### 11. An item in a list property cannot be edited (fixed)
 It had to be removed and typed again, which put it last. **After:** double-click it (as in Obsidian), or right-click and choose "Edit item", which also works for links.

@@ -281,6 +281,7 @@ test("a property moves with its own lines only, up, down and to the end (S1208 T
     const doc = Text.of(note.split("\n")), fm = readFrontmatter(doc)!;
     const find = (k: string | null) => fm.props!.find((p) => p.key === k) ?? null;
     const c = moveProperty(fm, find(key)!, find(before));
+    if (typeof c === "string") throw new Error(c);
     return c && doc.replace(c.from, c.to, Text.of(c.insert.split("\n"))).toString();
   };
   expect(move("tags", "title")).toBe("---\ntags:\n  - x\n  - y\ntitle: A\n# a comment\n\ncount: 3\ndone: true\n---\nBody\n");
@@ -294,4 +295,39 @@ test("an item edited in place is text, and the others keep their kind (S1208 TI)
   const doc = Text.of("---\nn: [1, 2.5, \"x\"]\n---\n".split("\n")), fm = readFrontmatter(doc)!, p = fm.props![0];
   expect(setValue(fm, p, withItemAt(p.value as string[], 2, "a, b")).insert).toBe("n:\n  - 1\n  - 2.5\n  - a, b");
   expect(setValue(fm, p, withItemAt(p.value as string[], 0, "7")).insert).toBe('n:\n  - "7"\n  - 2.5\n  - x');
+});
+
+/** A move by `moveProperty` in `note`, as text; the reason when it refuses, null when there is nothing to do. */
+const moveIn = (note: string, key: string, before: string | null) => {
+  const fm = read(note), c = moveProperty(fm, prop(fm, key), before === null ? null : prop(fm, before));
+  return c && typeof c !== "string" ? apply(note, c) : c;
+};
+
+test("a move never puts a YAML alias before its anchor, up or down (S1208 TI review r1)", () => {
+  const note = "---\ndefaults: &base hello\ntitle: A\ncopy: *base\nlist: [1, *base]\n---\n";
+  expect(moveIn(note, "copy", "defaults")).toMatch(/“copy” and “defaults” share a YAML anchor/);
+  expect(moveIn(note, "list", "defaults")).toMatch(/anchor/);
+  expect(moveIn(note, "defaults", null)).toMatch(/“defaults” and “copy”/);
+  // Past a property that has no part in it, and two that only read the value, they still move.
+  expect(moveIn(note, "copy", "title")).toBe("---\ndefaults: &base hello\ncopy: *base\ntitle: A\nlist: [1, *base]\n---\n");
+  expect(moveIn(note, "title", "defaults")).toBe("---\ntitle: A\ndefaults: &base hello\ncopy: *base\nlist: [1, *base]\n---\n");
+  expect(moveIn(note, "list", "copy")).toBe("---\ndefaults: &base hello\ntitle: A\nlist: [1, *base]\ncopy: *base\n---\n");
+  // A second anchor of the same name changes what the alias after it reads.
+  expect(moveIn("---\na: &x 1\nb: *x\nc: &x 2\n---\n", "c", "b")).toMatch(/anchor/);
+});
+
+test("a text that keeps its last blank lines moves with them, and gains none (S1208 TI review r1)", () => {
+  const note = "---\ntitle: A\npoem: |+\n  one\n\n\ncount: 3\n---\n";
+  const up = "---\npoem: |+\n  one\n\n\ntitle: A\ncount: 3\n---\n";
+  const down = "---\ntitle: A\ncount: 3\npoem: |+\n  one\n\n\n---\n";
+  expect(moveIn(note, "poem", "title")).toBe(up);
+  expect(moveIn(up, "poem", "count")).toBe(note);
+  expect(moveIn(note, "poem", null)).toBe(down);
+  expect(moveIn(down, "poem", "count")).toBe(note);
+  expect(moveIn(note, "count", "title")).toBe("---\ncount: 3\ntitle: A\npoem: |+\n  one\n\n\n---\n");
+  expect(moveIn(note, "title", null)).toBe("---\npoem: |+\n  one\n\n\ncount: 3\ntitle: A\n---\n");
+  // The blank line after "b" would become the poem's.
+  expect(moveIn("---\npoem: >+\n  one\nb: 1\n\nc: 2\n---\n", "b", null)).toMatch(/“poem” keeps the blank lines/);
+  // Without the "+" they belong to nobody and stay.
+  expect(moveIn("---\npoem: |\n  one\n\nb: 1\n---\n", "poem", null)).toBe("---\n\nb: 1\npoem: |\n  one\n---\n");
 });

@@ -1,0 +1,198 @@
+// S1208 TI review r1: a rename made outside Grove takes the open note with it whatever happens to the file list read
+// that shows it, and through several renames in one batch. The vault, its batching and the editors are the real ones;
+// the disk is a map, and an editor save of a file that is not there makes it, as the backend does.
+import { undo } from "@codemirror/commands";
+import type { EditorState } from "@codemirror/state";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { api, type FileEntry } from "./api";
+import * as fileOps from "./fileOps";
+import { resetHoldsForTests } from "./holdDrain";
+import { NoteEditors } from "./noteEditors";
+import { notice } from "./shell/notice";
+import { Vault } from "./vault";
+import { resetBackendRootForTests } from "./vaultRoot";
+import { resetHandoffForTests } from "./vaultWrite";
+import type { Workspace } from "./workspace";
+
+vi.mock("./shell/notice", () => ({ notice: vi.fn() }));
+vi.mock("./api", () => ({
+  isTauri: false,
+  api: { readNote: vi.fn(), writeNote: vi.fn(), listFiles: vi.fn(), linkIndex: vi.fn(), lastVault: vi.fn(), onVaultChanged: vi.fn() },
+}));
+
+let disk: Map<string, string>;
+let emit: (change: { kind: "create" | "modify" | "remove" | "rename"; paths: string[] }) => void;
+/** Set: file list reads wait here, each with the disk as it was when it started. */
+let reads: (() => void)[] | null;
+
+const listed = (): FileEntry[] => [...disk.keys()].sort().map((path) => ({ path, name: path, is_dir: false, mtime_ms: 1, ctime_ms: 1, size: 0 }));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.useFakeTimers();
+  vi.stubGlobal("window", {
+    setTimeout: (fn: TimerHandler, ms?: number) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id?: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  disk = new Map();
+  reads = null;
+  vi.mocked(api.readNote).mockImplementation(async (path) => {
+    if (!disk.has(path)) throw new Error(`not found: ${path}`);
+    return disk.get(path)!;
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (path, text) => { disk.set(path, text); });
+  vi.mocked(api.listFiles).mockImplementation(() => {
+    const files = listed();
+    return reads ? new Promise((resolve) => reads!.push(() => resolve(files))) : Promise.resolve(files);
+  });
+  vi.mocked(api.linkIndex).mockResolvedValue({ outgoing: {} });
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  vi.mocked(api.onVaultChanged).mockImplementation((handler) => { emit = handler; return Promise.resolve(() => {}); });
+});
+
+afterEach(() => {
+  resetHandoffForTests();
+  resetHoldsForTests();
+  resetBackendRootForTests();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+/** The vault with `path` open in a tab, wired as main.ts wires it. */
+async function opened(path: string, files: Record<string, string>) {
+  for (const [at, text] of Object.entries(files)) disk.set(at, text);
+  const editors = new NoteEditors({} as never, { shown() {}, loaded() {}, changed() {}, saved() {} });
+  const vault = new Vault(() => {}, (at) => editors.reload(at));
+  await vault.open();
+  await editors.load(path);
+  const tab = { path };
+  const followMove = vi.fn(async (swap: (at: string) => string) => { tab.path = swap(tab.path); });
+  const ws = { vault, editors, layout: { tabs: () => [tab] }, followMove } as unknown as Workspace;
+  if (fileOps.holdOutside) vault.onDiskChange((kind, paths) => fileOps.holdOutside(ws, kind, paths));
+  vault.onOutside((batch) => fileOps.followOutside(ws, batch));
+  const states = (editors as unknown as { states: Map<string, EditorState> }).states;
+  const type = (insert: string) => editors.change(tab.path, { changes: { from: states.get(tab.path)!.doc.length, insert }, userEvent: "input.type" });
+  const undoLast = () => undo({ state: states.get(tab.path)!, dispatch: (tr) => states.set(tab.path, tr.state) });
+  const move = (from: string, to: string) => {
+    disk.set(to, disk.get(from)!);
+    disk.delete(from);
+    emit({ kind: "rename", paths: [from, to] });
+  };
+  return { vault, editors, tab, type, undoLast, move, text: () => states.get(tab.path)?.doc.toString() };
+}
+
+const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+test("several renames of one note in a batch are followed to its last name, with its typing and undo", async () => {
+  const { tab, type, undoLast, move, text } = await opened("A.md", { "A.md": "one", "Other.md": "x" });
+  type(" two");
+  move("A.md", "B.md");
+  move("B.md", "C.md");
+  await settle(1000);
+  expect(tab.path).toBe("C.md");
+  expect(text()).toBe("one two");
+  expect([...disk]).toEqual([["Other.md", "x"], ["C.md", "one two"]]);
+  expect(undoLast()).toBe(true);
+  expect(text()).toBe("one");
+  type(" three");
+  await settle(1000);
+  expect([...disk]).toEqual([["Other.md", "x"], ["C.md", "one three"]]);
+  expect(notice).not.toHaveBeenCalled();
+});
+
+test("a note renamed in a folder that is renamed as well is followed, whichever came first", async () => {
+  for (const pairs of [[["Box", "Crate"], ["Crate/A.md", "Crate/B.md"]], [["Box/A.md", "Box/B.md"], ["Box", "Crate"]]]) {
+    const { tab } = await opened("Box/A.md", { "Box/A.md": "one" });
+    disk = new Map([["Crate/B.md", "one"]]);
+    for (const paths of pairs) emit({ kind: "rename", paths });
+    await settle(1000);
+    expect(tab.path).toBe("Crate/B.md");
+    disk = new Map();
+  }
+});
+
+test("a safe save by another program is not a rename, with or without a second step", async () => {
+  const { tab, type } = await opened("A.md", { "A.md": "one" });
+  disk.set("A.md~", "one");
+  disk.set("A.md", "one, saved");
+  emit({ kind: "rename", paths: ["A.md", "A.md~"] });
+  emit({ kind: "rename", paths: [".A.md.tmp", "A.md"] });
+  await settle(1000);
+  expect(tab.path).toBe("A.md");
+  type("!");
+  await settle(1000);
+  expect(disk.get("A.md")).toBe("one, saved!");
+});
+
+test("a rename waits for the list that shows it when its own read is given up for a newer one", async () => {
+  const { vault, tab, type, move, text } = await opened("A.md", { "A.md": "one" });
+  reads = [];
+  type(" two");
+  move("A.md", "C.md");
+  await settle(100); // the batch reads the list
+  expect(reads).toHaveLength(1);
+  const newer = vault.refreshFiles(); // and something else asks for it too
+  reads[0]();
+  await settle(1000); // the first reply is dropped; the autosave's time comes and goes
+  expect(tab.path).toBe("A.md");
+  expect([...disk.keys()]).toEqual(["C.md"]);
+  type(" three");
+  await settle(1000);
+  expect([...disk]).toEqual([["C.md", "one"]]);
+  reads[1]();
+  await newer;
+  reads = null;
+  await settle(1000);
+  expect(tab.path).toBe("C.md");
+  expect(text()).toBe("one two three");
+  expect([...disk]).toEqual([["C.md", "one two three"]]);
+});
+
+test("a rename waits for the read that follows an edit of the list made here", async () => {
+  const { vault, tab, type, move } = await opened("A.md", { "A.md": "one" });
+  reads = [];
+  move("A.md", "C.md");
+  await settle(100);
+  disk.set("New.md", "");
+  vault.adoptAdded({ path: "New.md", name: "New", is_dir: false, mtime_ms: 1, ctime_ms: 1, size: 0 });
+  type(" two");
+  reads[0](); // it began before the edit, so it is dropped and the list is read again
+  await settle(1000);
+  expect(reads).toHaveLength(2);
+  expect(disk.has("A.md")).toBe(false);
+  reads[1]();
+  await settle(1000);
+  expect(tab.path).toBe("C.md");
+  expect(disk.get("C.md")).toBe("one two");
+  expect(disk.has("A.md")).toBe(false);
+});
+
+test("a slow list read does not let the autosave write the old name, and one that never comes does not stop saving", async () => {
+  const { tab, type, move } = await opened("A.md", { "A.md": "one" });
+  reads = [];
+  type(" two");
+  move("A.md", "C.md");
+  await settle(3000);
+  expect([...disk]).toEqual([["C.md", "one"]]);
+  await settle(20_000);
+  expect(tab.path).toBe("A.md");
+  expect(disk.get("A.md")).toBe("one two");
+});
+
+test("text changed elsewhere after a rename is taken once the rename is followed late", async () => {
+  const { vault, tab, move, text } = await opened("A.md", { "A.md": "one" });
+  reads = [];
+  move("A.md", "C.md");
+  disk.set("C.md", "one, edited");
+  await settle(100);
+  const newer = vault.refreshFiles();
+  reads[0]();
+  await settle(100);
+  reads[1]();
+  await newer;
+  await settle(100);
+  expect(tab.path).toBe("C.md");
+  expect(text()).toBe("one, edited");
+});
