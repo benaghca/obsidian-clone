@@ -64,6 +64,9 @@ These are the results for bf718846, before review r1. Its section below has the 
 - **Saves wait at most 10 s for the file list after a rename outside.** After that the note is saved under its old name, so that a list that never comes cannot stop saving.
 - **Saves also wait at most 10 s for a renamed file that no file list shows** (review r2). If nothing says where it went, the note is then saved under its old name, or a notice says it was deleted.
 - An unsaved link in a note open in another window is not seen by a rename in this one.
+- **A new file under a name that a note just left keeps the tab.** When the rename and the new file come in one batch of changes, that looks like another program's safe save (the note set aside, then written again), so the tab stays on the name. Seen in the real app with the new file made right after the rename, for a note Grove already showed under that name: later typing goes to the new file, unless its text differs from what Grove last read, which is a conflict as usual. Obsidian's behaviour here was not checked.
+- A link to a note whose own name has an apostrophe, in single quotes in the properties (`'[[O''Brien]]'`), is not in the backend's index (`index/parse.rs` reads the line as written). A rename of `O'Brien` does not find it, unless the note is open or has another link to it. Same before this round.
+- An open board's card to a note that is renamed inside a folder renamed just before can stay on the name in between, when the two come in different batches.
 - Two open notes that swap names outside Grove keep their tabs on their paths.
 - With relative links on, a link typed anew (not repaired by a move) can still be written so that a note in the vault folder wins (`formatLink`, as before this round).
 - After a selection of several lines fills the find field, editing that field makes its `\n` two plain characters.
@@ -154,3 +157,42 @@ The binary from the r1 re-check (no Rust changed since) with this branch's r2 fr
 | `mv` the open note twice, 12 times over, 0.05 to 0.6 s apart, then type | the tab followed each time; one file, with the typing |
 
 Nothing shows whether any of those renames fell between two file lists. Only the unit tests are sure to cover that.
+
+## Review r3 fixes
+
+Review: `REVIEW_TI_r3.md` (FAIL on 9ad006f9).
+
+### What changed
+1. **A link repair could break a note's properties (blocker).** New `src/links/yamlText.ts` tells what each place in the properties is part of: single or double quotes, plain text, a list in brackets, or a block or comment. `rewriteLinks` reads a link there as YAML has it and writes it back the same way: `'[[O''Brien/Plan]]'`, `"[[The \"O\"/Plan]]"`. Where that needs quotes that are not there (`[[Plan]]` without quotes, moved to `Smith, John/`), the note is left as it is and named in the notice. It covers every link a rename writes, not only repairs.
+2. **A reused name could get another note's typing (blocker).** `Vault` now passes the changes that have come since the file list was asked for along with each batch. While one of them renames the destination on, `followChanges` does not move the note there. It is kept in `adrift`, with its saves held, and the next batch and its own file list decide.
+3. **A deletion counts in its order in the batch,** as renames do. Before, any deletion in the batch did, also one from before the rename.
+4. **Nit:** the comment in `updateLinks` now says that the file a link opens decides which move it takes.
+
+### Tests
+All through `gheavy`, one job, no reruns.
+
+| Check | Result |
+|---|---|
+| `tsc` | clean |
+| `vitest`, all | 2446 passed in 158 files |
+| `test-s1208-ti.mjs` | 71 passed |
+| `audit:offline` | passed |
+| 35 nearby browser scripts | passed |
+| This branch's `update.test.ts` and `followOutside.test.ts`, with the other TI unit tests, on 9ad006f9's source | 4 failed, 92 passed: the four new r3 tests in those files fail |
+
+- On 9ad006f9 the YAML test gets `'[[O'Brien/Plan]]'`. The reused name test stops at its first check: the tab is already on `B.md`. Its later checks (undo, `C` saved, `B` untouched) were not reached there; they pass here.
+- The two tests in `yamlText.test.ts` were not run on 9ad006f9, which has no such module.
+- `test-s1208-ti.mjs` was not changed for r3 and passes on 9ad006f9 too, so it says nothing about these two bugs.
+- Not run: the other steps of the full browser suite, `cargo test` (no Rust changed), and any comparison with Obsidian.
+
+### Re-check in the real app
+The binary from the r1 re-check (no Rust changed since) with this branch's r3 frontend, in the private sway, with real clicks and typing, on a new small vault. 9ad006f9 was not run there.
+
+| Step | Result |
+|---|---|
+| Rename `Z` to `A`, with `O'Brien/Plan`, and `[[Plan]]` in single and double quotes in Home's properties | `'[[O''Brien/Plan]]'`, also in a list item, and `"[[O'Brien/Plan]]"`. The properties are shown, and a click on `related` opens `O'Brien/Plan` |
+| Rename `O'Brien` to `D'Arcy` | all four links follow, the doubled apostrophes too |
+| `mv` the open note twice and make a new file under the name in between, 0 and 0.05 s between the two renames | the tab is on the last name |
+| The same, 0.1 to 0.3 s | **the tab stays on the name in between** (see Known gaps: the safe-save rule) |
+
+The order in the review (the second rename comes while the list is being read) could not be made to happen by hand. Only the unit test covers it.

@@ -454,7 +454,8 @@ const outsideHolds = new Map<readonly string[], () => void>();
 const OUTSIDE_HOLD_MS = 10_000;
 /**
  * Open and renamed files, by their old path, that the last file list had neither there nor at `to`, where the renames so
- * far took them: the change that says where they are now is still to come (S1208 TI review r2). Saves to them wait.
+ * far took them, or that a change still to be followed takes on from `to`, where another file may be by now: a later batch
+ * says where they are (S1208 TI review r2, r3). Saves to them wait.
  */
 const adrift = new Map<string, { to: string; end: () => void }>();
 
@@ -480,33 +481,39 @@ export function holdOutside(ws: Workspace, kind: string, paths: readonly string[
  * Changes made outside Grove, once the file list shows them (S1208 TI). A file or folder renamed there takes its open
  * tabs, unsaved text, history and bookmarks with it. Before, the tab stayed on the old name, and the next key wrote a
  * second note there. Links are left as they are: whoever renamed the file may be updating them too. A note that was
- * deleted stays open with its text, which may be the only copy left, and a notice says so.
+ * deleted stays open with its text, which may be the only copy left, and a notice says so. `coming`: the changes of the
+ * next batch so far.
  */
-export function followOutside(ws: Workspace, batch: readonly OutsideChange[]) {
+export function followOutside(ws: Workspace, batch: readonly OutsideChange[], coming: readonly OutsideChange[] = []) {
   try {
     const vault = sourceVault();
-    if (!staleRoot(vault)) followChanges(ws, batch, vault);
+    if (!staleRoot(vault)) followChanges(ws, batch, coming, vault);
     else for (const { end } of [...adrift.values()]) end();
   } finally {
     for (const { paths } of batch) outsideHolds.get(paths)?.();
   }
 }
 
-function followChanges(ws: Workspace, batch: readonly OutsideChange[], vault: string) {
+function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: readonly OutsideChange[], vault: string) {
   const renames = batch.flatMap(({ kind, paths: [from, to] }) => (kind === "rename" && from && to ? [[from, to] as const] : []));
   /** What the batches before this one left open, the deepest first. */
   const carried = [...adrift].map(([from, { to }]) => [from, to] as const).sort(([a], [b]) => b.length - a.length);
-  /** Where the renames, one after another ("A" to "B" to "C"), took the file that was at `path`. Null: another took its place on the way. */
+  /** Where the renames, one after another ("A" to "B" to "C"), took the file that was at `path`. Null: it was deleted, or another took its place on the way. */
   const taken = (path: string): string | null => {
     const far = carried.find(([from]) => isUnder(path, from));
     // Renamed from here again: there was a file here again, and that one counts.
     if (far && !renames.some(([from]) => isUnder(path, from))) path = movedPath(path, ...far);
-    for (const [from, to] of renames) {
+    for (const { kind, paths } of batch) {
+      if (kind === "remove" && paths.some((p) => isUnder(path, p))) return null;
+      const [from, to] = paths;
+      if (kind !== "rename" || !from || !to) continue;
       if (isUnder(path, from)) path = movedPath(path, from, to);
       else if (isUnder(path, to)) return null;
     }
     return path;
   };
+  /** Whether a rename still to be followed takes the file at `path` on: what the list has there may be another one. */
+  const leaves = (path: string) => coming.some(({ kind, paths: [from, to] }) => kind === "rename" && !!from && !!to && isUnder(path, from));
   const known = new Map<string, string>();
   /** The path a tab, a buffer or a bookmark at `path` goes on with. Asked again after the move, it answers as before it. */
   const swap = (path: string): string => {
@@ -515,7 +522,7 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], vault: st
     now = path;
     // Only a finished move: "Note.md" set aside and written again (a safe save, a sync) is still where it was.
     if (!ws.vault.entry(path)) {
-      const to = taken(path), there = to === null ? undefined : ws.vault.entry(to);
+      const to = taken(path), there = to === null || leaves(to) ? undefined : ws.vault.entry(to);
       // Where a note that is open too was, that tab shows what is there now, and this one's file is gone.
       if (to !== null && there && (there.is_dir || extensionOf(path) === extensionOf(to)) && !(ws.editors.isLoaded(path) && ws.editors.isLoaded(to))) now = to;
     }
@@ -526,12 +533,10 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], vault: st
   /** Each rename's own file by its first name. The deepest first: a note renamed in a renamed folder goes its own way. */
   const first = renames.map(([from], i) => [...carried, ...renames.slice(0, i)].reduceRight((path, [was, now]) => (isUnder(path, now) ? movedPath(path, now, was) : path), from));
   const sources = [...new Set([...first, ...adrift.keys()])];
-  const removed = batch.flatMap(({ kind, paths }) => (kind === "remove" ? paths : []));
-  const deleted = (path: string) => removed.some((p) => isUnder(path, p));
   const waiting = new Map<string, string>();
   for (const path of [...sources, ...ws.editors.loaded(), ...ws.layout.tabs().flatMap((tab) => tab.path ?? [])]) {
     const to = taken(path);
-    if (to !== null && to !== path && !ws.vault.entry(path) && !ws.vault.entry(to) && !deleted(path) && !deleted(to)) waiting.set(path, to);
+    if (to !== null && to !== path && !ws.vault.entry(path) && (leaves(to) || !ws.vault.entry(to))) waiting.set(path, to);
   }
   const moves = sources.sort((a, b) => b.length - a.length).flatMap((from) => (under(from) ? [[from, swap(from)] as const] : []));
   if (moves.length) {
@@ -546,7 +551,7 @@ function followChanges(ws: Workspace, batch: readonly OutsideChange[], vault: st
   for (const [path, to] of waiting) awaitRename(ws, path, to);
   tellGone(ws, (path) => {
     const to = taken(path);
-    return deleted(path) || to === null || (to !== path && !waiting.has(path));
+    return to === null || (to !== path && !waiting.has(path));
   });
 }
 

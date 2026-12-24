@@ -413,7 +413,7 @@ fileSettings.confirmMerge = async (from, into) => {
   return r.ok;
 };
 ws.vault.onDiskChange((kind, paths) => holdOutside(ws, kind, paths));
-ws.vault.onOutside((batch) => followOutside(ws, batch));
+ws.vault.onOutside((batch, coming) => followOutside(ws, batch, coming));
 fileSettings.renamed = (from, to, before, sources) => {
   const ask = appSettings().alwaysUpdateLinks
     ? null

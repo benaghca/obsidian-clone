@@ -58,10 +58,11 @@ type Misread = { to: string; target: string; lands: string | null };
  * target holds `[ ] | #`, which end or split the link; any link fails if the lookup finds another
  * file or none: a folder named "Site%20A" is read as "Site A", and "plan.png" finds the note
  * "plan.png.md" first (S1208 SV review r3, r4). So does a note's name no link can hold ("Issue #12",
- * S1208 TI): left on the old name, the link works again once the note is renamed back.
+ * S1208 TI): left on the old name, the link works again once the note is renamed back. So does one that the YAML of
+ * the note's properties can't hold where it is (review r3).
  */
 function misread(link: WrittenLink, from: string, files: NoteLike[]): Misread | null {
-  const lands = link.wiki && /[[\]|#]/.test(link.target) ? null : opens(link.target, from, files, link.embed);
+  const lands = link.unwritable || (link.wiki && /[[\]|#]/.test(link.target)) ? null : opens(link.target, from, files, link.embed);
   return lands === link.to ? null : { to: link.to, target: link.target, lands };
 }
 
@@ -139,7 +140,8 @@ export async function updateLinks(
 
   // One pass per linking note. Notes resolve among the notes, as before;
   // other files among every file, which after the move are the same files, moved.
-  // Each move keeps its place in `before`: a link that both groups resolve takes the earlier move, as before.
+  // Each move keeps its place in `before`. A link that both groups resolve takes the move of the file it opens (`keep`),
+  // a note first unless it is an embed, and not the earlier one: it would then open the other file (review r2).
   let notesAfter: NoteRef[] = ws.vault.notes;
   let filesAfter = moveFiles(before, swap);
   const build = () => movesFor(pairs, before, notesAfter, filesAfter);

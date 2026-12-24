@@ -74,7 +74,7 @@ async function opened(path: string, files: Record<string, string>) {
   const followMove = vi.fn(async (swap: (at: string) => string) => { tab.path = swap(tab.path); });
   const ws = { vault, editors, layout: { tabs: () => [tab] }, followMove } as unknown as Workspace;
   if (fileOps.holdOutside) vault.onDiskChange((kind, paths) => fileOps.holdOutside(ws, kind, paths));
-  vault.onOutside((batch) => fileOps.followOutside(ws, batch));
+  vault.onOutside((...changes) => fileOps.followOutside(ws, ...changes));
   const states = (editors as unknown as { states: Map<string, EditorState> }).states;
   const type = (insert: string) => editors.change(tab.path, { changes: { from: states.get(tab.path)!.doc.length, insert }, userEvent: "input.type" });
   const undoLast = () => undo({ state: states.get(tab.path)!, dispatch: (tr) => states.set(tab.path, tr.state) });
@@ -218,6 +218,44 @@ test("a second rename that comes while the list is read for the first is followe
     expect([...disk]).toEqual([["C.md", "one two"]]);
     expect(undoLast()).toBe(true);
     expect(text()).toBe("one");
+    expect(notice).not.toHaveBeenCalled();
+    disk = new Map();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+});
+
+test("a new file under a name the note only passed through does not get its typing (S1208 TI review r3)", async () => {
+  for (const [a, b, c, pairs] of [
+    ["A.md", "B.md", "C.md", [["A.md", "B.md"], ["B.md", "C.md"]]],
+    // The same with folders, and with a note in a folder.
+    ["Box/A.md", "Crate/A.md", "Chest/A.md", [["Box", "Crate"], ["Crate", "Chest"]]],
+    ["Box/A.md", "Crate/A.md", "Crate/C.md", [["Box", "Crate"], ["Crate/A.md", "Crate/C.md"]]],
+  ] as const) {
+    const { tab, type, undoLast, text } = await opened(a, { [a]: "one" });
+    const waiting = lateReads();
+    type(" two");
+    disk = new Map([[b, "one"]]);
+    emit({ kind: "rename", paths: [...pairs[0]] });
+    await settle(100);
+    expect(waiting).toHaveLength(1);
+    // Moved on, and a new note of the same text is where it was, before the list is read.
+    disk = new Map([[b, "one"], [c, "one"]]);
+    emit({ kind: "rename", paths: [...pairs[1]] });
+    emit({ kind: "create", paths: [b] });
+    waiting.shift()!();
+    await settle(3000);
+    expect(tab.path).toBe(a);
+    expect([...disk]).toEqual([[b, "one"], [c, "one"]]); // nothing is saved meanwhile
+    waiting.shift()!();
+    await settle(3000);
+    expect(tab.path).toBe(c);
+    expect(text()).toBe("one two");
+    expect([...disk]).toEqual([[b, "one"], [c, "one two"]]);
+    expect(undoLast()).toBe(true);
+    expect(text()).toBe("one");
+    type(" three");
+    await settle(3000);
+    expect([...disk]).toEqual([[b, "one"], [c, "one three"]]);
     expect(notice).not.toHaveBeenCalled();
     disk = new Map();
     vi.mocked(api.listFiles).mockImplementation(async () => listed());

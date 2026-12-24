@@ -287,8 +287,11 @@ export class Vault {
   private diskChanges = listeners<[string, readonly string[]]>();
   /** Each change on disk that is not ours (the watcher's kind and paths), as it arrives, before any batching. */
   readonly onDiskChange = this.diskChanges.on;
-  private outside = listeners<[readonly { kind: string; paths: string[] }[]]>();
-  /** Changes on disk that are not ours, in order, as soon as a file list that shows them is in and before open notes are read again. */
+  private outside = listeners<[readonly { kind: string; paths: string[] }[], readonly { kind: string; paths: string[] }[]]>();
+  /**
+   * Changes on disk that are not ours, in order, as soon as a file list that shows them is in and before open notes are read
+   * again. With them, the changes that have come since that list was asked for: it may show those too, or not.
+   */
   readonly onOutside = this.outside.on;
   /**
    * Batches no installed file list shows yet: their own read may be discarded for a newer one. `late`: the batch went on
@@ -440,7 +443,7 @@ export class Vault {
     const due = this.unlisted;
     if (!due.length) return;
     this.unlisted = [];
-    this.outside.emit(due.flatMap(({ batch }) => batch));
+    this.outside.emit(due.flatMap(({ batch }) => batch), this.pending ?? []);
     for (const { batch, late } of due) {
       if (!late || !batch.some(({ kind }) => kind === "rename")) continue;
       const { touch, reload } = reduceBatch(batch);

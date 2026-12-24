@@ -1,4 +1,6 @@
+import { Text } from "@codemirror/state";
 import { beforeEach, expect, test, vi } from "vitest";
+import { readFrontmatter } from "../editor/frontmatter";
 import { updateNoteText } from "../fileOps";
 import { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
@@ -592,4 +594,47 @@ test("links to a note whose new name no link can hold stay on the old name, and 
   expect(await run("Issue #12.md")).toEqual([0, ["A.md", "B.md"]]);
   expect(await run("Plan [x].md")).toEqual([1, ["A.md"]]); // a Markdown link can
   expect(await run("Issue 12.md")).toEqual([2, null]);
+});
+
+// S1208 TI review r3: Home.md is not moved, and neither is the note its links open, but they need its folder now.
+const collision = async (text: string, folder = "O'Brien") => {
+  const refs = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") })).sort((a, b) => pathCmp(a.path, b.path));
+  const before = refs("Home.md", `${folder}/Plan.md`, "Z/Plan.md"), after = refs("0/Plan.md", "Home.md", `${folder}/Plan.md`);
+  const ws = fake({ vault: { notes: after, fileRefs: () => after }, editors: { text: async () => text } });
+  const failed = vi.fn();
+  await updateLinks(ws, "Z", "0", before, ["Home.md"], style, null, failed);
+  const written = vi.mocked(updateNoteText).mock.calls[0]?.[2] ?? null;
+  const props = (note: string) => Object.fromEntries((readFrontmatter(Text.of(note.split(/\r?\n/)))!.props ?? []).map((p) => [p.key, p.type === "unknown" ? null : p.value]));
+  return { written, props: props(written ?? text), failed: failed.mock.calls[0]?.[0] ?? null };
+};
+
+test("a link written in a note's properties leaves their YAML readable (S1208 TI review r3)", async () => {
+  const note = ["---", "related: '[[Plan]]'", "list:", "  - '[[Plan|a]] it''s'", '  - "[[Plan]]"', "flow: ['[[Plan]]', \"[p](Plan.md)\"]", "plain: see [[Plan]]", "title: it's", "---", "[[Plan]] '[[Plan]]'"];
+  for (const eol of ["\n", "\r\n"]) {
+    vi.mocked(updateNoteText).mockClear();
+    const { written, props, failed } = await collision(note.join(eol));
+    expect(failed).toBeNull();
+    expect(written!.split(eol)).toEqual(["---", "related: '[[O''Brien/Plan]]'", "list:", "  - '[[O''Brien/Plan|a]] it''s'", `  - "[[O'Brien/Plan]]"`, `flow: ['[[O''Brien/Plan]]', "[p](O'Brien/Plan.md)"]`, "plain: see [[O'Brien/Plan]]", "title: it's", "---", "[[O'Brien/Plan]] '[[O'Brien/Plan]]'"]);
+    expect(props).toEqual({ related: "[[O'Brien/Plan]]", list: ["[[O'Brien/Plan|a]] it's", "[[O'Brien/Plan]]"], flow: ["[[O'Brien/Plan]]", "[p](O'Brien/Plan.md)"], plain: "see [[O'Brien/Plan]]", title: "it's" });
+  }
+  // The other kind of quote, in double quotes.
+  vi.mocked(updateNoteText).mockClear();
+  const other = await collision("---\nrelated: \"[[Plan]]\"\n---\n", 'The "O"');
+  expect(other.written).toBe('---\nrelated: "[[The \\"O\\"/Plan]]"\n---\n');
+  expect(other.props).toEqual({ related: '[[The "O"/Plan]]' });
+});
+
+test("a link that a note's properties hold with doubled apostrophes is followed (S1208 TI review r3)", async () => {
+  const before = [{ path: "Home.md", name: "Home" }, { path: "O'Brien/Plan.md", name: "Plan" }], after = [before[0], { path: "D'Arcy/Plan.md", name: "Plan" }];
+  const ws = fake({ vault: { notes: after, fileRefs: () => after }, editors: { text: async () => "---\nrelated: '[[O''Brien/Plan]]'\n---\n" } });
+  expect(await updateLinks(ws, "O'Brien", "D'Arcy", before, ["Home.md"], { format: "absolute", wikilinks: true }, null)).toBe(1);
+  expect(vi.mocked(updateNoteText).mock.calls[0][2]).toBe("---\nrelated: '[[D''Arcy/Plan]]'\n---\n");
+});
+
+test("a link the properties' YAML can't hold is left, and its note reported (S1208 TI review r3)", async () => {
+  // Without quotes `[[Plan]]` is a list in a list, and a comma would split it.
+  const { written, failed } = await collision("---\nrelated: [[Plan]]\n---\n[[Plan]]", "Smith, John");
+  expect(written).toBeNull();
+  expect(failed).toEqual(["Home.md"]);
+  expect((await collision("---\nrelated: [[Plan]]\n---\n")).written).toBe("---\nrelated: [[O'Brien/Plan]]\n---\n");
 });

@@ -4,6 +4,7 @@
 // ("Automatically update internal links"). Free of the DOM.
 
 import { fileName, isNoteFile, parentDir } from "../paths";
+import { fromYaml, toYaml, yamlTexts } from "./yamlText";
 
 export interface NoteLike {
   name: string;
@@ -44,6 +45,8 @@ function linkPath(target: string, from: string | null, notes: NoteLike[], format
 export interface WrittenLink {
   wiki: boolean;
   embed: boolean;
+  /** The note's YAML can't hold it where the link is, so it is not written. */
+  unwritable?: true;
   target: string;
   to: string;
 }
@@ -410,6 +413,7 @@ export const opens = (target: string, from: string, files: NoteLike[], embed: bo
  * info string) and inline code of any backtick length are left alone.
  * A trailing CR is dropped before the fence pattern, as in `tagsInText`:
  * `.` does not match CR, so a CRLF fence line would otherwise not match.
+ * A link in the note's properties is read and written as its YAML has it.
  *
  * The second form takes every move at once (a folder move): one pass over
  * the text. It writes what one pass per move, in `order`, would have written:
@@ -477,6 +481,7 @@ export function rewriteLinks(
   let count = 0;
   const lines = text.split("\n");
   const fenced = fenceReader();
+  const yaml = yamlTexts(lines);
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.replace(/\r$/, "");
@@ -488,7 +493,9 @@ export function rewriteLinks(
     let last = 0;
     const edits: { at: number; end: number; text: string; steps: number }[] = [];
     for (const m of masked.matchAll(WIKILINK)) {
-      let target = line.slice(m.index! + m[1].length + 2, m.index! + m[1].length + 2 + m[2].length);
+      const start = m.index! + m[1].length + 2, end = start + m[2].length;
+      const kind = yaml(i, start);
+      let target = fromYaml(line.slice(start, end), kind);
       const embed = m[1] === "!", file = fileOf(target, embed);
       let steps = 0;
       let dest = "";
@@ -507,17 +514,18 @@ export function rewriteLinks(
         steps ||= 1;
       }
       if (!steps) continue;
-      written?.({ wiki: true, embed, target, to: dest });
-      const rest = line.slice(m.index! + m[1].length + 2 + m[2].length, m.index! + m[0].length);
-      edits.push({ at: m.index!, end: m.index! + m[0].length, text: `${m[1]}[[${target}${rest}`, steps });
+      const text = toYaml(target, kind);
+      written?.({ wiki: true, embed, target, to: dest, ...(text === null && { unwritable: true }) });
+      if (text !== null) edits.push({ at: start, end, text, steps });
     }
     for (const m of masked.matchAll(MDLINK)) {
-      const text = linkText(masked, m.index!);
-      if (!text) continue;
+      const link = linkText(masked, m.index!);
+      if (!link) continue;
       const angle = m[1] !== undefined;
       const start = m.index! + (angle ? 3 : 2);
       const end = start + (m[1] ?? m[2]).length;
-      let dest = line.slice(start, end);
+      const kind = yaml(i, start);
+      let dest = fromYaml(line.slice(start, end), kind);
       if (/^[a-z][a-z0-9+.-]*:/i.test(dest)) continue; // a URL is not a link
       let steps = 0;
       let moved = "";
@@ -527,7 +535,7 @@ export function rewriteLinks(
         dest = spell(path) + (hash < 0 ? "" : dest.slice(hash));
       };
       const bare = () => dest.split("#", 1)[0];
-      const embed = text === "embed", file = fileOf(bare(), embed);
+      const embed = link === "embed", file = fileOf(bare(), embed);
       for (let order = -1; ; steps++) {
         const to = next(bare(), order, steps ? undefined : file);
         if (!to) break;
@@ -542,8 +550,9 @@ export function rewriteLinks(
         steps ||= 1;
       }
       if (!steps) continue;
-      written?.({ wiki: false, embed, target: dest, to: moved });
-      edits.push({ at: start, end, text: dest, steps });
+      const text = toYaml(dest, kind);
+      written?.({ wiki: false, embed, target: dest, to: moved, ...(text === null && { unwritable: true }) });
+      if (text !== null) edits.push({ at: start, end, text, steps });
     }
     if (!edits.length) continue;
     edits.sort((a, b) => a.at - b.at);
