@@ -24,11 +24,12 @@ typing there. The note then has the main window's words only. The other window's
 **Fix (`main.ts`):** a window saves what is waiting as soon as it loses the keyboard. The other window has it before the first
 key there. Boards, drawings and settings are saved with it, and other programs see it sooner too.
 
-### 2. A settings change in one window undid the other window's — fixed
+### 2. A settings change in one window didn't reach the other, and could be undone there — fixed
 
 **Steps:** with a note's own window open, change a setting in one window: line numbers, a bookmark, a hotkey. The other keeps the
-old state until a restart. Where the setting is in one of Grove's own files, the next change in that window writes its older
-values of all the others over the file.
+old state until a restart. By the code, where a setting is in one of Grove's own files (`.grove`), the next change in that
+window writes its older values of all the others over the file; that part was read, not tried. The test vault keeps its settings
+in `.obsidian`, where changes are merged key by key.
 
 **Fix (`settings/store.ts`):** a change is told to the other windows and applies there at once. Only the window it was made in
 writes it.
@@ -102,6 +103,9 @@ With two windows side by side, "+" could not be reached. **Fix (`drawing.css`):*
 - **Only notes open in a window of their own.** In Obsidian a canvas can too.
 - **A note in two windows** follows the other after a save, about a second after a pause in typing, not key by key.
 - **Rich text on a board** is pasted as its plain text.
+- **An open settings window** doesn't show a change made meanwhile in another window until it is opened again.
+- **A file dropped in the middle of a fast drag** lands a few steps behind the pointer, as WebKitGTK tells the page of a drag now
+  and then only. With the pointer at rest it is exact.
 - **Clipboard access from Windows and macOS** goes through the webview, as before.
 
 ## Checked and fine

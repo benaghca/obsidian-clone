@@ -39,6 +39,46 @@ Branch `rebuild/s1208-tj`, from main 2fbca199. The findings, ranked, are in `S12
 - **Closing the main window** closes the others first and waits for them. A second close after five seconds goes ahead without one
   that hangs.
 
+## Regression tests
+
+| Test | On 2fbca199 | Here |
+|---|---|---|
+| `test-s1208-tj.mjs` (new, in `npm test` after `-te`) | 40 checks fail, 21 pass | 65 pass |
+| `noteWindows.test.ts`, `shell/searchCopy.test.ts` (new) | the code isn't there | pass |
+| `outside.rs`, `clipboard.rs`: two new cases | the code isn't there | pass |
+
+The run on 2fbca199 was made before the last fixes to the test itself: its picture and its stand-in for the desktop app.
+
+Two existing tests changed:
+
+- `test-table-links.mjs`: a card no longer cuts off its table's list, so the part on choices out of view cuts it off itself. It also
+  checks that the list is whole.
+- `saveLoss.test.ts`: it reads `main.ts` for the call that closes the window, which now has the notes' windows closed first.
+
+## Final checks
+
+Through the gate, on `e2789e2f`: `tsc` clean; `vitest` 2437 of 2437; `npm run audit:offline` passed; `cargo test --offline` 449
+passed, 8 ignored (run just before the commit; no Rust changed after it). Of all 156 commands of `npm test`, `posttest` and the
+audit, each run by itself, 152 passed.
+
+The other four stop at the same check, after the same number of passes, on 2fbca199: `test-r27a` (14), `test-r27g` (18),
+`test-canvas-notes` (3) and `test-math` (5).
+
+In the real app, with this branch's own build and real input:
+
+- Each way to paste (Ctrl+V, Ctrl+Shift+V, Paste, Paste as plain text) with plain text, HTML, a picture and a copied file, and rich
+  text copied in Chromium.
+- Paste from the menu of a board and of a drawing; copied files on a board; files dragged onto both from another window.
+- One note in two windows, typed in one right after the other: no conflicted copy.
+- Search, a new folder and the outline in a note's own window; closing its last tab; closing the main window with text just typed in
+  the other; a restart; a vault switch and back.
+- `[[` in a card's table, "Copy search results", and the drawing's toolbar in half a window.
+- **Only in headless Chromium:** a search that fails, "Try again", and web links dropped on a board.
+
+## Size
+
+Source and unit tests against 2fbca199: 714 lines added, 111 removed, in 25 files.
+
 ## Merging
 
 - **TH** changes `paste` and `copySelection` in `editor/clipboard.ts`: keep its three `same()` checks, and this branch's `catch`.
