@@ -70,20 +70,31 @@ async function opened(path: string, files: Record<string, string>) {
   const vault = new Vault(() => {}, (at) => editors.reload(at));
   await vault.open();
   await editors.load(path);
-  const tab = { path };
-  const followMove = vi.fn(async (swap: (at: string) => string) => { tab.path = swap(tab.path); });
-  const ws = { vault, editors, layout: { tabs: () => [tab] }, followMove } as unknown as Workspace;
+  const tab = { path }, tabs = [tab];
+  const followMove = vi.fn(async (swap: (at: string) => string) => { for (const t of tabs) t.path = swap(t.path); });
+  const ws = { vault, editors, layout: { tabs: () => tabs }, followMove } as unknown as Workspace;
   if (fileOps.holdOutside) vault.onDiskChange((kind, paths) => fileOps.holdOutside(ws, kind, paths));
   vault.onOutside((...changes) => fileOps.followOutside(ws, ...changes));
   const states = (editors as unknown as { states: Map<string, EditorState> }).states;
-  const type = (insert: string) => editors.change(tab.path, { changes: { from: states.get(tab.path)!.doc.length, insert }, userEvent: "input.type" });
-  const undoLast = () => undo({ state: states.get(tab.path)!, dispatch: (tr) => states.set(tab.path, tr.state) });
+  const uses = (tab: { path: string }) => ({
+    tab,
+    type: (insert: string) => editors.change(tab.path, { changes: { from: states.get(tab.path)!.doc.length, insert }, userEvent: "input.type" }),
+    undoLast: () => undo({ state: states.get(tab.path)!, dispatch: (tr) => states.set(tab.path, tr.state) }),
+    text: () => states.get(tab.path)?.doc.toString(),
+  });
+  /** Another note in a tab of its own. */
+  const also = async (path: string) => {
+    await editors.load(path);
+    const tab = { path };
+    tabs.push(tab);
+    return uses(tab);
+  };
   const move = (from: string, to: string) => {
     disk.set(to, disk.get(from)!);
     disk.delete(from);
     emit({ kind: "rename", paths: [from, to] });
   };
-  return { vault, editors, tab, type, undoLast, move, text: () => states.get(tab.path)?.doc.toString() };
+  return { vault, editors, move, also, ...uses(tab) };
 }
 
 const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -378,6 +389,66 @@ test.each(orders)("an open note goes the same way however its changes are split 
     expect(Object.fromEntries(disk), what).toEqual({ ...Object.fromEntries(there.map((path) => [path, "one"])), [end]: "one two" });
     expect(undoLast(), what).toBe(true);
     expect(text(), what).toBe("one");
+    disk = new Map();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+});
+
+test.each([["A.md", "D.md"], ["D.md", "A.md"]])("two open notes renamed one over the other, then on, both keep their typing and undo (S1208 TI review r6): %s first", async (one, two) => {
+  for (const split of [false, true]) {
+    const what = split ? "two batches" : "one batch";
+    const first = await opened(one, { "A.md": "same", "D.md": "same" }), second = await first.also(two);
+    const [a, d] = one === "A.md" ? [first, second] : [second, first];
+    const waiting = lateReads();
+    a.type(" from A");
+    d.type(" from D");
+    disk = new Map([["B.md", "same"]]);
+    emit(renamed("D.md", "A.md"));
+    if (split) await settle(100);
+    emit(renamed("A.md", "B.md"));
+    await settle(100);
+    waiting.shift()!();
+    await settle(100);
+    waiting.shift()?.();
+    await settle(3000);
+    // B is what was D. The file that was A is gone, so its text is saved there again.
+    expect([a.tab.path, d.tab.path], what).toEqual(["A.md", "B.md"]);
+    expect(Object.fromEntries(disk), what).toEqual({ "A.md": "same from A", "B.md": "same from D" });
+    expect(a.undoLast(), what).toBe(true);
+    expect([a.text(), d.text()], what).toEqual(["same", "same from D"]);
+    expect(d.undoLast(), what).toBe(true);
+    expect(d.text(), what).toBe("same");
+    a.type("!");
+    d.type("?");
+    await settle(3000);
+    expect(Object.fromEntries(disk), what).toEqual({ "A.md": "same!", "B.md": "same?" });
+    disk = new Map();
+    vi.mocked(api.listFiles).mockImplementation(async () => listed());
+  }
+});
+
+/** Found the same way, with D.md open and edited as well: where each ends, one batch or two. */
+const pairs: [what: string, changes: Change[], there: string[], a: string, d: string][] = [
+  ["one put over the other, and a new file under its old name renamed", [renamed("A.md", "D.md"), { kind: "create", paths: ["A.md"] }, renamed("A.md", "B.md")], ["B.md", "D.md"], "A.md", "D.md"],
+  ["the other put over the first and renamed, and its old name in use again", [renamed("D.md", "A.md"), renamed("A.md", "B.md"), { kind: "create", paths: ["D.md"] }], ["B.md", "D.md"], "A.md", "D.md"],
+];
+test.each(pairs)("of two open notes, neither takes a file that is not its own (S1208 TI review r6): %s", async (_, changes, there, a, d) => {
+  for (let first = changes.length; first > 0; first--) {
+    const what = `${first} in the first batch`;
+    const one = await opened("A.md", { "A.md": "same", "D.md": "same" }), two = await one.also("D.md");
+    const waiting = lateReads();
+    one.type(" from A");
+    two.type(" from D");
+    disk = new Map(there.map((path) => [path, "same"]));
+    for (const { kind, paths } of changes.slice(0, first)) emit({ kind, paths: [...paths] });
+    await settle(100);
+    for (const { kind, paths } of changes.slice(first)) emit({ kind, paths: [...paths] });
+    waiting.shift()!();
+    await settle(100);
+    waiting.shift()?.();
+    await settle(3000);
+    expect([one.tab.path, two.tab.path], what).toEqual([a, d]);
+    expect(Object.fromEntries(disk), what).toEqual({ ...Object.fromEntries(there.map((path) => [path, "same"])), [a]: "same from A", [d]: "same from D" });
     disk = new Map();
     vi.mocked(api.listFiles).mockImplementation(async () => listed());
   }

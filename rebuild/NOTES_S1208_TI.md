@@ -73,7 +73,8 @@ These are the results for bf718846, before review r1. Its section below has the 
 - After a rename outside Grove, links to the note are not updated. Obsidian does not do it either.
 - Until the link index is read, a folder move reads every note in the folder, not only those that link out.
 - Links in a table with `\|`, and code in quotes: left to TH since review r4 (see the findings).
-- **No link is written in properties that Grove can't follow** (longer than 2,000 lines, not YAML, a name given twice, an indented `---` in them, a `?` key): such a note is skipped whole when one of its links there needs a change, also for a simple new name, and named in the notice. That includes `related: [[A]], [[B]]` without quotes, and a note that starts with a `---` line and has another further down.
+- **No link is written in properties that Grove can't follow** (longer than 2,000 lines, not YAML, a name given twice, an indented `---` in them, a `?` key, a block with a digit such as `|2`, a tab before a line's text): such a note is skipped whole when one of its links there needs a change, also for a simple new name, and named in the notice. That includes `related: [[A]], [[B]]` without quotes, and a note that starts with a `---` line and has another further down.
+- **A link that is part of a property's name is never rewritten** (review r6): the note is skipped and named.
 - A link in properties after an earlier `[[` on its line, in a nested list (`[[["[[Plan]]"`), is not followed.
 - A note that leaves its folder and comes back under its old name between two renames of that folder, split over two batches, stays on the old name. Its text is saved there, and no other file is touched.
 - A file that replaces a renamed one is only told apart if the watcher's event for it has come by the time the file list is in.
@@ -274,3 +275,45 @@ The binary from the r1 re-check (no Rust changed since) with this branch's r5 fr
 | The same rename, for a note with an indented `---` in a block | the note is unchanged, and the notice names it |
 
 Whether the changes came in one batch or two there is not known. Only the unit tests are sure to cover both.
+
+## Review r6 fixes
+
+Review: `REVIEW_TI_r6.md` (FAIL on d9798de9).
+
+### What changed
+1. **Two open notes renamed one over the other lost one's text (blocker).** `followChanges` now follows all open notes together, one change at a time. A rename that puts one open note's file on another's name takes that name's file away, where one from a file that is not open still counts as a program's safe save. With `D` to `A` and `A` to `B`, `D` goes to `B`, and `A` stays on its name with its own text and undo and is saved there again. `swap` also never sends two open notes to one name.
+2. **A repair could give a map the same name twice (blocker).** A link in a property's name is not written any more, at the top or deeper. The note is left and reported. This is stricter than needed when the new name is free.
+3. **Malformed properties.** `scan` refuses escapes YAML has not or that are cut short, a name that is empty twice, and names it cannot compare (on another line, or with an escape it does not read).
+4. **More, not in the review:** two scratch checks (below) led to these.
+   - An open note whose file is another's now is remembered as lost while changes that touch its name are still to come. Before, a new file under its name that was renamed next got its typing, when split over two batches.
+   - `scan` follows which list or map each line belongs to, and refuses a line at an indent that fits none. It also refuses empty items (`[,]`), bad or doubled tags and anchors, aliases of nothing, tabs before a line's text, two colons in one item, and text that goes on after a comment.
+
+### Tests
+All through `gheavy`, except the comparisons with Ruby.
+
+| Check | Result |
+|---|---|
+| `tsc` | clean |
+| `vitest`, all | 2476 passed in 158 files |
+| `test-s1208-ti.mjs` | 71 passed |
+| `audit:offline` | passed |
+| 35 nearby browser scripts | passed |
+
+- After the last three rows one condition in `yamlText.ts` changed (a comment in the middle of an item in brackets), with a test for it. `tsc`, all of `vitest` and the comparisons below were run again after that, the browser scripts and the audit were not.
+- **On d9798de9's source** these fail: two open notes renamed one over the other (both load orders: both tabs go to `B.md`), the two other orders with two open notes, the four new kinds of skipped properties (with folder `M`, as in the review), and the two extended tests in `yamlText.test.ts`. Each stops at its first failed check, so the later ones (undo, saved files, the split delivery) mostly ran only here.
+- `test-s1208-ti.mjs` was not changed for r6 and passes on d9798de9 too, so it says nothing about these faults.
+- **Scratch check of orders, not on the branch:** the 1,436 orders and 2,772 splits of r5, with one note open and again with both open and edited. With two, no text or undo buffer was lost and all typing reached the disk. In both runs one split ends otherwise than one batch (see Known gaps). Three open notes, three batches, and lists that show a state in between were not tried.
+- **Scratch check of malformed YAML, not on the branch:** 274,429 different made-up values. `scan` accepts none that Ruby's parser refuses. It refuses 10,255 that Ruby takes, nearly all noise such as `!=`. That says nothing about kinds of YAML the values do not contain.
+- **Scratch check of rewrites, not on the branch:** as in r4, 26,147 compared, all read right. No valid one is refused for folder `M`.
+- **Not run:** the other steps of the full browser suite, `cargo test` (no Rust changed), and any comparison with Obsidian.
+
+### Re-check in the real app
+The binary from the r1 re-check (no Rust changed since) with this branch's r6 frontend, before the one condition above, in the private sway, with real keys and clicks, on a new small vault. d9798de9 was not run there.
+
+| Step | Result |
+|---|---|
+| Type in two open notes of the same text, `mv` `Delta` over `Alpha`, then `Alpha` to `Beta`, type on in both | tabs on `Alpha` and `Beta`, each file with its own typing, before and after |
+| Rename folder `Z` to `0`, with `M/Plan`, a note with `'[[Plan]]'` and `'[[M/Plan]]'` as names, and one with `"bad\q"` | both notes unchanged, and the notice names both |
+| The same rename, for an ordinary note | `related: '[[M/Plan]]'` |
+
+Undo was not tried there, and whether the two renames came in one batch is not known.

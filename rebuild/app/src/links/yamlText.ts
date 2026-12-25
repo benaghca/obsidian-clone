@@ -6,7 +6,8 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 /**
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
- * is not certain where they end, or they hold something not followed here. No link is written there (review r4, r5).
+ * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
+ * same as another. No link is written there (review r4, r5, r6).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -30,34 +31,47 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
-  /** The brackets open here, and the names used in them. */
-  const open: { mark: string; names: Set<string> }[] = [];
-  /** The maps open here that have no brackets, by their indent. */
-  const maps: { indent: number; names: Set<string> }[] = [];
+  /** The brackets open here, the names used in them, where the next one starts on this line (-1: on an earlier line), and whether it has had its colon. */
+  const open: { mark: string; names: Set<string>; name: number; keyed: boolean }[] = [];
+  /** The lists and maps without brackets open here, by their indent. A list may be as deep as the map it is in. */
+  const levels: { indent: number; list: boolean; names: Set<string> }[] = [];
+  const anchors = new Set<string>();
+  /** The tag and anchor given for the value to come. */
+  let given = "";
   const use = (names: Set<string>, written: string) => {
-    const text = written.trim(), quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
+    const text = written.trim().replace(/^(?:[&!]\S*\s+)+/, ""), quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
     const name = quoted ? fromYaml(text.slice(1, -1), quoted) : text;
-    if (name && names.has(name)) sure = false;
+    // No name on this line, one given twice, or one with an escape that is not read here.
+    if (!text || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;
     names.add(name);
   };
   // The indent of what holds: the open `|` block; the plain text that a deeper line goes on with; the value being read; the
   // value that is still to come, on a later line.
-  let block: number | null = null, plain: number | null = null, parent = -1, awaited: number | null = null;
+  let block: number | null = null, body = 0, blank = 0, plain: number | null = null, parent = -1, awaited: number | null = null;
   // `start`: a value may start here, so a quote or a bracket opens one. Later in plain text it is only a character.
   // `closed`: a quote or a bracket just closed. In brackets a value may follow the colon after it directly (`{"a":'b'}`).
   let start = true, closed = false;
   const spans = lines.map((line) => {
     const out: Span[] = [{ from: 0, kind: quote ?? (open.length ? "flow" : "plain") }];
     const mark = (from: number, kind: YamlText) => out.push({ from, kind });
+    /** The name from `from` to the colon at `to` is not written to. */
+    const named = (from: number, to: number) => { mark(from, "unsure"); mark(to, open.length ? "flow" : "plain"); };
+    if (/[\x00-\x08\x0b-\x1f\x7f]|^[ -]*\t/.test(line)) sure = false;
     const indent = line.search(/\S/);
     if (block !== null) {
+      // `body`: the indent of the block's first text, which no line before or after it may break.
+      if (indent < 0) blank = Math.max(blank, line.length);
+      else if (indent > block) {
+        if (!body && blank > indent) sure = false;
+        body ||= indent;
+        if (indent < body) sure = false;
+      }
       if (indent < 0 || indent > block) return [{ from: 0, kind: "free" as const }];
       block = null;
     }
     if (indent < 0) return out;
     const inside = !!quote || open.length > 0, fresh = !inside && (plain === null || indent <= plain);
     if (!inside) {
-      if (line.slice(0, indent).includes("\t")) sure = false;
       if (!fresh && closed && line[indent] !== "#") sure = false; // text after a value that has ended
       start = fresh;
     }
@@ -67,15 +81,29 @@ function scan(lines: readonly string[]): Span[][] | null {
     }
     // `keyed`: no other key may come on this line. `marked`: it has a key or a "-", or goes on with a line that had.
     let entry = indent, keyed = !fresh, marked = !fresh, empty = true;
-    let name = 0; // where the name before a colon in brackets starts
+    /** A list's or a map's next entry at `at`: in one that is open there, or in a new one where a value may be. */
+    const place = (at: number, list: boolean) => {
+      while (levels.length && levels[levels.length - 1].indent > at) levels.pop();
+      let top = levels[levels.length - 1];
+      if (top?.indent === at && top.list && !list) {
+        levels.pop();
+        top = levels[levels.length - 1];
+      }
+      if (top?.indent === at && top.list === list) return top;
+      if (levels.length && !(marked ? top.indent < at : awaited !== null && (at > awaited || (list && at === awaited && top.indent === at)))) sure = false;
+      levels.push((top = { indent: at, list, names: new Set() }));
+      return top;
+    };
     /** Whether what follows a closed quote or bracket may follow it. */
     const ends = (i: number) => (open.length ? /^(?:\s*(?:$|[,\]}:])|\s+#)/ : /^(?:\s*(?:$|:(?:\s|$))|\s+#)/).test(line.slice(i));
     for (let i = quote ? 0 : indent; i < line.length; i++) {
       const c = line[i];
       const last = /^(?:\s|$)/.test(line.slice(i + 1, i + 2));
       if (quote) {
-        if (quote === "double" && c === "\\") i++;
-        else if (c === (quote === "single" ? "'" : '"')) {
+        if (quote === "double" && c === "\\") {
+          if (!ESCAPES.test(line.slice(i))) sure = false;
+          i++;
+        } else if (c === (quote === "single" ? "'" : '"')) {
           if (quote === "single" && line[i + 1] === "'") i++;
           else {
             quote = null;
@@ -90,40 +118,63 @@ function scan(lines: readonly string[]): Span[][] | null {
       if (c === " " || c === "\t") continue;
       if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
         mark(i, "free");
+        if (!start) closed = true; // plain text does not go on after a comment
         break;
       }
       empty = false;
       const after = closed;
       closed = false;
-      if (c === ":" && (last || (open.length && (after || /[,[\]{}]/.test(line[i + 1]))))) {
+      if (open.length && after && !/[,\]}:]/.test(c)) sure = false;
+      if (c === ":" && (last || (open.length && (after || /[,[\]{}?]/.test(line[i + 1]))))) {
+        if (!last && !after) sure = false; // read in more than one way
         start = true;
+        given = "";
         if (open.length) {
-          use(open[open.length - 1].names, line.slice(name, i));
+          const top = open[open.length - 1], { names, name } = top;
+          if (name < 0 || top.keyed) sure = false;
+          else {
+            use(names, line.slice(name, i));
+            named(name, i);
+          }
+          top.keyed = true;
           continue;
         }
         if (keyed) sure = false;
-        while (maps.length && maps[maps.length - 1].indent > entry) maps.pop();
-        if (maps[maps.length - 1]?.indent !== entry) maps.push({ indent: entry, names: new Set() });
-        use(maps[maps.length - 1].names, line.slice(entry, i));
+        use(place(entry, false).names, line.slice(entry, i));
+        named(entry, i);
         keyed = marked = true;
         parent = entry;
-      } else if (start && last && (c === "?" || (c === "-" && (open.length || keyed)))) sure = false;
+      } else if (start && ((c === "?" && (last || open.length)) || (c === ":" && open.length) || (c === "-" && (last ? open.length || keyed || given : open.length && /[,\]}]/.test(line[i + 1]))))) sure = false;
       else if (start && c === "-" && last) {
+        place(i, true);
         marked = true;
         parent = i;
-        while (maps.length && maps[maps.length - 1].indent > i) maps.pop();
         entry = i + 1 + Math.max(line.slice(i + 1).search(/\S/), 0);
-      } else if (start && !open.length && /^[|>][-+\d]*\s*(?:\s#.*)?$/.test(line.slice(i))) {
+      } else if (start && !open.length && /^[|>][-+]?\s*(?:\s#.*)?$/.test(line.slice(i))) {
         block = parent;
+        body = blank = 0;
+        given = "";
         break;
-      } else if (start && (c === "&" || c === "!")) {
-        i += /^[^\s,[\]{}]*/.exec(line.slice(i))![0].length - 1;
-        if (!(open.length ? /^(?:$|[\s,\]}])/ : /^(?:$|\s)/).test(line.slice(i + 1))) sure = false;
-      } else if (start && (c === "'" || c === '"')) mark(i + 1, (quote = c === "'" ? "single" : "double"));
-      else if ((start || open.length) && (c === "[" || c === "{")) {
+      } else if (start && (c === "&" || c === "!" || c === "*")) {
+        const word = /^[^\s,[\]{}]*/.exec(line.slice(i))![0];
+        i += word.length - 1;
+        if (!/^(?:!!?[a-z][\w-]*|!|[&*][\w-]+)$/i.test(word) || given.includes(c) || (c === "*" && given)) sure = false;
+        given += c;
+        if (c === "&") anchors.add(word.slice(1));
+        if (c === "*") {
+          given = "";
+          if (!anchors.has(word.slice(1)) || !ends(i + 1)) sure = false;
+          start = false;
+          closed = true;
+        }
+        if (!/^(?:$|\s)/.test(line.slice(i + 1))) sure = false;
+      } else if (start && (c === "'" || c === '"')) {
+        given = "";
+        mark(i + 1, (quote = c === "'" ? "single" : "double"));
+      } else if ((start || open.length) && (c === "[" || c === "{")) {
         if (!start) sure = false;
-        open.push({ mark: c, names: new Set() });
-        name = i + 1;
+        given = "";
+        open.push({ mark: c, names: new Set(), name: i + 1, keyed: false });
         start = true;
         mark(i + 1, "flow");
       } else if (open.length && (c === "]" || c === "}")) {
@@ -133,11 +184,13 @@ function scan(lines: readonly string[]): Span[][] | null {
         if (!open.length) mark(i + 1, "plain");
         if (!ends(i + 1)) sure = false;
       } else {
-        if (start && (open.length ? /[|>@`%]/ : /[|>@`%,\]}]/).test(c)) sure = false;
+        if (start && (open.length && !given ? /[|>@`%#,]/ : /[|>@`%#,\]}]/).test(c)) sure = false;
+        given = "";
         start = !!open.length && c === ",";
-        if (start) name = i + 1;
+        if (start) Object.assign(open[open.length - 1], { name: i + 1, keyed: false });
       }
     }
+    for (const o of open) if (o.name >= 0) o.name = line.slice(o.name).trim() ? -1 : 0;
     if (fresh && !marked && !empty && (awaited === null || indent <= awaited)) sure = false; // a value of nothing
     const more = quote || open.length || block !== null;
     plain = more || start ? null : parent;
@@ -148,6 +201,8 @@ function scan(lines: readonly string[]): Span[][] | null {
   return sure && !quote && !open.length ? spans : null;
 }
 
+/** What may follow a backslash in double quotes. */
+const ESCAPES = /^\\(?:$|[0abtnvfre\t "/\\N_LP]|x[\da-fA-F]{2}|u(?![dD][89a-fA-F])[\da-fA-F]{4}|U(?!0000[dD][89a-fA-F])(?:000[\da-fA-F]|0010)[\da-fA-F]{4})/;
 /** The escapes in double quotes that are read here. */
 const ESCAPE = /\\(?:(["\\/])|u([\da-f]{4})|x([\da-f]{2}))/gi;
 
