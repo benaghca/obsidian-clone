@@ -112,6 +112,7 @@ in a narrower pane it takes two or three rows, with the style panel below.
   by key. A board or a drawing open in two windows follows on the save alone.
 - **Two pastes of copied files in quick succession** keep their own files, but can land in the note the other way round: a held
   paste stays before what goes in at the same place (TE's `heldRange.ts`).
+- **Both sidebars open in a note's own window of half a screen** leave the note a sliver, as in a main window of that size.
 - **Rich text on a board** is pasted as its plain text.
 - **An open settings window** doesn't show a change made meanwhile in another window until it is opened again.
 - **A file dropped in the middle of a fast drag** lands a few steps behind the pointer, as WebKitGTK tells the page of a drag now
