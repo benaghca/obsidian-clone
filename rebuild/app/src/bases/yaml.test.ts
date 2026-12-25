@@ -261,6 +261,21 @@ it("folds and keeps lines, white space and tabs in a value of several lines as Y
   expect(read("|", "")).toBe("");
 });
 
+// S1208 TD review r15: with only white space on the first line, the comment under it gave the text's column.
+it("a nonbreaking space or a tab alone begins a value of several lines", () => {
+  for (const eol of ["\n", "\r\n"]) for (const space of ["\u00a0", "\t"]) for (const [header, rows, name] of [
+    ["|-", [`      ${space}`], space], [">-", [`      ${space}`], space], ["|", ["", `      ${space}`, ""], `\n${space}\n`], [">", ["", `      ${space}`, ""], `\n${space}\n`], ["|4-", [`      ${space}`], space],
+    ["|-", [`      ${space}`, "      a"], `${space}\na`], [">-", [`      ${space}`, "      a"], space === "\t" ? "\t\na" : "\u00a0 a"],
+  ] as const) {
+    const file = (...own: string[]) => ["views:", "- type: table", ...own, "  order: [file.name]", ""].join(eol), what = JSON.stringify([header, rows]);
+    const source = file(`  name: ${header}`, ...rows, "    # Keep"), view = { type: "table", name, order: ["file.name"] };
+    expect(readYaml(source), what).toEqual({ views: [view] });
+    const renamed = writeView(source, "name", "New");
+    expect(renamed, what).toBe(file("  name: New", ...(rows.at(-1) ? [] : [""]), "    # Keep"));
+    expect(readYaml(renamed), what).toEqual({ views: [{ ...view, name: "New" }] });
+  }
+});
+
 // S1208 TD review r11: a new block was written before the `---` or after the `...`.
 it("a new top-level block stays inside the file's document", () => {
   const groupBy = { property: "note.a", direction: "ASC" }, keep = ["views:", "- type: table", "  name: Keep"];

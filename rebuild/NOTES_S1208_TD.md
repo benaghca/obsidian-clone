@@ -308,3 +308,20 @@ A callout inside a list item is protected though Grove draws it as a plain quote
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2441 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +43/−33 (net +10).
+
+## Review r15 fixes
+
+1. **Fields that flattened text of several lines.** A one-line field drops the line breaks of what it is given, and Configure view compared the field with the name in the file. Leaving the field, also on the way to Layout, saved `Inbox# data` for a name of two lines. In `src/bases/config.ts` the field is now compared with what it showed at first.
+2. **White space alone on the first line of a value.** A nonbreaking space or a tab after the indentation is text and sets the text's column. `scalarLines` in `src/bases/yaml.ts` took such a line for a blank one, so the comment below gave the column and became text. Only a line of spaces alone is blank there now. White space too shallow to be text is still read as blank.
+
+**Fixed along with them, outside the review:** three more fields lost line breaks when they were left, and have the same fix: a column's Display name (`src/bases/menus.ts`), and an advanced filter's expression and a filter's value (`src/bases/filterMenu.ts`). For a filter's value this changed what the filter compared with (`"a\nb"` became `"ab"`).
+
+**Not changed:** typing in one of these fields still saves what it shows, on one line.
+
+**Tests:** in `yaml.test.ts`, U+00A0 and a tab alone, under `|` and `>`, with the column found and given, with blank lines around and with text after, both line ends: the value, the whole renamed file, and the file read again. In the browser, a name of two lines under `|-`, `|4-` and `|` (which ends in a line break): Tab from the name to Layout leaves the whole file, Cards and back to Table change the type alone, and then the rename of r14. The other three fields are entered and left with the whole file compared.
+
+**Old code against the new tests (source of c97dd9d0):** the unit test and 12 browser checks fail. Nine are for the view name, three for each header, and three are for the other fields.
+
+**Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2442 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
+
+**Net change of the fixes:** source without tests, +11/−9 (net +2).

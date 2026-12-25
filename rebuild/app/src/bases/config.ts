@@ -5,7 +5,8 @@ import type { baseModel } from "./model";
 export function configureView(at:HTMLElement, base:ReturnType<typeof baseModel>, write:(key:"name"|"rowHeight"|"type"|"markers",value:string|undefined)=>void, back:()=>void) {
   const button=(label:string,glyph:IconName,action:()=>void)=>h("button",{type:"button","aria-label":label,onclick:action},icon(glyph,14));
   const name=h("input",{type:"text",value:base.name,"aria-label":"View name"});
-  let previous=base.name;const commit=()=>{if(name.value!==previous){previous=name.value;write("name",previous);}};
+  // What the field shows: it has no line breaks, which the name may have.
+  let previous=name.value;const commit=()=>{if(name.value!==previous){previous=name.value;write("name",previous);}};
   name.addEventListener("input",commit);name.addEventListener("blur",commit);
   const layout=h("select",{"aria-label":"Layout"},h("option",{value:"table"},"Table"),h("option",{value:"cards"},"Cards"),h("option",{value:"list"},"List"),h("option",{value:"kanban"},"Kanban"));
   const markers=h("select",{"aria-label":"Markers"},h("option",{value:"bullets"},"Bullets"),h("option",{value:"numbers"},"Numbers"),h("option",{value:"none"},"None"));

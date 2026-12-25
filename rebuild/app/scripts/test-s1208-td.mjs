@@ -591,17 +591,28 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
   check(await wait(async () => await saved('TD/Marked group.base') === groupedWant, 3000), `and so is a first grouping (${JSON.stringify(await saved('TD/Marked group.base'))})`);
   await press('Escape'); await press('Escape');
   // A comment that ends a name of several lines, its text's column found or given: the base opens, and a rename keeps it.
-  for (const [i, header] of ['|-', '|4-'].entries()) {
+  for (const [i, [header, end = '']] of [['|-'], ['|4-'], ['|', '\n']].entries()) {
     const path = `TD/Lines ${i}.base`, rest = '    # Keep this comment\n  order: [file.name]\n';
-    await add({ [path]: `views:\n- type: table\n  name: ${header}\n      Inbox\n      # data\n${rest}` });
+    const source = `views:\n- type: table\n  name: ${header}\n      Inbox\n      # data\n${rest}`;
+    await add({ [path]: source });
     const name = () => run(() => [...document.querySelectorAll('.bases-view-name')].find(e => e.getClientRects().length)?.textContent);
     const opened = async want => { await run(path => ws.open(path), path); return wait(async () => await run(() => ws.active.viewFile) === path && await name() === want && await baseShown('.bases-table'), 3000); };
-    check(await opened('Inbox\n# data'), `a base opens with a comment under a name after ${header} (${JSON.stringify(await name())})`);
+    check(await opened(`Inbox\n# data${end}`), `a base opens with a comment under a name after ${header} (${JSON.stringify(await name())})`);
     await sleep(300);
     await click(await visible('.bases-view-name'));
     await move(await point('.bases-view-option'));
     await click('.bases-view-options');
     await wait(() => run(() => document.activeElement?.getAttribute('aria-label') === 'View name'), 2000);
+    // Leaving the field as it is leaves the name, whose line breaks the field can't show; so does another layout.
+    await press('Tab');
+    const left = await run(() => document.activeElement?.getAttribute('aria-label'));
+    await sleep(700);
+    check(left === 'Layout' && await saved(path) === source, `Tab out of the name field changes nothing (${left}: ${JSON.stringify(await saved(path))})`);
+    await press('ArrowDown');
+    check(await wait(async () => await saved(path) === source.replace('type: table', 'type: cards'), 3000), `a layout changes the layout alone (${JSON.stringify(await saved(path))})`);
+    await press('ArrowUp');
+    check(await wait(async () => await saved(path) === source, 3000), 'and back');
+    await run(() => document.querySelector('.bases-config [aria-label="View name"]').focus());
     await chord('a');
     await send('Input.insertText', { text: 'New' });
     const want = `views:\n- type: table\n  name: New\n${rest}`;
@@ -611,6 +622,29 @@ await withBrowser(async ({ send, run, click, move, point, check, press, chord, o
     const gone = await wait(async () => !(await baseShown('.bases-view')), 2000);
     check(gone && await opened('New') && await saved(path) === want, 'and it opens again under the new name');
   }
+  // The other fields that show such text on one line: a filter's expression and value, and a column's name.
+  const wrapped = 'filters:\n  and:\n    - |-\n      file.name != "x" &&\n        file.name != "y"\n    - \'file.name != "a\\nb"\'\nproperties:\n  file.name:\n    displayName: |-\n      The\n      name\nviews:\n  - type: table\n    name: One\n    order: [file.name]\n';
+  await add({ 'TD/Wrapped.base': wrapped });
+  await run(() => ws.open('TD/Wrapped.base'));
+  await wait(async () => await run(() => ws.active.viewFile) === 'TD/Wrapped.base' && await baseShown('.bases-table'), 3000);
+  await sleep(300);
+  await click(await visible('.bases-toolbar [aria-label="Filter"]'));
+  for (const field of ['Filter expression', 'Filter value']) {
+    const at = `.bases-filter-editor input[aria-label="${field}"]`;
+    await wait(() => baseShown(at), 2000);
+    await click(at);
+    const focused = await run(at => document.activeElement === document.querySelector(at), at);
+    await press('Tab'); await sleep(700);
+    check(focused && await run(at => document.activeElement !== document.querySelector(at), at) && await saved('TD/Wrapped.base') === wrapped, `Tab out of ${field} changes nothing (${JSON.stringify(await saved('TD/Wrapped.base'))})`);
+  }
+  await press('Escape'); await press('Escape');
+  await click(await visible('th[data-property="file.name"]'), 'right');
+  await click(await visible('.menu-item', 'Edit property'));
+  const display = '.bases-edit-property input[aria-label="Display name"]';
+  await wait(() => baseShown(display), 2000);
+  const inField = await run(display => document.activeElement === document.querySelector(display), display);
+  await press('Enter'); await sleep(700);
+  check(inField && await saved('TD/Wrapped.base') === wrapped, `Enter in Display name with nothing typed changes nothing (${JSON.stringify(await saved('TD/Wrapped.base'))})`);
   // A list that doubles 30 times would be a billion items written out: the base opens and says so.
   const huge = "formulas:\n  pairs: \"'x'.repeat(30).split('').reduce(list(acc, acc), 'x')\"\nviews:\n";
   for (const type of ['table', 'cards']) {

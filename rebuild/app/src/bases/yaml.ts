@@ -59,15 +59,15 @@ const spaces = (row: string) => /^ */.exec(row)![0].length;
 /**
  * Which lines from `first` on are the text of the block scalar `open`, for reading and for editing alike: those up to `end`,
  * the blank ones after `last` being its end. Its text begins at column `width`, which the header gives (`|2`) or the first
- * line that isn't blank. A line less deep than that, a comment too, is no longer the scalar's; a `#` as deep is its text.
+ * line that isn't spaces alone. A line less deep than that, a comment too, is no longer the scalar's; a `#` as deep is its text.
  */
 function scalarLines(lines: readonly string[], first: number, open: NonNullable<ReturnType<typeof blockAt>>) {
   const { header, key } = open, given = Number(header[3] ?? header[4] ?? 0);
   let width = given && key + given, end = first, last = first;
   for (; end < lines.length; end++) {
     const row = lines[end].replace(/\r?\n$/, ""), depth = spaces(row);
-    // White space past the text's column is text.
-    if (!row.trim() && !(width && depth >= width && row.length > width)) continue;
+    // White space past the text's column is text, and so is any but a space that would be its first.
+    if (!row.trim() && !(depth >= (width || key + 1) && row.length > (width || depth))) continue;
     if (depth <= key || depth < width) break;
     width ||= depth;
     last = end + 1;

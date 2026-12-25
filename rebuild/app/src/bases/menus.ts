@@ -136,10 +136,10 @@ export function baseMenus(ws: Workspace, file: BaseFile, current: () => Model, t
   /** The column's display name (`properties.<id>.displayName` in the YAML); empty gives back the default. */
   function editProperty(at:{x:number;y:number},key:string) {
     const label=current().label(key);
-    const input=h("input",{type:"text","aria-label":"Display name",placeholder:label,value:label,spellcheck:"false"});
+    const input=h("input",{type:"text","aria-label":"Display name",placeholder:label,value:label,spellcheck:"false"}),shown=input.value;
     let done=false;
     const commit=()=>{
-      const name=input.value.trim();if(done||name===current().label(key))return;done=true;
+      const name=input.value.trim();if(done||input.value===shown||name===current().label(key))return;done=true;
       save((source,b)=>{
         const props={...mapping(b.root.properties)},id=[propertyId(key),key,noteKey(key)].find(k=>Object.hasOwn(props,k))??propertyId(key),config={...mapping(props[id])};
         if(name)config.displayName=name;else delete config.displayName;
