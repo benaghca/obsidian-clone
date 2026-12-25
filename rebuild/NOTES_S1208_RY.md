@@ -2240,3 +2240,23 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - `test-bases-card-links`: a card to scroll to wasn't on the page, a script known to be flaky. Rerun alone it passed 3 of 3 (112 checks each).
 - The review's nit stands: no menu timing check and no two-window desktop test.
 - Screenshots the runs rewrote were restored.
+
+## Integration review int8 fix (Codex, ac3ce360: FAIL)
+
+**Should-fix, a retry could recreate a deleted note.** A failed cell edit tried again (by a close or a vault switch) isn't among the waiting writes a deletion marks. With the note deleted while the retry's read was out, the deletion only forgot the failure. The read's old text was then written with the edit, making the note again; a read that failed instead put the failure back.
+
+**What changed (`bases/cells.ts`):** a deletion marks the failed edits' targets deleted before it forgets them. The retry stops once its read is back, and its failure isn't kept.
+
+**Tests (`cells.test.ts`, 3 new):**
+- The retry is started and held, the note deleted and discarded, then the call ends: the read's old text, the read failing, or the write failing (beyond the review).
+- Each checks that nothing more is written or queued, the note stays gone and no failure is kept. Then a new note at the name takes a cell's edit as usual.
+- On ac3ce360's source all 3 fail: the note made again, and the failure kept again. A mutant that keeps a deleted note's failure fails all 3 too.
+
+**Limits:**
+- The deletion during a retry was driven in unit tests only, with a stand-in backend, not in the browser or the real app.
+- The earlier rounds' limits stand: failed edits in page memory only, and no switch with two real windows.
+
+**Full run:** tsc, `vitest run` (155 files, 2603 tests), `test-s1208-ry.mjs` (75 checks), `audit:offline` and `real-app-date.sh` (133 checks, `/tmp/grove-s1208-ry-app.BOBQnD`) pass.
+- Of the 153 test and posttest commands, four fail, all known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
+- The review's nit stands: no desktop case for Escape in a cell, no menu timing check, no two-window desktop test.
+- Screenshots the runs rewrote were restored.

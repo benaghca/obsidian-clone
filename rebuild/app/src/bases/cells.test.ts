@@ -869,6 +869,43 @@ test("a failed cell edit follows its note's move, and ends when the note is dele
   expect(failedSaves()).toEqual([]);
 });
 
+for (const late of ["the read's text", "the read failing", "the write failing"] as const) {
+  test(`a failed cell edit tried again while its note is deleted, ${late} coming after: nothing is written, the note stays gone and no failure is kept`, async () => {
+    await failedDate("read");
+    vi.mocked(api.readNote).mockClear();
+    vi.mocked(api.writeNote).mockClear();
+    const text = disks[A].get("Pair.md")!, call = late === "the write failing" ? api.writeNote : api.readNote;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked<(...args: never[]) => Promise<unknown>>(call).mockImplementationOnce(async () => {
+      await held;
+      if (late !== "the read's text") throw new Error("Input/output error (os error 5)");
+      return text;
+    });
+    const retry = retryFailedSaves();
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+    const under = (path: string) => path === "Pair.md";
+    pushPathHold(under);
+    disks[A].delete("Pair.md");
+    discardHandoff(A, under);
+    popPathHold(under);
+    expect(failedSaves()).toEqual([]);
+    release();
+    await retry;
+    await flushHandoff();
+    expect(disks[A].has("Pair.md")).toBe(false);
+    expect(api.writeNote).toHaveBeenCalledTimes(late === "the write failing" ? 1 : 0);
+    expect(queuedNote(A, "Pair.md")).toBeUndefined();
+    expect(failedSaves()).toEqual([]);
+    // Nothing is left to try again, and a new note at the name takes a cell's edit as usual.
+    await retryFailedSaves();
+    expect(disks[A].has("Pair.md")).toBe(false);
+    put(A, "Pair.md", PAIR("Body of A."));
+    await commitCell(ws, "Pair.md", "due", "date", "2026-12-15", Promise.resolve(), () => {}, shows("2026-12-02"));
+    expect(disks[A].get("Pair.md")).toBe(FIFTEENTH);
+  });
+}
+
 for (const name of ["note.due", "Note.Due"]) {
   test(`a cell write to the property \`note.due\` of a note with \`${name}\`, with \`due\` beside it and without: that one is changed, never \`due\`, none added`, async () => {
     for (const other of ["due: 2026-12-20\n", ""]) {

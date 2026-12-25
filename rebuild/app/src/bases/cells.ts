@@ -127,7 +127,12 @@ onHandoffRetarget((vault, under, swap) => {
 
 onHandoffDiscard((vault, under) => {
   for (const target of waiting) if (target.vault === vault && under(target.path)) target.deleted = true;
-  for (const edit of [...failed.keys()]) if (edit.target.vault === vault && under(edit.target.path)) forgetCell(edit);
+  for (const edit of [...failed.keys()]) {
+    if (edit.target.vault !== vault || !under(edit.target.path)) continue;
+    // One being tried again isn't in `waiting`: its write must not make the note again (S1208 RY int8).
+    edit.target.deleted = true;
+    forgetCell(edit);
+  }
   for (const [at, mine] of [...own]) if (mine.vault === vault && under(mine.path)) own.delete(at);
 });
 
