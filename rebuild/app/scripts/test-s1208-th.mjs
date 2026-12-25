@@ -315,13 +315,16 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   await press('Escape');
   // The embed inside a callout: the editor's own place for it is the callout's start, ahead of its ">".
   const OTHER = '| a | b | c |\n| --- | --- | --- |\n| one | two\n';
-  await open('TH/Middle.md', '![[Other table]]\n', 300);
-  await open('TH/Boxed table.md', `> [!tip] Theirs\n${OTHER.replace(/^(?=.)/gm, '> ')}`, 300);
-  for (const [how, embed, host] of [
-    ['a callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> ![[Other table]]\n'],
-    ['a nested callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> Words\n>\n> > [!tip] Inner\n> > ![[Other table]]\n'],
-    ['an embed of its own in a callout', '![[Middle]]', 'Above\n\n> [!note] Keep\n> ![[Middle]]\n'],
-    ["a callout of the other file, that embedded in one here", '![[Boxed table]]', 'Above\n\n> [!note] Keep\n> ![[Boxed table]]\n'],
+  // The files between this note and the drawn table, each as it was after a paste.
+  const FILES = { 'Other table': OTHER, Middle: '![[Other table]]\n', 'Boxed table': `> [!tip] Theirs\n${OTHER.replace(/^(?=.)/gm, '> ')}` };
+  const changed = async (names) => { const bad = []; for (const name of names) if (await run(async (path) => (await import('/src/api.ts')).api.readNote(path), `TH/${name}.md`) !== FILES[name]) bad.push(name); return bad; };
+  await open('TH/Middle.md', FILES.Middle, 300);
+  await open('TH/Boxed table.md', FILES['Boxed table'], 300);
+  for (const [how, embed, host, files] of [
+    ['a callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> ![[Other table]]\n', ['Other table']],
+    ['a nested callout', '![[Other table]]', 'Above\n\n> [!note] Keep\n> Words\n>\n> > [!tip] Inner\n> > ![[Other table]]\n', ['Other table']],
+    ['an embed of its own in a callout', '![[Middle]]', 'Above\n\n> [!note] Keep\n> ![[Middle]]\n', ['Middle', 'Other table']],
+    ["a callout of the other file, that embedded in one here", '![[Boxed table]]', 'Above\n\n> [!note] Keep\n> ![[Boxed table]]\n', ['Boxed table']],
   ]) {
     await open(`TH/Embed in ${how}.md`, host, 900);
     await click(await at('Above', 2));
@@ -333,8 +336,8 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     check(seen.menu && !seen.thrown?.length && now.doc === host && now.from === host.indexOf(embed) && now.to === now.from, `a right-click in a table embedded in ${how} opens the menu, its place at the embed (${JSON.stringify([seen, now.from, now.to, host.indexOf(embed)])})`);
     await choose('Paste as plain text');
     await sleep(200);
-    const file = await run(async () => (await import('/src/api.ts')).api.readNote('TH/Other table.md'));
-    check(await doc() === host.replace(embed, `ZZ${embed}`) && file === OTHER, `Paste goes right before the embed in ${how}, that file as it was (${JSON.stringify([await doc(), file])})`);
+    const bad = await changed(files);
+    check(await doc() === host.replace(embed, `ZZ${embed}`) && !bad.length, `Paste goes right before the embed in ${how}, ${files.join(' and ')} as before (${JSON.stringify([await doc(), bad])})`);
     await chord('z');
     await sleep(200);
     check(await doc() === host, `and one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
@@ -344,6 +347,45 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     await sleep(150);
     now = await editor();
     check(now.doc === host && now.from === host.indexOf(embed) && now.to === now.from, `a left click there goes to the embed too (${JSON.stringify([now.from, now.to, host.indexOf(embed)])})`);
+  }
+  // Beside the cells: the strip under the table is the widget's, and no cell is pressed there.
+  const strip = () => run(() => {
+    const w = document.querySelector('.cm-table-widget'), last = [...w.querySelectorAll('tr')].at(-1).cells[0].getBoundingClientRect();
+    const p = { x: last.x + last.width / 2, y: last.bottom + 8 };
+    return { ...p, widget: document.elementFromPoint(p.x, p.y) === w };
+  });
+  const QUOTE = `Above\n\n> [!note] Keep\n${OTHER.replace(/^(?=.)/gm, '> ')}\nBelow\n`;
+  for (const [how, host, want, files] of [
+    ['a table embedded in a callout', 'Above\n\n> [!note] Keep\n> ![[Other table]]\n', '> ‸![[Other table]]', ['Other table']],
+    ["a callout's own table", QUOTE, '> | ‸a | b | c |', []],
+  ]) {
+    const plain = want.replace('‸', ''), caret = host.indexOf(plain) + want.indexOf('‸');
+    await open(`TH/Beside ${files.length ? 'embedded' : 'own'}.md`, host, 900);
+    await click(await at('Above', 2));
+    await run(() => { window.__thrown = []; });
+    const beside = await strip();
+    await click(beside, 'right');
+    await sleep(150);
+    now = await editor();
+    const seen = await run(() => ({ menu: !!document.querySelector('.menu .menu-item'), thrown: window.__thrown }));
+    check(beside.widget && seen.menu && !seen.thrown?.length && now.doc === host && now.from === caret && now.to === now.from, `a right-click beside the cells of ${how} opens the menu, its place in ${JSON.stringify(want)} (${JSON.stringify([beside.widget, seen, now.from, now.to, caret])})`);
+    await choose('Paste as plain text');
+    await sleep(200);
+    const bad = await changed(files);
+    check(await doc() === host.replace(plain, want.replace('‸', 'ZZ')) && !bad.length, `and Paste goes there, the callout whole (${JSON.stringify([await doc(), bad])})`);
+    await chord('z');
+    await sleep(200);
+    check(await doc() === host, `and one Ctrl+Z takes it back (${JSON.stringify(await doc())})`);
+    // "Edit this block" on it (an embed's table shows none): what is typed next stays in the callout too.
+    if (files.length) continue;
+    await click(await at('Above', 2));
+    await sleep(500);
+    await move(await cellPoint(1, 0));
+    await sleep(200);
+    await click(await point('.cm-table-widget > .embed-actions'));
+    await sleep(200);
+    now = await editor();
+    check(now.doc === host && now.from === now.to && now.doc.slice(now.doc.lastIndexOf('\n', now.from - 1) + 1, now.from) === '> ' && now.from === host.indexOf(plain) + 2, `"Edit this block" on ${how} puts the caret after the quote's prefix (${JSON.stringify([now.from, now.to, host.indexOf(plain) + 2])})`);
   }
   await open('TH/Short column.md', 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two\n| x | y | z |\n', 400);
   await click(await run(() => { const r = document.querySelectorAll('.cm-table-widget tr')[1].lastElementChild.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }), 'right');

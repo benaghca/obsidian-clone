@@ -677,7 +677,7 @@ export class TableWidget extends BlockWidget {
       e.preventDefault();
       e.stopPropagation();
       if ((e.target as Element).closest(".embed-actions")) {
-        const anchor = start();
+        const anchor = hostPos(view, dom);
         view.dispatch({ selection: { anchor }, effects: editTableSource.of(anchor), scrollIntoView: true });
         view.focus();
         return;
@@ -721,15 +721,18 @@ export class TableWidget extends BlockWidget {
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const td = (e.target as Element).closest<HTMLTableCellElement>("[data-offset]");
+      const pressedCell = (e.target as Element).closest<HTMLTableCellElement>("[data-offset]");
+      const own = direct();
+      // Beside the cells (the strip around the table) it is the first one, as for a left click: the callout's start, the
+      // editor's place for what is drawn in it, is ahead of its ">" (review r8).
+      const td = pressedCell ?? (own ? null : table.rows[0].cells[0]);
       const row = td ? (td.parentElement as HTMLTableRowElement).rowIndex : 0;
       // Whose text the table is comes first: an embed's offsets can be past this note's end (review r6). In a callout the
       // row is found in the quoted lines: the table's own offsets ended in the title (review r5). Another file's table is
       // not text to edit here: the embed is.
-      const own = !td || direct();
       const quoted = own ? null : quotedRow(row);
       const base = own ? start() : quoted ? quoted.from - quoted.offset : null;
-      let pos = td && base !== null ? base + cellOffset(td) : td ? hostPos(view, dom) : start();
+      let pos = td && base !== null ? base + cellOffset(td) : hostPos(view, dom);
       let at = { x: e.clientX, y: e.clientY };
       // The Menu key and Shift+F10 come with no press; WebKitGTK gives them the right button all the same.
       const keyboard = !pressed;
@@ -738,7 +741,7 @@ export class TableWidget extends BlockWidget {
         // As in the note's own text: the caret goes where the press was, unless that is in the selection, which
         // stays, for Cut and Copy (S1208 TH: the press put the caret at the cell's start).
         const hit = inner && td === active ? inner.posAtCoords(at) : null;
-        const drawn = keyboard ? null : textPosAt(view, at.x, at.y);
+        const drawn = keyboard || !pressedCell ? null : textPosAt(view, at.x, at.y);
         if (!inner || td !== active) {
           // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
           // when the menu is on screen, or something in the menu needs it (review r2).
