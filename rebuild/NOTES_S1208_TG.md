@@ -463,3 +463,29 @@ All through gheavy.
 
 ## Net change with int4
 App source without tests, against 5c51d8c9: +43 −43 over 2 files.
+
+# Integration review int5 fixes (`FIX_TG_int5.md`, `REVIEW_TG_int5.md`)
+
+Both findings held up and are fixed. No Rust file changed.
+
+- **An id in a property.** A link looked for a `^id` in the whole note, an embed in the text below the properties, so `description: See ^abc` took the link. Both now look in the text only,
+  code fences counted from its start (`bodyStart` in `editor/headings.ts`); the link's place is still one in the whole note.
+- **An id alone on its line, indented.** `findBlock` now returns the whole block: its lines, the line with the id, and whether the id stands alone. A link and an embed take it from there, and neither searches by itself.
+  So the limit int4 left is gone too: for a paragraph right below a `## ` line, with its id alone further down, the link goes to the paragraph, as the embed shows it.
+- **Found on the way: a property that opens a code fence, a `$$` or a `<!--`** and doesn't close it. The parser takes the properties for markdown, so the text below was part of that, and since int1 a link found none of its
+  headings; on main it did. The text is now read by itself when something that began in the properties runs on into it (`headingsIn`). The Outline and Live Preview still read such a note as the parser does, as on main.
+- **What changes for a link:** an id that is only in a property, or alone below the properties with nothing above it but blank lines, leads nowhere. It went into the properties; the embed never found it.
+- **Still different on purpose:** for an id at the end of a line in a paragraph of several, the link goes to that line and the embed shows the paragraph.
+
+## Tests of int5
+All through gheavy.
+- **Unit tests:** `headings.test.ts` has 14 whole notes, each with the line of the link (`headingPos`) and the line the embed starts at (`embedPart`), which have to be the same: ids in properties with the block's inline, alone and
+  on the first line, properties that hold a fence, a formula or HTML, ids alone and indented. One more for bookmarks below such properties. **On 399d9aae's source** 13 of the 15 fail; the formula and the indented id on the first line are guards.
+- **`test-s1208-tg`, part 13**, 4 more checks: the note of int4 with `description: See ^abc`, inline and alone. On 399d9aae's source both links fail (line 4, not 11); the embeds are guards.
+- `tsc`: pass. `vitest`: 2550 of 2550. `test-s1208-tg`: 120 checks pass. `test-s1208-tf`: 103. `audit:offline`: pass.
+- Also run, the list of int3, with the same counts: `test-s1208-te`, `test-links-embeds-edge` and `-browser`, `test-link-subpaths`, `test-link-display`, `test-nested-hover`, `test-canvas-hover`, `-cards`, `-drops` and `-lazy`,
+  `test-reading`, `test-reading-blocks`, `test-s1208-sl`, `-sr`, `-sw` and `-sz`, `test-r27c`, `test-startup-chunk`: pass.
+- **Not run:** the rest of the `npm test` list, the real app, and `cargo test`, as no Rust file changed.
+
+## Net change with int5
+App source without tests, against 399d9aae: +64 −58 over 2 files.

@@ -19,7 +19,7 @@
 // another view; and the Bookmarks view, a bookmarked search and "Bookmark current search" with TF's saved sidebar.
 // After integration review int1: "Bookmark heading under cursor" and a click on what it made end at the same heading.
 // After int2: headings alike but for a #, those that begin with a ^, and links, embeds and block ids beside them.
-// After int3: a heading on the first line that reads as a block id, and the block that has it, in another case too (int4).
+// After int3: a heading on the first line that reads as a block id, and the block that has it, in another case too (int4), or beside a property that holds it (int5).
 import { readFile } from 'node:fs/promises';
 import { withBrowser, sleep } from './browser.mjs';
 
@@ -596,8 +596,9 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
       check(await run(() => JSON.stringify(settings.bookmarks)) === kept && said.includes(`“${label}” was not bookmarked`), `${what} is not bookmarked, and that is said (${JSON.stringify([(await rows()).at(-1), said])})`);
     }
     // And the block of that id is still reached past the heading.
-    const under = '^abc\n---\n\nHERE\n\n## abc\n\nReal block.';
-    for (const [name, text, line] of [['Head first', null, 8], ['Head case', `${under} ^AbC\n`, 8], ['Head case alone', `${under}\n\n^AbC\n`, 8]]) {
+    const property = '---\ndescription: See ^abc\n---\n', under = '^abc\n---\n\nHERE\n\n## abc\n\nReal block.';
+    for (const [name, text, line] of [['Head first', null, 8], ['Head case', `${under} ^AbC\n`, 8], ['Head case alone', `${under}\n\n^AbC\n`, 8],
+      ['Head property', `${property}${under} ^AbC\n`, 11], ['Head property alone', `${property}${under}\n\n^AbC\n`, 11]]) {
       if (text) await note(`TG/${name}.md`, text);
       await run((target) => ws.openLink(target), `${name}#^abc`); await sleep(300);
       check(await lineAt() === `TG/${name}.md ${line}`, `[[${name}#^abc]] goes to the block, not the heading (${await lineAt()})`);

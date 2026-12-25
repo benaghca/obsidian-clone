@@ -1,5 +1,6 @@
 import { EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
+import { embedPart } from "./embeds";
 import { frontmatterField } from "./frontmatter";
 import { isBlockTarget, headingLabel, headingPos, headingsIn, headingTarget, targetOf } from "./headings";
 import { markdownSyntax } from "./syntax";
@@ -119,4 +120,31 @@ test("the id at the end of a heading is its own, and one on the first line is an
 test("of ids alike but for their case, the one written as the target is meant", () => {
   const state = stateOf("One. ^ABC\n\nTwo. ^abc\n\nThree.\n\n^Abc\n");
   expect(["^ABC", "^abc", "^Abc", "^aBC"].map((id) => state.doc.lineAt(headingPos(state, id)!).number)).toEqual([1, 3, 5, 1]);
+});
+
+const PROPERTY = "---\ndescription: See ^abc\n---\n", COLLISION = "^abc\n---\n\nHERE\n\n## abc\n\nReal block.";
+test.each([
+  ["an id in a property", `${PROPERTY}${COLLISION} ^AbC\n`, "^abc", 11],
+  ["an id in a property, the block's alone", `${PROPERTY}${COLLISION}\n\n^AbC\n`, "^abc", 11],
+  ["an id alone in a property", "---\nnote: |\n  ^abc\n---\nReal block. ^abc\n", "^abc", 5],
+  ["an id in a property only", `${PROPERTY}\nText.\n`, "^abc", null],
+  ["an id alone on the first line below the properties", "---\na: b\n---\n^abc\n\nText.\n", "^abc", 4],
+  ["an id alone below the properties and a blank line", "---\na: b\n---\n\n^abc\n", "^abc", null],
+  ["properties and no text", "---\na: ^abc\n---", "^abc", null],
+  ["a code fence in a property, a block", "---\nnote: |\n  ```\n---\n# Head\n\nReal block. ^abc\n", "^abc", 7],
+  ["a code fence in a property, a heading", "---\nnote: |\n  ```\n---\n# Head\n\nReal block. ^abc\n", "Head", 5],
+  ["a formula in a property, a heading", "---\nnote: |\n  $$\n---\n\nText.\n\nHead\n---\n", "Head", 8],
+  ["HTML in a property, a heading that reads as an id", "---\nnote: |\n  <!-- x\n---\n^abc\n---\n\nReal block. ^abc\n", "^abc", 8],
+  ["an id alone and indented", "Real block.\n\n  ^AbC\n", "^abc", 1],
+  ["an id alone and indented on the first line", "  ^abc\n\nText.\n", "^abc", 1],
+  ["an id alone, its block right below a heading", "## Title\nReal block.\n\n^abc\n", "^abc", 2],
+] as [string, string, string, number | null][])("a link goes to the line where its embed starts: %s", (_, text, target, line) => {
+  const state = stateOf(text), pos = headingPos(state, target), part = embedPart(text, target);
+  expect([pos === null ? null : state.doc.lineAt(pos).number, part && part.line + 1]).toEqual([line, line]);
+  if (text.includes("Real block.") && target === "^abc") expect(part!.text).toBe("Real block.");
+});
+
+test("a heading below properties that hold a code fence is bookmarked like any other", () => {
+  const state = stateOf("---\nnote: |\n  ```\n---\n# Head\n\n## ^abc\n\nText. ^abc\n");
+  expect(headingsIn(state).map((h) => [state.doc.lineAt(h.from).number, targetOf(state, h)])).toEqual([[5, "Head"], [7, "abc"]]);
 });

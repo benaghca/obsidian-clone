@@ -1,7 +1,7 @@
 // Find a heading by its visible text, for links that carry #heading, or a
 // block by its id, for links that carry #^id.
 
-import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language";
 import type { EditorState, Text } from "@codemirror/state";
 import type { Tree } from "@lezer/common";
 import { frontmatterField } from "./frontmatter";
@@ -30,18 +30,30 @@ export interface NoteHeading {
   last: number;
 }
 
-/** The headings links reach: `#` lines and underlined ones; not a line of code, nor the properties (the lines before `body`), whose closing --- is an underline to the parser. */
-export const noteHeadings = (tree: Tree, doc: Text, body = 0): NoteHeading[] =>
-  headingsFromTree(tree, doc).filter((h) => h.from >= body)
+/** The headings links reach: `#` lines and underlined ones, not a line of code. */
+export const noteHeadings = (tree: Tree, doc: Text): NoteHeading[] =>
+  headingsFromTree(tree, doc)
     .map(({ source, underlined, level, from, last }) => ({ label: underlined ? withoutId(source) : headingLabel(source), level, from: doc.lineAt(from).from, last: doc.lineAt(last).from }));
 
 /** Whether a "^id" found in the line that starts at `from` is a heading's own text: all there is of it, or not at its end. "Title ^id" has an id, "^id" underlined is a title. */
 export const isHeadingText = (headings: readonly NoteHeading[], from: number, id: string) =>
   headings.some((h) => from >= h.from && (from < h.last || (from === h.last && h.label.toLowerCase() === id.toLowerCase())));
 
-/** Those of a note in an editor, down to `to`. */
-export const headingsIn = (state: EditorState, to = state.doc.length) =>
-  noteHeadings(ensureSyntaxTree(state, to, 1000) ?? syntaxTree(state), state.doc, state.field(frontmatterField, false)?.end);
+/** Where a note's text starts, after its properties: those hold no heading and no block. */
+function bodyStart(state: EditorState): number {
+  const fm = state.field(frontmatterField, false);
+  return fm ? Math.min(fm.end + 1, state.doc.length) : 0;
+}
+
+/** The headings of a note in an editor, down to `to`. */
+export function headingsIn(state: EditorState, to = state.doc.length): NoteHeading[] {
+  const { doc } = state, tree = ensureSyntaxTree(state, to, 1000) ?? syntaxTree(state), body = bodyStart(state);
+  const first = tree.topNode.childAfter(body);
+  if (!first || first.from >= body) return noteHeadings(tree, doc).filter((h) => h.from >= body);
+  // The parser takes the properties for markdown, and a fence, formula or HTML in one has run on into the text: that is read by itself, as embeds do.
+  const text = doc.slice(body);
+  return noteHeadings(state.facet(language)!.parser.parse(text.toString()), text).map((h) => ({ ...h, from: h.from + body, last: h.last + body }));
+}
 
 /**
  * The heading a #target means: jumps, embeds and bookmarks all ask here. The first with that text, in any case; "A#B"
@@ -70,13 +82,12 @@ export function targetOf(state: EditorState, { label, from }: NoteHeading): stri
 /**
  * Start of the line a link's "#..." names: a heading's (`findHeading`), or for
  * "^id" that of the block carrying an inline or standalone ID
- * (`findBlock`), or of the heading that reads so when none does. A standalone id on line 1 resolves
- * there; blank lines above an id are skipped, and with no block above it
- * the id does not resolve.
+ * (`findBlock`), or of the heading that reads so when none does. In a
+ * paragraph of several lines, an inline ID's own line.
  */
 export function headingPos(state: EditorState, target: string): number | null {
   const headings = headingsIn(state), id = looseBlock(target);
-  const heading = () => findHeading(headings, target)?.from ?? null, block = () => (id ? blockPos(state.doc, id, headings) : null);
+  const heading = () => findHeading(headings, target)?.from ?? null, block = () => (id ? blockPos(state, id, headings) : null);
   return isBlockTarget(target) ? block() ?? heading() : heading() ?? block();
 }
 
@@ -105,34 +116,48 @@ export function codeFenceMask(lines: readonly string[]): { inside: boolean[]; st
   return { inside, start };
 }
 
+/** A block that has an id: its lines, `first` to `last`, and the one with the id, `at`, which stands `alone` below the block or ends one of its lines. All from 0. */
+export interface NoteBlock {
+  first: number;
+  last: number;
+  at: number;
+  alone: boolean;
+}
+
 /**
- * The line (from 0) that carries a block's "^id", at its end or alone: jumps and embeds both ask here. The first in any
- * case, unless one has it as it is written. An id in a code fence is none, nor is a heading's own text.
+ * The block a "^id" names in the `lines` of a note's text, its properties left out: jumps and embeds both ask here. The
+ * first with it in any case, unless one has it as it is written. An id in a code fence is none, nor is a heading's own
+ * text (`headings` count from `base`, where the lines start). One that stands alone names the block above it, blank
+ * lines skipped, a code fence as a whole; on the first line it is an empty block, and below nothing but blank lines none.
  */
-export function findBlock(lines: readonly string[], headings: readonly NoteHeading[], id: string): { at: number; fenced: ReturnType<typeof codeFenceMask> } | null {
+export function findBlock(lines: readonly string[], headings: readonly NoteHeading[], id: string, base = 0): NoteBlock | null {
   const fenced = codeFenceMask(lines), want = id.toLowerCase();
-  let first = -1;
-  for (let i = 0, from = 0; i < lines.length; from += lines[i].length + 1, i++) {
+  let at = -1;
+  for (let i = 0, from = base; i < lines.length; from += lines[i].length + 1, i++) {
     const text = lines[i].trimEnd(), own = text.slice(-id.length), before = text.slice(0, -id.length);
     if (own.toLowerCase() !== want || (before.trim() && !before.endsWith(" ")) || fenced.inside[i] || isHeadingText(headings, from, id)) continue;
-    if (own === id) return { at: i, fenced };
-    if (first < 0) first = i;
+    if (at < 0 || own === id) at = i;
+    if (own === id) break;
   }
-  return first < 0 ? null : { at: first, fenced };
+  if (at < 0) return null;
+  const inPara = (i: number) => !fenced.inside[i] && !!lines[i]?.trim() && !/^#{1,6}\s/.test(lines[i]);
+  const alone = lines[at].trim().length === id.length;
+  let first = at, last = at;
+  if (alone) {
+    if (!at) return { first: 0, last: -1, at, alone };
+    do last--; while (last >= 0 && !lines[last].trim());
+    if (last < 0) return null;
+    // The opener recorded while scanning, so a longer closer or a content
+    // line that merely starts with the marker does not move the block.
+    first = fenced.inside[last] ? fenced.start[last] : last;
+  }
+  if (!fenced.inside[last]) while (inPara(first - 1)) first--;
+  if (!alone) while (inPara(last + 1)) last++;
+  return { first, last, at, alone };
 }
 
 /** Offset of the block named by "^id". */
-function blockPos(doc: Text, id: string, headings: readonly NoteHeading[]): number | null {
-  const lines = [...doc.iterLines()], found = findBlock(lines, headings, id);
-  if (!found) return null;
-  const { at, fenced } = found, start = (line: number) => doc.line(line + 1).from;
-  if (lines[at].trimEnd().slice(0, -id.length).endsWith(" ")) return start(at);
-  let top = at - 1;
-  while (top >= 0 && !lines[top].trim()) top--;
-  if (top < 0) return at === 0 ? 0 : null;
-  // The opener recorded while scanning, so a longer closer or a content
-  // line that merely starts with the marker does not move the block.
-  if (fenced.inside[top]) top = fenced.start[top];
-  else while (top > 0 && lines[top - 1].trim() && !fenced.inside[top - 1]) top--;
-  return start(top);
+function blockPos(state: EditorState, id: string, headings: readonly NoteHeading[]): number | null {
+  const base = bodyStart(state), top = state.doc.lineAt(base).number, block = findBlock([...state.doc.iterLines(top)], headings, id, base);
+  return block && state.doc.line(top + (block.alone ? block.first : block.at)).from;
 }

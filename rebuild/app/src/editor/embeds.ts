@@ -63,12 +63,9 @@ export interface NotePart {
 
 /**
  * The part of a note an embed's #subpath shows: a heading's section (to the
- * next heading of its level or above), or for "^id" that block. An inline id
- * is the paragraph ending in " ^id", without the id. A standalone id is the
- * block above it; blank lines in between are skipped, and a code fence is
- * the whole fence. `findBlock` tells what is an id. A standalone one on
- * the first line is an empty block at line 0. Null if there is no such
- * heading or block.
+ * next heading of its level or above), or for "^id" that block without the
+ * id (`findBlock`). Null if there is no such heading or block. `text` is the
+ * note's without its properties.
  */
 export function embedSection(text: string, sub: string): NotePart | null {
   const lines = text.split("\n"), doc = Text.of(lines), headings = headingsOf(text, doc);
@@ -93,26 +90,10 @@ function headingPart(lines: string[], doc: Text, headings: NoteHeading[], sub: s
 }
 
 function blockPart(lines: string[], headings: NoteHeading[], id: string | undefined): NotePart | null {
-  const found = id && findBlock(lines, headings, id);
-  if (!found) return null;
-  const { at, fenced } = found;
-  const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
-  let a = at;
-  let b = at;
-  if (lines[at].trim().length === id.length) {
-    b--;
-    while (b >= 0 && !lines[b].trim()) b--;
-    // Line 1 has no block above it, but the id is still there.
-    if (b < 0) return at === 0 ? { text: "", line: 0 } : null;
-    a = b;
-    if (fenced.inside[a]) a = fenced.start[a];
-    else while (a > 0 && inPara(a - 1)) a--;
-  } else {
-    while (a > 0 && inPara(a - 1)) a--;
-    while (b + 1 < lines.length && inPara(b + 1)) b++;
-    lines[at] = lines[at].trimEnd().slice(0, -id.length - 1);
-  }
-  return { text: lines.slice(a, b + 1).join("\n"), line: a };
+  const block = id ? findBlock(lines, headings, id) : null;
+  if (!block) return null;
+  if (!block.alone) lines[block.at] = lines[block.at].trimEnd().slice(0, -id!.length - 1);
+  return { text: lines.slice(block.first, block.last + 1).join("\n"), line: block.first };
 }
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */
