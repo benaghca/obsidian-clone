@@ -114,6 +114,55 @@
         "#Idea"
       ]
     },
+    "compare": {
+      "Two.md": [
+        "---",
+        "priority: 2",
+        "due: 2027-01-01",
+        "---",
+        "body >2"
+      ],
+      "Ten.md": [
+        "---",
+        "priority: 10",
+        "due: 2027-01-01T09:30",
+        "---",
+        "body"
+      ],
+      "Half.md": [
+        "---",
+        "priority: -0.5",
+        "---",
+        "body"
+      ],
+      "Word.md": [
+        "---",
+        "priority: high",
+        "due: soon",
+        "---",
+        "body"
+      ],
+      "Scores.md": [
+        "---",
+        "priority: [1, 7]",
+        "---",
+        "body"
+      ]
+    },
+    "literal": {
+      "Text.md": [
+        "---",
+        "status: \">2\"",
+        "---",
+        "body"
+      ],
+      "Three.md": [
+        "---",
+        "status: 3",
+        "---",
+        "body"
+      ]
+    },
     "props": {
       "Empty.md": [
         "---",
@@ -1136,6 +1185,227 @@
         }
       },
       "note": "readProperties keeps the # on the value. tag: search strips it; [tags:#a] does not."
+    },
+    {
+      "name": "a quoted comparison is text",
+      "vault": "literal",
+      "input": "[status:\">2\"]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "Quotes ask for the text itself."
+    },
+    {
+      "name": "the same without quotes compares",
+      "vault": "literal",
+      "input": "[status:>2]",
+      "expected": {
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "\">2\" is a string, not a number over 2."
+    },
+    {
+      "name": "either, quoted or compared",
+      "vault": "literal",
+      "input": "[status:(\">2\" OR >2)]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        },
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "not a quoted comparison",
+      "vault": "literal",
+      "input": "[status:-\">2\"]",
+      "expected": {
+        "Three.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "a quoted comparison with its own case",
+      "vault": "literal",
+      "input": "[status:match-case:\">2\"]",
+      "expected": {
+        "Text.md": {
+          "count": 1,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "a number over a limit",
+      "vault": "compare",
+      "input": "[priority:>2]",
+      "expected": {
+        "Scores.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Ten.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "As Obsidian 1.14.4: a number, not text (10 is over 2), and the limit itself is left out. The body's >2 is not looked at."
+    },
+    {
+      "name": "a number under a limit",
+      "vault": "compare",
+      "input": "[priority:<2]",
+      "expected": {
+        "Half.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Scores.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "a limit and itself",
+      "vault": "compare",
+      "input": "[priority:>=2]",
+      "expected": {
+        "Scores.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Ten.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Two.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      },
+      "note": "Grove's own: Obsidian finds nothing for >=."
+    },
+    {
+      "name": "a date after a day",
+      "vault": "compare",
+      "input": "[due:>2027-01-01]",
+      "expected": {
+        "Ten.md": {
+          "count": 0,
+          "lines": [
+            3
+          ]
+        }
+      },
+      "note": "A time that day is after the day alone."
+    },
+    {
+      "name": "a date up to a day",
+      "vault": "compare",
+      "input": "[due:<=2027-01-01]",
+      "expected": {
+        "Two.md": {
+          "count": 0,
+          "lines": [
+            3
+          ]
+        }
+      }
+    },
+    {
+      "name": "a range",
+      "vault": "compare",
+      "input": "[priority:>1 <8]",
+      "expected": {
+        "Scores.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Two.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "not over a limit",
+      "vault": "compare",
+      "input": "[priority:-(>2)]",
+      "expected": {
+        "Half.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Scores.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Two.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        },
+        "Word.md": {
+          "count": 0,
+          "lines": [
+            2
+          ]
+        }
+      }
+    },
+    {
+      "name": "a comparison with a word is text",
+      "vault": "compare",
+      "input": "[priority:>high]",
+      "expected": {}
     },
     {
       "name": "a number is its text",

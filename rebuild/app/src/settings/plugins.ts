@@ -21,7 +21,7 @@ export const PLUGINS: CorePlugin[] = [
   {
     id: "bookmarks",
     name: "Bookmarks",
-    desc: "Save shortcuts to notes and folders. Turning it off removes the Bookmarks tab, its commands and every Bookmark item in menus.",
+    desc: "Save shortcuts to notes, headings, folders and searches, in groups. Turning it off removes the Bookmarks tab, its commands and every Bookmark item in menus.",
   },
   {
     id: "command-palette",

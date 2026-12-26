@@ -33,8 +33,11 @@ export type Field = "any" | "content" | "file" | "path" | "tag";
 export type Query =
   | { op: "and" | "or"; parts: Query[] }
   | { op: "not"; part: Query }
-  /** A word or phrase, folded unless `sensitive`, looked for in `field`. */
-  | { op: "term"; text: string; field: Field; sensitive?: boolean }
+  /**
+   * A word or phrase, folded unless `sensitive`, looked for in `field`. `quoted` is stored only where it tells
+   * text from a comparison: `[status:">2"]` looks for the text, `[status:>2]` compares.
+   */
+  | { op: "term"; text: string; field: Field; sensitive?: boolean; quoted?: boolean }
   /** Every part of `part` on one line, in one section, or in one block. */
   | { op: "line" | "section" | "block"; part: Query }
   /** A task of `kind`. A null `part` matches every task of that kind. */
@@ -202,7 +205,7 @@ export function parseQuery(input: string, matchCase = false): Query | null {
           if (rx && !(name === "path" && rx.flags === "" && !META.test(rx.source))) {
             at = rx.end;
             inner = regexTerm(rx.source, rx.flags, "any", sensitive);
-          } else inner = term(fold(word(), sensitive), "any", sensitive);
+          } else inner = wordTerm("any", sensitive);
         }
         if (task) return { op: "task", kind: task, part: inner };
         if (!inner) return null;
@@ -215,7 +218,11 @@ export function parseQuery(input: string, matchCase = false): Query | null {
       at = rx.end;
       return regexTerm(rx.source, rx.flags, field, sensitive);
     }
-    return term(fold(word(), sensitive), field, sensitive);
+    return wordTerm(field, sensitive);
+  };
+  const wordTerm = (field: Field, sensitive: boolean) => {
+    const quoted = peek() === '"';
+    return term(fold(word(), sensitive), field, sensitive, quoted);
   };
   const property = (sensitive: boolean): Query | null => {
     at++; // [
@@ -232,19 +239,21 @@ export function parseQuery(input: string, matchCase = false): Query | null {
     key = key.trim();
     return key ? { op: "prop", key: key.toLowerCase(), value } : null;
   };
-  const term = (text: string, field: Field, sensitive: boolean): Query | null => {
+  const term = (text: string, field: Field, sensitive: boolean, quoted = false): Query | null => {
     const t = text.trim();
     if (!t) return null;
     const value = field === "tag" ? t.toLowerCase().replace(/^#/, "") : field === "path" ? t.replace(/^\/+|\/+$/g, "") : t;
     // Tags are always folded. Omit the flag when it matches the global switch so old trees stay identical.
-    if (field !== "tag" && sensitive !== matchCase) return { op: "term", text: value, field, sensitive };
-    return { op: "term", text: value, field };
+    const out: Query = { op: "term", text: value, field };
+    if (field !== "tag" && sensitive !== matchCase) out.sensitive = sensitive;
+    if (quoted && /^[<>]/.test(value)) out.quoted = true;
+    return out;
   };
   /** `file:(a OR b)`: the operator's field given to every term inside. */
   const scoped = (q: Query, field: Field, sensitive: boolean): Query | null => {
     switch (q.op) {
       case "term":
-        return term(q.text, field, q.sensitive ?? sensitive);
+        return term(q.text, field, q.sensitive ?? sensitive, q.quoted);
       case "regex":
         return { op: "regex", source: q.source, flags: q.flags, field };
       case "not": {
@@ -685,7 +694,33 @@ function regexMatches(path: string, q: Extract<Query, { op: "regex" }>, facts: F
 function propMatches(path: string, q: Extract<Query, { op: "prop" }>, facts: Facts, root: Query): boolean {
   const values = facts.props?.get(path)?.get(q.key);
   const matchCase = facts.matchCase === true;
-  return !!values && (!q.value || values.some((v) => holds(q.value!, v, matchCase, root)));
+  return !!values && (!q.value || values.some((v) => propHolds(q.value!, v, matchCase, root)));
+}
+
+/** `holds` for one value of a property, where `>2` and `<2027-01-01` compare. */
+function propHolds(q: Query, raw: string, matchCase: boolean, root: Query): boolean {
+  if (q.op === "and") return q.parts.every((p) => propHolds(p, raw, matchCase, root));
+  if (q.op === "or") return q.parts.some((p) => propHolds(p, raw, matchCase, root));
+  if (q.op === "not") return !propHolds(q.part, raw, matchCase, root);
+  return (q.op === "term" && !q.quoted ? compared(q.text, raw) : null) ?? holds(q, raw, matchCase, root);
+}
+
+const NUMBER = /^-?\d+(\.\d+)?$/;
+const DATE = /^\d{4}-\d{2}-\d{2}(t\d{2}:\d{2}(:\d{2})?)?$/;
+
+/**
+ * A property's number or date against `>2`, `<=2` or `>2027-01-01`, as Obsidian compares them (it has no `>=`).
+ * Null when the term isn't such a comparison: it is then looked for as text. A value of another kind is no match.
+ * The Rust twin is `compared` in index/search.rs.
+ */
+function compared(term: string, raw: string): boolean | null {
+  const m = /^([<>])(=?)(.*)$/s.exec(term);
+  const limit = m?.[3].toLowerCase() ?? "", value = raw.trim().toLowerCase();
+  const kind = NUMBER.test(limit) ? NUMBER : DATE.test(limit) ? DATE : null;
+  if (!m || !kind) return null;
+  if (!kind.test(value)) return false;
+  const [a, b] = kind === NUMBER ? [Number(value), Number(limit)] : [value, limit];
+  return a === b ? m[2] === "=" : m[1] === ">" ? a > b : a < b;
 }
 
 function evalQuery(path: string, q: Query, facts: Facts, scope: readonly Line[] | null, root: Query, depth: number): boolean {

@@ -37,6 +37,23 @@ export function createTabStrip(ws: Workspace, group: Group, menus: () => Menus, 
   /** Each tab's header by tab id (the drag code measures them). */
   const headers = new Map<number, { el: HTMLElement; title: HTMLElement; close: HTMLElement }>();
   let rendered = false;
+  let brought = "";
+
+  // More tabs than fit even at their narrowest: the row scrolls (a wheel over it, too), and the active tab
+  // is always brought into view.
+  function showActive() {
+    const el = headers.get(group.active.id)?.el;
+    if (!el || tabList.scrollWidth <= tabList.clientWidth) return;
+    const row = tabList.getBoundingClientRect(), tab = el.getBoundingClientRect();
+    if (tab.left < row.left) tabList.scrollLeft -= row.left - tab.left;
+    else if (tab.right > row.right) tabList.scrollLeft += tab.right - row.right;
+  }
+  tabList.addEventListener("wheel", (e) => {
+    if (tabList.scrollWidth <= tabList.clientWidth || e.ctrlKey) return;
+    e.preventDefault();
+    tabList.scrollLeft += e.deltaX || e.deltaY;
+  }, { passive: false });
+  new ResizeObserver(showActive).observe(tabList);
 
   function tabHeader(tab: Tab) {
     const title = h("div", { class: "workspace-tab-header-inner-title" });
@@ -123,8 +140,12 @@ export function createTabStrip(ws: Workspace, group: Group, menus: () => Menus, 
       if (at !== el) tabList.insertBefore(el, at);
       prev = el;
     }
-    for (const el of added) openTabHeader(el);
+    for (const el of added) openTabHeader(el, showActive);
     rendered = true;
+    // A tab chosen, moved, or beside ones that came or went. Not for a new title: the row stays where it was scrolled.
+    const shown = `${group.active.id}:${group.tabs.map((tab) => tab.id)}`;
+    if (shown !== brought) requestAnimationFrame(showActive);
+    brought = shown;
   }
 
   return { el, tabList, headers, render };
@@ -148,9 +169,9 @@ function slideTabHeader(el: HTMLElement, open: boolean, ms: number) {
     .finished;
 }
 
-function openTabHeader(el: HTMLElement) {
+function openTabHeader(el: HTMLElement, opened: () => void) {
   const ms = duration("moderate");
-  if (ms > 0) slideTabHeader(el, true, ms).then(() => (el.style.overflow = ""), () => {});
+  if (ms > 0) slideTabHeader(el, true, ms).then(() => ((el.style.overflow = ""), opened()), () => {});
 }
 
 // A tab that moved to another group just goes.

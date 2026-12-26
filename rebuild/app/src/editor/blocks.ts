@@ -13,7 +13,7 @@
 // the footnote numbers and previews inside a callout or table change.
 
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, Prec, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
+import { type ChangeDesc, type EditorState, MapMode, Prec, type Range, StateEffect, StateField, type Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, ViewPlugin, type WidgetType } from "@codemirror/view";
 import type { Tree } from "@lezer/common";
 import { CalloutWidget, calloutHeader } from "./callouts";
@@ -40,17 +40,25 @@ const hiddenBlock = Decoration.replace({ block: true });
 /** Counts the vault's file changes: a block drawn with embeds in it is drawn again after one (its targets may have come or gone). */
 let files = 0;
 
-/** The blocks among the top-level nodes overlapping `from`–`to`. */
+/** The blocks among the top-level nodes overlapping `from`–`to`, and the formulas in their lists. */
 function scan(state: EditorState, from: number, to: number): Block[] {
   const doc = state.doc;
   const chain = state.facet(embedChain);
   const bodyFrom = (state.field(frontmatterField, false)?.end ?? -1) + 1;
   const out: Block[] = [];
+  // Under a list item only a formula is drawn as a block (mathSyntax.ts); a list with none is not looked into.
+  let lists = 0;
+  const isList = (name: string) => name === "BulletList" || name === "OrderedList";
   syntaxTree(state).iterate({
     from: Math.max(from, bodyFrom),
     to,
+    leave(n) {
+      if (isList(n.name)) lists--;
+    },
     enter(n) {
-      if (n.name === "Document") return;
+      if (n.name === "Document" || n.name === "ListItem") return;
+      if (isList(n.name) && /\$\$|\\\[/.test(doc.sliceString(n.from, n.to))) return void lists++;
+      if (lists && n.name !== "MathBlock") return false;
       const start = doc.lineAt(n.from).from;
       const end = doc.lineAt(n.to).to;
       const text = doc.sliceString(start, end);
@@ -129,6 +137,25 @@ function remap(list: Block[], tr: Transaction): Block[] {
   return [...kept, ...scan(tr.state, lo, Math.min(hi, tree.length))].sort((a, b) => a.from - b.from);
 }
 
+/**
+ * A callout drawn again from changed text stays folded or unfolded as it was, and so do the ones in it (S1208 TH),
+ * each where the change left it: one deleted takes its fold with it (review r1).
+ */
+function keepFolds(list: Block[], was: Block[], changes: ChangeDesc) {
+  if (list === was) return;
+  const old = new Map(was.flatMap((b) => (b.widget instanceof CalloutWidget ? [[changes.mapPos(b.from, 1), { from: b.from, widget: b.widget }] as const] : [])));
+  if (old.size) for (const b of list) {
+    const before = b.widget instanceof CalloutWidget && old.get(b.from);
+    if (!before || before.widget === b.widget) continue;
+    const { folds, text } = before.widget;
+    // The same text keeps the same set: its DOM, which folds by it, is not drawn again.
+    (b.widget as CalloutWidget).folds = text === (b.widget as CalloutWidget).text ? folds : new Set([...folds].flatMap((at) => {
+      const to = at ? changes.mapPos(before.from + at, 1, MapMode.TrackAfter) : b.from;
+      return to === null ? [] : [to - b.from];
+    }));
+  }
+}
+
 /** A kept callout or table keeps its widget until the footnotes it shows change. Its origin moves with the block. */
 function refreshFootnotes(state: EditorState, block: Block): Block {
   const widget = block.widget;
@@ -179,6 +206,7 @@ const blocksField = StateField.define<Blocks>({
       list = [...list.filter((b) => b.to < scanned), ...scan(tr.state, scanned, length)].sort((a, b) => a.from - b.from);
       scanned = length;
     }
+    keepFolds(list, value.list, tr.changes);
     const same =
       list === value.list &&
       focused === value.focused &&

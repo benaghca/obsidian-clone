@@ -403,3 +403,14 @@ test("links to files that did not move keep opening them (S1208 TI)", () => {
   // The same for a link to the file that moved.
   expect(run("[[Old]]", "Sub/Plan.md", ["Sub/Old.md", "Sub/Plan.md", "Topic.md"], "Sub/Old.md", "Sub/Topic.md", "relative").text).toBe("[[./Topic]]");
 });
+
+test("a rename follows links and embeds in a table, whose pipe is written \\| (S1208 TH)", () => {
+  const files = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
+  const text = "| a | b |\n| --- | --- |\n| [[Old\\|the old]] | [[Old#Part\\|part]] ![[Old\\|x]] |\n| ![[pic.png\\|40]] | [[Older\\|no]] [[Old]] |";
+  const style = { format: "shortest", wikilinks: true } as const;
+  expect(rewriteLinks(text, "Home.md", "Old.md", "Sub/New.md", files("Home.md", "Old.md", "Older.md", "pic.png"), files("Home.md", "Sub/New.md", "Older.md", "pic.png"), style)).toEqual({
+    text: "| a | b |\n| --- | --- |\n| [[New\\|the old]] | [[New#Part\\|part]] ![[New\\|x]] |\n| ![[pic.png\\|40]] | [[Older\\|no]] [[New]] |",
+    count: 4,
+  });
+  expect(rewriteLinks(text, "Home.md", "pic.png", "art/photo.png", files("Home.md", "Old.md", "Older.md", "pic.png"), files("Home.md", "Old.md", "Older.md", "art/photo.png"), style).text).toContain("| ![[photo.png\\|40]] |");
+});

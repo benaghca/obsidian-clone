@@ -1,7 +1,7 @@
 import { markdownLanguage } from "@codemirror/lang-markdown";
 import type { MarkdownParser } from "@lezer/markdown";
 import { expect, test } from "vitest";
-import { Comment, Highlight, Tag, WikiLink } from "./syntax";
+import { Comment, Highlight, markdownSyntax, Tag, WikiLink } from "./syntax";
 
 const parser = (markdownLanguage.parser as MarkdownParser).configure([WikiLink, Tag, Highlight, Comment]);
 
@@ -94,4 +94,18 @@ test("a table ends where Obsidian ends it: a line with no pipe, or one with no l
   expect(blocks("| a | b |\n|---|---|\n`c|d`\n")).toEqual(["Table: | a | b |\n|---|---|", "Paragraph: `c|d`"]);
   // In a list item, as in a quote.
   expect(blocks("- item\n\n  | x |\n  |---|\n  | 1 |\n  after\n")).toEqual(["Paragraph: item", "Table: | x |\n  |---|\n  | 1 |", "Paragraph: after"]);
+});
+
+test("any one character in the box makes a task, as in Obsidian (S1208 TD)", () => {
+  const tasks = (doc: string) => {
+    const out: string[] = [];
+    markdownSyntax.language.parser.parse(doc).iterate({ enter: (n) => void (n.name === "TaskMarker" && out.push(doc.slice(n.from, n.to))) });
+    return out;
+  };
+  expect(tasks("- [ ] a\n- [x] b\n- [-] c\n- [/] d\n1. [?] e\n")).toEqual(["[ ]", "[x]", "[-]", "[/]", "[?]"]);
+  expect(tasks("- [ab] no\n- [-]no\n\n[-] no\n")).toEqual([]);
+});
+
+test("in a table a link's escaped pipe is not part of the note's name (S1208 TD)", () => {
+  expect(nodes("[[Note\\|alias]]")).toContain("WikiLinkTarget:Note");
 });

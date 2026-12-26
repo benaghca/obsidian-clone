@@ -14,7 +14,7 @@
 // Pure, free of the DOM; tested on its own.
 
 import { fillTemplate } from "../settings/dateFormat";
-import { readProperties, type Change, type Property } from "./frontmatter";
+import { isFrontmatterFence, readProperties, type Change, type Property } from "./frontmatter";
 import { editProperty, lineAt, type Line } from "./propertyEdit";
 
 export interface TemplateMerge {
@@ -48,7 +48,7 @@ function fence(text: string): Fence | "open" | null {
   const lines: Line[] = [];
   for (let at = open.end; open.eol && lines.length < MAX_LINES; ) {
     const line = lineAt(text, at);
-    if (line.text.trim() === "---") return { open, lines, close: line, props: readProperties(lines.map((l) => l.text)) };
+    if (isFrontmatterFence(line.text)) return { open, lines, close: line, props: readProperties(lines.map((l) => l.text)) };
     lines.push(line);
     if (!line.eol) break;
     at = line.end;

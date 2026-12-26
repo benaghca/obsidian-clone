@@ -32,9 +32,9 @@ import { openDailyNote } from "./editorHost";
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
-import { refreshPropertyTypes } from "./editor/properties";
+import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, followBoardMove, followOutside, holdOutside, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
+import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -44,6 +44,7 @@ import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, s
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
+import { listenToPdfFrames } from "./pdfPlace";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
 import { importForeignSettings } from "./settings/importSettings";
@@ -71,9 +72,10 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { saveBarrier } from "./shell/vaultSwitcher";
 import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
-import { fileName, noteName, parentDir, trimSlashes } from "./paths";
+import { fileName, isNoteFile, noteName, parentDir, trimSlashes } from "./paths";
 import { tabTitle } from "./tabs";
 import { readStored, store } from "./storage";
 import { Workspace } from "./workspace";
@@ -150,16 +152,18 @@ const menus = createMenus({
 ws.editorMenu = (view, at, pos, keyboard, image) => showMenu(image ? menus.image(view, image) : menus.editor(view, pos), at, { keyboard });
 
 const searchVault = (query: string) => {
+  // Read before the dock opens, so opening it doesn't read the last query; focused once it is open.
   sidebar.searchFor(query);
   docks.setCollapsed("left", false);
+  sidebar.select("search");
 };
 const panes = createPanes(ws, () => menus, { searchTag: (tag) => searchVault(`tag:${tag}`) });
-const sidebar = createSidebar(ws, bookmarks, () => menus);
+const sidebar = createSidebar(ws, bookmarks, () => menus, () => !docks.isCollapsed("left"));
 const rightSidebar = createRightSidebar(
   ws,
   () => !docks.isCollapsed("right"),
   searchVault,
-  (path, at) => showMenu(menus.graphNode(path), at),
+  (path, at) => showMenu(isNoteFile(path) ? menus.graphNode(path) : menus.link(path, true), at),
 );
 
 // ----- ribbon -----
@@ -501,8 +505,11 @@ settings.on((file) => applySettings(file));
 applySettings(null);
 
 function rememberLayout() {
-  if (!ws.vault.path || popoutNote) return;
+  if (!ws.vault.path || popoutNote || !restored) return;
   saveLayout(ws.vault.path, {
+    leftOpen: !docks.isCollapsed("left"),
+    leftView: sidebar.view,
+    search: sidebar.query,
     rightOpen: !docks.isCollapsed("right"),
     leftWidth: docks.width("left"),
     rightWidth: docks.width("right"),
@@ -512,10 +519,12 @@ function rememberLayout() {
 }
 docks.onChange((side) => {
   if (side === "right") rightSidebar.sync();
+  else sidebar.sync();
   rememberLayout();
 });
 rightSidebar.onSelect(rememberLayout);
 sidebar.onSortChange(rememberLayout);
+sidebar.onChange(rememberLayout);
 
 // Frameless window: the controls float over the top-right corner, above
 // whichever header is rightmost (the tab strip, or the open right sidebar).
@@ -545,6 +554,7 @@ async function addWindowControls() {
 // italics, as in Obsidian, not CodeMirror's select-parent). Plain typing
 // returns at the first check inside.
 window.addEventListener("keydown", (e) => commands.handleKeydown(e), true);
+listenToPdfFrames();
 // No browser context menu anywhere in the app chrome; text fields keep theirs.
 document.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement;
@@ -578,11 +588,11 @@ ws.on((change) => {
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
 // accepted work (a rename's link updates) is still running; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
-  const notes = ws.editors.unsavedPaths().map(fileName);
+  const notes = [...ws.editors.unsavedPaths().map(fileName), ...failedSaves()];
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
-  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
-  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
+  // Accepted work still running, each kind with its consequence (quitFlush.ts).
+  const still = stillRunning();
   const { ok } = await confirmDialog({
     title: "Close without saving?",
     message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
@@ -604,17 +614,15 @@ if (isTauri) {
       // is still unsaved then goes in the handoff record for the next open. It is not tried while
       // accepted work runs, and refuses while a replay is still in flight (review r14), since the
       // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
-      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      // A date typed in a property and not yet left is written (or dropped, if unfinished) before the
+      // editors flush: destroying the window sends no blur and no beforeunload (S1208 RY review r22).
+      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => (leaveDate(), ws.editors.flush())), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
   })();
   // Pop-outs share the backend vault. A switch in either window waits for both.
-  void installVaultSwitch({
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
-    reload: () => location.reload(),
-  }).catch((err) => console.error("Could not coordinate vault switches", err));
+  void installVaultSwitch(saveBarrier(ws)).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     hold(under) {
       ws.editors.hold(under);
@@ -658,6 +666,8 @@ if (isTauri) {
 }
 window.addEventListener("beforeunload", () => {
   rememberWorkspace();
+  // A date typed in a property and not yet left is written first, so the flush takes it.
+  leaveDate();
   void flushOpenSaves(() => ws.editors.flush());
 });
 
@@ -716,6 +726,9 @@ async function restoreLayout() {
   rightSidebar.select(layout.rightView);
   docks.setCollapsed("right", !layout.rightOpen, false);
   sidebar.setSortOrder(layout.fileSort);
+  // Before the view: a search in a closed sidebar is read when it is opened.
+  docks.setCollapsed("left", !layout.leftOpen, false);
+  sidebar.restore(layout.leftView, layout.search);
   // Nothing saved: Welcome.md if the vault has one, or else an empty tab, as Obsidian opens a vault
   // the first time (its first note in sorted order would be an arbitrary pick).
   if (!(await ws.restoreLayout(loadWorkspace(ws.vault.path)))) {
@@ -723,4 +736,5 @@ async function restoreLayout() {
     if (welcome) await ws.open(welcome);
   }
   restored = true;
+  rememberLayout();
 }

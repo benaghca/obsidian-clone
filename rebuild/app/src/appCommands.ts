@@ -13,7 +13,7 @@ import type { Bookmarks } from "./bookmarks";
 import { type Command, commands } from "./commands";
 import { openFind } from "./editor/editor";
 import { writeClipboard } from "./editor/clipboard";
-import { foldAllAllowed, toggleFoldAt, unfoldEverything } from "./editor/fold";
+import { foldAllAllowed, toggleFoldAt, unfoldEverything, unfoldForNow } from "./editor/fold";
 import { openDailyNote } from "./editorHost";
 import { newBase } from "./bases/new";
 import { baseNotice } from "./bases/notice";
@@ -21,11 +21,12 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
+import { headingsIn, targetOf } from "./editor/headings";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
 import { mergeTemplate, newNoteTemplate } from "./editor/templateMerge";
-import { cellInsertion, guardEffects } from "./editor/tables";
+import { cellInsertion, editTable, guardEffects, inDrawnTable, type TableOp, tableOps } from "./editor/tables";
 import { openAlias, openNewProperty } from "./editor/properties";
 import {
   BLOCKS,
@@ -52,6 +53,7 @@ import type { IconName } from "./shell/icons";
 import { isMenuOpen } from "./shell/menu";
 import { openMergePrompt } from "./shell/mergePrompt";
 import { openMovePrompt } from "./shell/movePrompt";
+import { notice } from "./shell/notice";
 import type { Panes } from "./shell/pane";
 import { isPromptOpen } from "./shell/prompt";
 import { openQuickSwitcher } from "./shell/quickSwitcher";
@@ -63,7 +65,7 @@ import type { RightSidebar, RightView } from "./shell/rightSidebar";
 import type { LeftSidebar, LeftView } from "./shell/sidebar";
 import type { Sidedocks } from "./shell/sidedock";
 import { noteName, parentDir, systemPath, trimSlashes } from "./paths";
-import type { OpenWhere } from "./tabs";
+import { FILE_VIEWS, type OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 
 export interface AppParts {
@@ -95,7 +97,7 @@ const nowTime = () => formatDate(new Date(), templates().timeFormat || "HH:mm");
 export function registerAppCommands(parts: AppParts) {
   const { ws, bookmarks } = parts;
   const hasNote = () => !!ws.active.path;
-  const file = () => ws.active.path ?? (ws.active.type === "canvas" || ws.active.type === "drawing" || ws.active.type === "base" ? ws.active.viewFile : null);
+  const file = () => ws.active.path ?? (FILE_VIEWS.has(ws.active.type) ? ws.active.viewFile : null);
   const drawing = () => (ws.active.type === "drawing" ? ws.active.viewFile ?? null : null);
   /** The active .base tab's view, which exports what it shows (bases/view.ts). */
   const baseView = () => ws.active.type === "base"
@@ -119,9 +121,11 @@ export function registerAppCommands(parts: AppParts) {
     return link?.kind === "internal" ? link : null;
   };
 
+  // Opened first: nothing in a closed dock can take the keyboard, which Search does. A command that puts the
+  // keyboard in the file list (a rename, a new folder) goes through here too.
   const showLeft = (view: LeftView) => {
-    parts.left.select(view);
     parts.docks.setCollapsed("left", false);
+    parts.left.select(view);
   };
   const showRight = (view: RightView) => {
     parts.right.select(view);
@@ -292,6 +296,8 @@ export function registerAppCommands(parts: AppParts) {
     const path: HTMLElement[] = [];
     for (let el = target?.parentElement; el && el !== document.body; el = el.parentElement) path.push(el);
     if (mode !== "reading") ws.setMode("reading", tab);
+    // A folded section is part of the note, and of its PDF.
+    const refold = unfoldForNow(ws.view);
     if (dark) root.classList.replace("theme-dark", "theme-light");
     document.body.classList.add("is-printing");
     target?.classList.add("print-target");
@@ -313,6 +319,7 @@ export function registerAppCommands(parts: AppParts) {
         target?.classList.remove("print-target");
         for (const el of path) el.classList.remove("print-path");
         if (dark) root.classList.replace("theme-light", "theme-dark");
+        refold();
         if (mode !== "reading") ws.setMode(mode, tab);
       }
     }));
@@ -329,7 +336,12 @@ export function registerAppCommands(parts: AppParts) {
       run(ws.view);
     },
   });
-  const lineKind = (id: string, name: string, icon: IconName, kind: LineKind) => editorCommand(id, name, icon, setLineKind(kind));
+  // In a drawn table a line is a row: a command that marks lines or puts a block under one took the table apart. As
+  // in Obsidian they wait there, and those on a whole line act on the cell or the row (S1208 TH).
+  const inCell = () => ws.active.mode === "live" && inDrawnTable(ws.view.state);
+  const lineCommand = (...args: Parameters<typeof editorCommand>): Command => ({ ...editorCommand(...args), when: (focus) => canEdit(focus) && !inCell() });
+  const orInCell = (run: (view: EditorView) => boolean, op: TableOp) => (view: EditorView) => (inCell() ? editTable(view, op) : run(view));
+  const lineKind = (id: string, name: string, icon: IconName, kind: LineKind) => lineCommand(id, name, icon, setLineKind(kind));
 
   // Pane navigation shares availability and direction handling.
   const paneCommand = (id: string, name: string, edge: Edge, move = false): Command => ({
@@ -354,6 +366,18 @@ export function registerAppCommands(parts: AppParts) {
   commands.suspended = () => isPromptOpen() || isMenuOpen();
 
   const lineAtCaret = () => ws.view.state.doc.lineAt(ws.view.state.selection.main.head);
+  /** The heading of the section the caret is in, if it has a text. */
+  const headingAtCaret = () => {
+    if (!hasNote()) return null;
+    const { state } = ws.view, { head } = state.selection.main;
+    const heading = headingsIn(state, state.doc.lineAt(head).to).findLast((it) => it.from <= head);
+    return heading?.label ? heading : null;
+  };
+  const bookmarkHeading = () => {
+    const heading = headingAtCaret()!, target = targetOf(ws.view.state, heading);
+    if (target) bookmarks.add({ type: "file", path: note(), subpath: `#${target}` });
+    else notice([`“${heading.label}” was not bookmarked: the bookmark would open another place in this note that goes by the same name.`, "Change the heading's text to tell them apart."]);
+  };
 
   const action = (id: string, name: string, icon: IconName | undefined, run: Command["run"], hotkeys?: Command["hotkeys"]): Command =>
     ({ id, name, icon, run, hotkeys });
@@ -400,7 +424,7 @@ export function registerAppCommands(parts: AppParts) {
       () => createNewNote("right"),
       mod("n", { shift: true }),
     ),
-    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => parts.left.newFolderIn("") },
+    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => { showLeft("files"); parts.left.newFolderIn(""); } },
     { id: "daily-notes", name: "Daily notes: Open today's daily note", plugin: "daily-notes", icon: "calendar-days", run: () => void openDailyNote(ws, new Date()) },
     pluginAction("daily-notes", "daily-notes:goto-prev", "Daily notes: Open previous daily note", "calendar-minus",
       () => ws.open(adjacentDaily(-1)!), () => !!adjacentDaily(-1)),
@@ -489,7 +513,7 @@ export function registerAppCommands(parts: AppParts) {
     { id: "app:decrease-font-size", name: "Decrease font size", icon: "a-large-small", run: () => setFontSize(-1) },
 
     // ----- the open file -----
-    // A board, drawing or base is the current file too: Obsidian offers these for them (S1208 SS, SV).
+    // A board, drawing, base, picture, player or PDF is the current file too: Obsidian offers these for them (S1208 SS, SV, TH).
     conditionalAction("workspace:edit-file-title", "Rename file", "pen-line",
       () => {
         if (ws.active.path) return parts.panes.focusTitle(true);
@@ -532,6 +556,11 @@ export function registerAppCommands(parts: AppParts) {
         const paths = new Set(ws.groups().flatMap((g) => g.tabs.flatMap((t) => (t.path ? [t.path] : []))));
         for (const p of paths) if (!bookmarks.has(p)) bookmarks.toggle(p);
       }, () => ws.groups().some((g) => g.tabs.some((t) => t.path && !bookmarks.has(t.path)))),
+
+    pluginAction("bookmarks", "bookmarks:bookmark-current-heading", "Bookmarks: Bookmark heading under cursor", "bookmark-plus",
+      bookmarkHeading, () => !!headingAtCaret()),
+    pluginAction("bookmarks", "bookmarks:bookmark-current-search", "Bookmarks: Bookmark current search", "bookmark-plus",
+      () => bookmarks.add({ type: "search", query: parts.left.query.trim() }), () => !!parts.left.query.trim()),
 
     // ----- views -----
     { id: "file-explorer:open", name: "Files: Show file explorer", icon: "files", run: () => { showLeft("files"); parts.left.focusFiles(); } },
@@ -595,18 +624,18 @@ export function registerAppCommands(parts: AppParts) {
     lineKind("editor:toggle-bullet-list", "Toggle bullet list", "list", "bullet"),
     lineKind("editor:toggle-numbered-list", "Toggle numbered list", "list-ordered", "numbered"),
     lineKind("editor:toggle-task-list", "Toggle task list", "list-checks", "task"),
-    editorCommand("editor:toggle-checklist-status", "Toggle checkbox status", "square-check-big", toggleCheckbox, mod("l")),
+    lineCommand("editor:toggle-checklist-status", "Toggle checkbox status", "square-check-big", toggleCheckbox, mod("l")),
     lineKind("editor:toggle-blockquote", "Toggle blockquote", "quote", "quote"),
     ...([1, 2, 3, 4, 5, 6] as const).map((n) =>
       lineKind(`editor:set-heading-${n}`, `Set as heading ${n}`, `heading-${n}`, `h${n}`),
     ),
     lineKind("editor:set-heading-0", "Remove heading", "pilcrow", "body"),
     editorCommand("editor:insert-footnote", "Insert footnote", "file-signature", insertFootnote),
-    editorCommand("editor:insert-table", "Insert table", "table", insertBlock(BLOCKS.table.text, BLOCKS.table.caret)),
-    editorCommand("editor:insert-callout", "Insert callout", "message-square-quote", insertBlock(BLOCKS.callout.text, BLOCKS.callout.caret)),
-    editorCommand("editor:insert-codeblock", "Insert code block", "square-code", insertBlock(BLOCKS.codeBlock.text, BLOCKS.codeBlock.caret)),
-    editorCommand("editor:insert-mathblock", "Insert math block", "square-sigma", insertMathBlock, mod("m", { shift: true })),
-    editorCommand("editor:insert-horizontal-rule", "Insert horizontal rule", "separator-horizontal", insertBlock(BLOCKS.rule.text, BLOCKS.rule.caret)),
+    lineCommand("editor:insert-table", "Insert table", "table", insertBlock(BLOCKS.table.text, BLOCKS.table.caret)),
+    lineCommand("editor:insert-callout", "Insert callout", "message-square-quote", insertBlock(BLOCKS.callout.text, BLOCKS.callout.caret)),
+    lineCommand("editor:insert-codeblock", "Insert code block", "square-code", insertBlock(BLOCKS.codeBlock.text, BLOCKS.codeBlock.caret)),
+    lineCommand("editor:insert-mathblock", "Insert math block", "square-sigma", insertMathBlock, mod("m", { shift: true })),
+    lineCommand("editor:insert-horizontal-rule", "Insert horizontal rule", "separator-horizontal", insertBlock(BLOCKS.rule.text, BLOCKS.rule.caret)),
     { ...editorCommand("insert-current-date", "Templates: Insert current date", "calendar-days", insertText(() => today())), plugin: "templates" },
     { ...editorCommand("insert-current-time", "Templates: Insert current time", "clock", insertText(() => nowTime())), plugin: "templates" },
     pluginAction("templates", "templates:insert-template", "Templates: Insert template", "files", () => {
@@ -640,13 +669,13 @@ export function registerAppCommands(parts: AppParts) {
       when: () => hasNote() && (app().foldHeading || app().foldIndent),
     },
     { ...editorCommand("editor:unfold-all", "Unfold all headings and lists", "chevrons-down-up", unfoldEverything), when: hasNote },
-    editorCommand("editor:swap-line-up", "Move line up", "corner-right-up", moveLineUp),
-    editorCommand("editor:swap-line-down", "Move line down", "corner-right-down", moveLineDown),
+    editorCommand("editor:swap-line-up", "Move line up", "corner-right-up", orInCell(moveLineUp, tableOps.moveRowUp)),
+    editorCommand("editor:swap-line-down", "Move line down", "corner-right-down", orInCell(moveLineDown, tableOps.moveRowDown)),
     editorCommand("editor:add-cursor-above", "Add cursor above", "mouse-pointer-click", addCursorAbove),
     editorCommand("editor:add-cursor-below", "Add cursor below", "mouse-pointer-click", addCursorBelow),
-    editorCommand("editor:delete-paragraph", "Delete paragraph", "scissors", deleteLine, mod("d")),
-    editorCommand("editor:indent-list", "Indent list item", "indent-increase", indentList()),
-    editorCommand("editor:unindent-list", "Unindent list item", "indent-decrease", indentList(true)),
+    editorCommand("editor:delete-paragraph", "Delete paragraph", "scissors", orInCell(deleteLine, tableOps.clearCell), mod("d")),
+    lineCommand("editor:indent-list", "Indent list item", "indent-increase", indentList()),
+    lineCommand("editor:unindent-list", "Unindent list item", "indent-decrease", indentList(true)),
     followLink("editor:follow-link", "Follow link under cursor", false, [{ alt: true, key: "enter" }]),
     followLink("editor:open-link-in-new-leaf", "Open link under cursor in new tab", "tab", mod("enter")),
     followLink("editor:open-link-in-new-split", "Open link under cursor to the right", "right", mod("enter", { alt: true })),

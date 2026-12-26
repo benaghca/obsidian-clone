@@ -14,7 +14,7 @@ import { IMAGE_EXT, resetSize } from "../editor/embeds";
 import type { ImageRef } from "../editor/host";
 import { linkAt } from "../editor/linkAt";
 import { mathAt } from "../editor/mathSyntax";
-import { editTable, type TableOp, tableModel, tableOps } from "../editor/tables";
+import { aimPaste, cellEditor, editTable, type TableOp, tableModel, tableOps } from "../editor/tables";
 import { newBase } from "../bases/new";
 import { copyNote, deleteFile, fileSettings, moveFile, newCanvas, newDrawing, newFolder } from "../fileOps";
 import { copyDrawingPng, exportDrawing } from "../drawing/export";
@@ -107,6 +107,10 @@ export function createMenus(host: MenuHost) {
     action: () => void api.openNoteWindow(path).catch(warn(`open ${path} in a new window`)),
   });
 
+  /** Open items for a bookmark's file, which `go` opens. A window of its own opens a file at its start, so a heading or block (`subpath`) has none. */
+  const open = (path: string, subpath: string | undefined, go: (where: "tab" | "right") => void): MenuEntry[] =>
+    [...openItems(go), ...(!subpath && (isNoteFile(path) || /\.canvas$/i.test(path) || IMAGE_EXT.test(path)) ? [openInNewWindow(path)] : [])];
+
   /**
    * The items that make a file in `folder` ("" is the vault folder, whatever the settings say).
    * Like the commands, they wait until the app is up: a file made before the vault's first
@@ -123,7 +127,7 @@ export function createMenus(host: MenuHost) {
   const isMediaTab = (t: Tab): t is Tab & { viewFile: string } =>
     (t.type === "image" || t.type === "audio" || t.type === "video" || t.type === "pdf") && !!t.viewFile;
 
-  /** File explorer (and bookmarks): right-click on a note, a folder, or the empty space. */
+  /** File explorer: right-click on a note, a folder, or the empty space. */
   function file(entry: FileEntry): MenuItems {
     const { path } = entry;
     if (entry.is_dir) {
@@ -244,6 +248,13 @@ export function createMenus(host: MenuHost) {
     const cmd = (id: string, overrides?: Partial<MenuEntry>) => commands.menuItem(id, overrides);
     const linked = link?.kind === "internal" ? ws.resolve(link.target) : null;
     const formula = mathAt(view.state, pos);
+    // In a table cell, the cell's own editor: a paste into the note's text put its line breaks and pipes into the row (S1208 TH).
+    const typing = () => (table && cellEditor(view)) || view;
+    const pasteAt = (plain: boolean) => {
+      const at = typing();
+      aimPaste(at);
+      void paste(at, plain);
+    };
     const linkItems: MenuItems = !link
       ? []
       : link.kind === "internal"
@@ -319,16 +330,17 @@ export function createMenus(host: MenuHost) {
         ],
       },
       SEPARATOR,
-      !reading && { title: "Cut", icon: "scissors", disabled: !hasSelection, action: () => copySelection(view, true).catch(warn("cut")) },
-      { title: "Copy", icon: "copy", disabled: !hasSelection, action: () => copySelection(view, false).catch(warn("copy")) },
-      !reading && { title: "Paste", icon: "clipboard-check", action: () => void paste(view, false) },
-      !reading && { title: "Paste as plain text", icon: "clipboard-type", action: () => void paste(view, true) },
+      !reading && { title: "Cut", icon: "scissors", disabled: !hasSelection, action: () => copySelection(typing(), true).catch(warn("cut")) },
+      { title: "Copy", icon: "copy", disabled: !hasSelection, action: () => copySelection(typing(), false).catch(warn("copy")) },
+      !reading && { title: "Paste", icon: "clipboard-check", action: () => pasteAt(false) },
+      !reading && { title: "Paste as plain text", icon: "clipboard-type", action: () => pasteAt(true) },
       {
         title: "Select all",
         icon: "square-dashed",
         action: () => {
-          view.focus();
-          view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+          const at = typing();
+          at.focus();
+          at.dispatch({ selection: { anchor: 0, head: at.state.doc.length } });
         },
       },
       ...(table ? tableItems(view, pos, table) : []),
@@ -574,13 +586,14 @@ export function createMenus(host: MenuHost) {
 
   /**
    * A picture, audio, video or PDF tab's view items (Obsidian's for an image, observed in 1.15.1): splits,
-   * then its file items (S1208 SX). Rename is left to the explorer's and the embed's menus.
+   * then its file items (S1208 SX).
    */
   function mediaViewItems(t: Tab, path: string): MenuItems {
     return [
       ...splitItems(t),
       IMAGE_EXT.test(path) && openInNewWindow(path),
       SEPARATOR,
+      renameItem(() => host.renameInTree(path)),
       moveItem(path),
       bookmarkItem(path),
       SEPARATOR,
@@ -656,7 +669,7 @@ export function createMenus(host: MenuHost) {
     ];
   }
 
-  return { file, selection, vault, editor, image, tab, tabList, moreOptions, graphNode, link };
+  return { file, open, selection, vault, editor, image, tab, tabList, moreOptions, graphNode, link };
 }
 
 export type Menus = ReturnType<typeof createMenus>;

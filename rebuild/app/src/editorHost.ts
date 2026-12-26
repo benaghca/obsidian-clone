@@ -18,8 +18,7 @@ import type { EditorView } from "@codemirror/view";
 import { embedFor } from "./editor/attachments";
 import { holdRange } from "./editor/heldRange";
 import { writeAttachments } from "./editor/saveAttachments";
-import { notice } from "./shell/notice";
-import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type Incoming } from "./editor/host";
+import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type EmbedInsertion, type Incoming } from "./editor/host";
 import { baseEmbeds } from "./viewLoad";
 import { toggledTask } from "./editor/render";
 import { resolveLink } from "./links/internal";
@@ -29,10 +28,12 @@ import { kept } from "./memo";
 import { createNote } from "./fileOps";
 import { mediaMime } from "./media";
 import { fileName, isNoteFile, noteName } from "./paths";
-import { dailyNotePath, existingDailyNote, fillTemplate } from "./settings/dateFormat";
+import { baseNotice } from "./bases/notice";
+import { type Clock, dailyNoteClash, dailyNotePath, existingDailyNote, fillTemplate, formatDate } from "./settings/dateFormat";
 import { settings } from "./settings/store";
 import type { Workspace } from "./workspace";
 import { propertyIndex } from "./shell/propertyIndex";
+import { notice } from "./shell/notice";
 import { recentNotes } from "./shell/switcherItems";
 import type { OpenWhere } from "./tabs";
 
@@ -46,12 +47,15 @@ const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 // Daily notes being created, by path, so a second open of the same day while
 // the first is still writing (startup and a click, two clicks) opens that note.
-const creatingDaily = new Map<string, Promise<FileEntry>>();
+const creatingDaily = new Map<string, { day: string; made: Promise<FileEntry | null> }>();
 
 /**
  * Open the daily note for `date`, creating it from the daily-notes template
  * when it is missing. A date format with folders (`YYYY/MM/YYYY-MM-DD`) puts
  * the note in them; the backend creates the folders with the note.
+ *
+ * Nothing is opened or made when the name could be another day's: what is
+ * typed would go into that day's note.
  */
 export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere = false): Promise<void> {
   const daily = settings.get("daily-notes.json");
@@ -59,23 +63,45 @@ export async function openDailyNote(ws: Workspace, date: Date, where: OpenWhere 
   const key = path.toLowerCase();
   // A migrated note may be "2026-10-03" where this format writes "2026-10-3".
   // Open that note. Create only when the day has none, and then write the short form.
-  const existing = existingDailyNote(ws.vault.notes.map((n) => n.path), date, daily);
+  const paths = ws.vault.notes.map((n) => n.path);
+  const existing = existingDailyNote(paths, date, daily);
   if (existing) {
     await ws.open(existing, { where });
     return;
   }
-  let creating = creatingDaily.get(key);
+  const day = date.toDateString();
+  // One being made for another day is as much in the way as one that is there.
+  const clash = dailyNoteClash([...paths, ...[...creatingDaily].flatMap(([path, by]) => (by.day === day ? [] : [path]))], date, daily);
+  if (clash) {
+    const said = (d: Clock) => formatDate(d, "D MMMM YYYY");
+    const format = daily.format.trim();
+    notice([
+      `The daily note for ${said(date)} was not opened.`,
+      clash.other
+        ? `Its file would be “${clash.path}”, and the date format “${format}” gives ${said(clash.other)} the same name. Put a “-” between the parts of the format (Settings → Daily notes).`
+        : `“${clash.path}” is there already, and the date format “${format}” does not say which day it is. Put the month and the day in the format (Settings → Daily notes).`,
+    ], 12000);
+    return;
+  }
+  let creating = creatingDaily.get(key)?.made;
   if (!creating) {
     creating = (async () => {
       const templates = settings.get("templates.json");
-      const template = daily.template.trim() ? ws.resolve(daily.template.trim(), null) : null;
-      const raw = template ? await ws.editors.text(template).catch(() => "") : "";
+      const name = daily.template.trim();
+      const template = name ? ws.resolve(name, null) : null;
+      const raw = template ? await ws.editors.text(template).catch(() => null) : name ? null : "";
+      // A blank note would stand as that day's note from then on, the template never filled in (Obsidian makes none either).
+      if (raw === null) {
+        baseNotice(`No daily note was made: its template “${name}” ${template ? "can't be read" : "was not found"} (Settings → Daily notes).`);
+        return null;
+      }
       const text = fillTemplate(raw, noteName(path), date, templates.dateFormat || "YYYY-MM-DD", templates.timeFormat || "HH:mm");
       return createNote(ws, path, text);
     })().finally(() => creatingDaily.delete(key));
-    creatingDaily.set(key, creating);
+    creatingDaily.set(key, { day, made: creating });
   }
-  await ws.open((await creating).path, { where });
+  const made = await creating;
+  if (made) await ws.open(made.path, { where });
 }
 
 /** The property date, at the current time of day so a template's {{time}} is not midnight. */
@@ -144,12 +170,12 @@ export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHos
     },
     linkExists: (target, view) => ws.vault.linkExists(target, ws.editors.pathOf(view)),
     embeds: createEmbedHost(ws),
-    saveAttachments: (view, files, at, keepNames) => saveAttachments(ws, view, files, at, keepNames),
+    saveAttachments: (view, files, at, keepNames, format) => saveAttachments(ws, view, files, at, keepNames, format),
   };
 }
 
 /** Write each file, refresh the file list, then insert the embeds as one paste. */
-async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false): Promise<boolean> {
+async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false, format?: EmbedInsertion): Promise<boolean> {
   if (view.state.readOnly) return true;
   const from = ws.editors.pathOf(view);
   if (!from) return true;
@@ -169,10 +195,11 @@ async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming 
   }
   const notes = ws.vault.files.filter((f) => !f.is_dir);
   const text = saved.map((path) => embedFor(path, from, notes, ws.linkStyle())).join(view.state.lineBreak);
+  const { insert, caret, at: target } = format?.(text, to.from) ?? { insert: text, caret: text.length };
   view.dispatch({
-    changes: { from: to.from, to: to.to, insert: text },
+    changes: { from: target ?? to.from, to: target ?? to.to, insert },
     // A caret the user has moved or typed with since stays where they are writing.
-    ...(to.touched ? {} : { selection: { anchor: to.from + text.length }, scrollIntoView: true }),
+    ...(to.touched ? {} : { selection: { anchor: (target ?? to.from) + caret }, scrollIntoView: true }),
     userEvent: "input.paste",
     annotations: isolateHistory.of("full"),
   });

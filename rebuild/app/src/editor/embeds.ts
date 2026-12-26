@@ -13,20 +13,21 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, type EditorState, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
-import { type EditorView, type WidgetType } from "@codemirror/view";
-import { DocInput } from "@codemirror/language";
+import { EditorSelection, type EditorState, MapMode, StateEffect, StateField, Text, type Transaction } from "@codemirror/state";
+import { type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
+import { DocInput, syntaxTree } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
 import { isRemoteUrl } from "../links/external";
 import { markdownDest } from "../links/internal";
-import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } from "../media";
+import { canPlayMedia, keepHotkeys, MEDIA_PLAY_FAIL, mediaFailText, mediaKind, NO_PLAYER } from "../media";
 import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
-import { splitFrontmatter } from "./frontmatter";
-import { type BaseEmbed, editorHost } from "./host";
-import { codeFenceMask, headingLabel, headingTarget } from "./headings";
+import { pdfAt, pdfPlace } from "../pdfPlace";
+import { frontmatterField, splitFrontmatter } from "./frontmatter";
+import { type BaseEmbed, editorHost, type EmbedHost } from "./host";
+import { findBlock, findHeading, isBlockTarget, looseBlock, type NoteHeading, noteHeadings } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
 import { calloutHeader, calloutParts } from "./calloutText";
@@ -62,61 +63,42 @@ export interface NotePart {
 
 /**
  * The part of a note an embed's #subpath shows: a heading's section (to the
- * next heading of its level or above), or for "^id" that block. An inline id
- * is the paragraph ending in " ^id", without the id. A standalone id is the
- * block above it; blank lines in between are skipped, and a code fence is
- * the whole fence. Ids inside a code fence are not ids. A standalone id on
- * the first line is an empty block at line 0. Null if there is no such
- * heading or block.
+ * next heading of its level or above), or for "^id" that block without the
+ * id (`findBlock`). Null if there is no such heading or block. `text` is the
+ * note's without its properties.
  */
 export function embedSection(text: string, sub: string): NotePart | null {
-  const lines = text.split("\n");
-  if (sub.startsWith("^")) {
-    const mark = ` ^${sub.slice(1)}`;
-    const fenced = codeFenceMask(lines);
-    let at = -1;
-    for (let i = 0; i < lines.length; i++) {
-      if (fenced.inside[i]) continue;
-      if (lines[i].trimEnd().endsWith(mark) || lines[i].trim() === sub) { at = i; break; }
-    }
-    if (at < 0) return null;
-    const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
-    let a = at;
-    let b = at;
-    if (lines[at].trim() === sub) {
-      b--;
-      while (b >= 0 && !lines[b].trim()) b--;
-      // Line 1 has no block above it, but the id is still there.
-      if (b < 0) return at === 0 ? { text: "", line: 0 } : null;
-      a = b;
-      if (fenced.inside[a]) a = fenced.start[a];
-      else while (a > 0 && inPara(a - 1)) a--;
-    } else {
-      while (a > 0 && inPara(a - 1)) a--;
-      while (b + 1 < lines.length && inPara(b + 1)) b++;
-      lines[at] = lines[at].trimEnd().slice(0, -mark.length);
-    }
-    return { text: lines.slice(a, b + 1).join("\n"), line: a };
-  }
-  const want = headingTarget(sub.split("#").pop()!).toLowerCase();
-  let start = -1;
-  let level = 0;
-  let fence = false;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) fence = !fence;
-    const m = fence ? null : /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (start < 0 && headingTarget(headingLabel(lines[i])).toLowerCase() === want) {
-      start = i;
-      level = m[1].length;
-    } else if (start >= 0 && m[1].length <= level) return { text: lines.slice(start, i).join("\n").trimEnd(), line: start };
-  }
-  return start < 0 ? null : { text: lines.slice(start).join("\n").trimEnd(), line: start };
+  const lines = text.split("\n"), doc = Text.of(lines), headings = headingsOf(text, doc);
+  const heading = () => headingPart(lines, doc, headings, sub);
+  const block = () => blockPart(lines, headings, looseBlock(sub));
+  return isBlockTarget(sub) ? block() ?? heading() : heading() ?? block();
+}
+
+let parsedLast: { text: string; headings: NoteHeading[] } | null = null;
+/** A note's headings, kept for the next embed of it: a board can show many parts of one note. */
+function headingsOf(text: string, doc: Text): NoteHeading[] {
+  if (parsedLast?.text !== text) parsedLast = { text, headings: noteHeadings(markdownSyntax.language.parser.parse(text), doc) };
+  return parsedLast!.headings;
+}
+
+function headingPart(lines: string[], doc: Text, headings: NoteHeading[], sub: string): NotePart | null {
+  const heading = findHeading(headings, sub);
+  if (!heading) return null;
+  const end = headings.find((h) => h.from > heading.from && h.level <= heading.level)?.from;
+  const line = doc.lineAt(heading.from).number - 1;
+  return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
+}
+
+function blockPart(lines: string[], headings: NoteHeading[], id: string | undefined): NotePart | null {
+  const block = id ? findBlock(lines, headings, id) : null;
+  if (!block) return null;
+  if (!block.alone) lines[block.at] = lines[block.at].trimEnd().slice(0, -id!.length - 1);
+  return { text: lines.slice(block.first, block.last + 1).join("\n"), line: block.first };
 }
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */
 export function embedPart(text: string, sub: string): NotePart | null {
-  const fm = splitFrontmatter(text);
+  const fm = splitFrontmatter(text, "note");
   const skip = fm ? fm.close + 1 : 0;
   const body = { text: fm ? text.split("\n").slice(skip).join("\n") : text, line: 0 };
   const part = sub ? embedSection(body.text, sub) : body;
@@ -133,6 +115,125 @@ export const embedStopped = (path: string, top: string | null, chain: readonly s
   chain.length + 1 >= MAX_DEPTH || path === top || chain.includes(path);
 
 
+/** An audio or video element with what it holds. It is in a slot, or waits out of sight for its own to be drawn again. */
+interface Player {
+  dom: HTMLElement;
+  slot: Slot | null;
+  stop(): void;
+}
+/** An embed as drawn, with the player shown in it. */
+interface Slot {
+  dom: HTMLElement;
+  /** What the embed draws from, and its length in the note. */
+  key: string;
+  length: number;
+  player: Player;
+  make(): Player;
+}
+/** Where a playing player's embed is in the note, and what is written there. */
+interface Playing {
+  key: string;
+  at: number;
+  source: string;
+}
+/**
+ * The embeds' players that are playing. A recording stopped, and lost its place, once the notes typed under it (or a
+ * scroll) took its line out of what CodeMirror draws (S1208 TH). Such a player waits out of sight in the editor for
+ * its embed to be drawn again, and goes when it ends, when its embed is taken out or edited, and with the note.
+ * The same file can be embedded twice, and CodeMirror gives one embed's DOM to another like it, so after each
+ * drawing every playing player is put where its own embed is (review r1).
+ */
+class Players {
+  readonly slots = new Set<Slot>();
+  readonly playing = new Map<Player, Playing>();
+  constructor(readonly view: EditorView) {}
+  /** Whether its embed is still in the note, drawn or not: the same text in a code fence, say, is none (review r2). */
+  private there(p: Playing) {
+    const { state } = this.view, to = p.at + p.source.length;
+    if (p.at < 0 || state.sliceDoc(p.at, to) !== p.source || p.at < (state.field(frontmatterField, false)?.end ?? 0)) return false;
+    const tree = syntaxTree(state);
+    // Not parsed that far yet: asked again when it is.
+    let found = tree.length < to;
+    tree.iterate({ from: p.at, to, enter: (n) => { if ((n.name === "WikiLink" || n.name === "Image") && embedFrom(n) === p.at) found = true; } });
+    return found;
+  }
+  private spanOf = (slot: Slot) => sourceSpan(this.view, slot.dom, slot.length);
+  add(slot: Slot) {
+    this.slots.add(slot);
+    // A callout's or a table's text is painted apart from the editor's own drawing.
+    if (this.playing.size) queueMicrotask(() => this.settle());
+  }
+  /** Its embed is no longer drawn. */
+  remove(slot: Slot) {
+    this.slots.delete(slot);
+    const p = this.playing.get(slot.player);
+    if (p && this.there(p)) this.wait(slot.player);
+    else this.end(slot.player);
+  }
+  play(player: Player) {
+    const span = player.slot && this.spanOf(player.slot);
+    if (span) this.playing.set(player, { key: player.slot!.key, at: span.from, source: this.view.state.sliceDoc(span.from, span.to) });
+  }
+  /** It stopped playing: one that waits is not needed any more. */
+  paused(player: Player) {
+    if (this.playing.delete(player) && !player.slot) this.end(player);
+  }
+  private wait(player: Player) {
+    player.slot = null;
+    player.dom.hidden = true;
+    this.view.dom.append(player.dom);
+  }
+  private end(player: Player) {
+    this.playing.delete(player);
+    player.dom.remove();
+    player.stop();
+  }
+  private settle() {
+    for (const [player, p] of [...this.playing]) {
+      const from = player.slot;
+      const there = this.there(p);
+      const now = from && this.spanOf(from);
+      if (there && from && (!now || now.from === p.at)) continue;
+      const to = there ? [...this.slots].find((s) => s.key === p.key && this.spanOf(s)?.from === p.at) : undefined;
+      if (to) {
+        const other = to.player;
+        fill(to, player);
+        if (from) fill(from, other);
+        else if (this.playing.has(other)) this.wait(other);
+        else this.end(other);
+      } else {
+        if (there) this.wait(player);
+        else this.end(player);
+        if (from) fill(from, from.make());
+      }
+    }
+  }
+  update(u: ViewUpdate) {
+    if (!u.docChanged && syntaxTree(u.startState) === syntaxTree(u.state)) return;
+    for (const [player, p] of [...this.playing]) {
+      p.at = p.at < 0 ? -1 : u.changes.mapPos(p.at, 1, MapMode.TrackAfter) ?? -1;
+      if (!player.slot && !this.there(p)) this.end(player);
+    }
+  }
+  docViewUpdate() {
+    if (this.playing.size) this.settle();
+  }
+  destroy() {
+    for (const player of [...this.playing.keys()]) {
+      this.playing.delete(player);
+      if (!player.slot) this.end(player);
+    }
+  }
+}
+/** Show `player` in `slot`. Moved in one go, a playing one plays on. */
+function fill(slot: Slot, player: Player) {
+  slot.player = player;
+  player.slot = slot;
+  player.dom.hidden = false;
+  slot.dom.prepend(player.dom);
+}
+const players = ViewPlugin.fromClass(Players);
+
 /** "Edit this block" on an image: its source shows, path selected, until the selection moves. */
 export const editEmbed = StateEffect.define<number>();
 export const editingEmbed = StateField.define<number | null>({
@@ -141,6 +242,7 @@ export const editingEmbed = StateField.define<number | null>({
     for (const e of tr.effects) if (e.is(editEmbed)) return e.value;
     return tr.docChanged || tr.selection ? null : value;
   },
+  provide: () => players,
 });
 
 /**
@@ -287,14 +389,9 @@ export class MediaWidget extends DrawnWidget {
     const { path, size, kind } = this;
     if (!path || !host) return missingBox(`“${this.src}” could not be found.`);
     if (!canPlayMedia()) return missingBox(`${fileName(path)}: ${NO_PLAYER}`);
-    const el = document.createElement(kind);
-    el.controls = true;
-    el.preload = "metadata";
-    if (el instanceof HTMLVideoElement) el.playsInline = true;
-    if (size.width) el.style.width = `${size.width}px`;
-    if (kind === "video" && size.height && el instanceof HTMLVideoElement) el.height = size.height;
+    const all = view.plugin(players);
     const actions = editButton();
-    const dom = h("span", { class: `internal-embed block-embed media-embed is-${kind}` }, el, actions);
+    const dom = h("span", { class: `internal-embed block-embed media-embed is-${kind}` }, actions);
     actions.addEventListener("mousedown", (e) => {
       e.preventDefault();
       const at = view.posAtDOM(dom);
@@ -302,42 +399,65 @@ export class MediaWidget extends DrawnWidget {
       view.dispatch({ selection: EditorSelection.range(from, from + this.src.length), effects: editEmbed.of(at) });
       view.focus();
     });
-    let held: ReturnType<typeof host.media> | null = null;
-    let started = false;
-    const fail = (text: string) => {
-      if (held) dom.replaceChildren(text);
-    };
-    const load = () => {
-      started = false;
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-      held?.release();
-      if (el.parentElement !== dom) dom.replaceChildren(el, actions);
-      const mine = (held = host.media(path));
-      mine.url.then(
-        (url) => {
-          if (held !== mine) return;
-          started = true;
-          el.src = url;
-          dom.classList.add("is-loaded");
-        },
-        (err) => held === mine && fail(mediaFailText(err, kind)),
-      );
-    };
-    el.addEventListener("error", () => {
-      if (held && started) fail(MEDIA_PLAY_FAIL);
-    });
-    load();
-    const unwatch = host.watch(path, load);
-    onDestroy(dom, () => {
+    const make = () => mediaPlayer(host, path, kind, size, all);
+    const slot: Slot = { dom, key: JSON.stringify(this), length: this.length, player: make(), make };
+    fill(slot, slot.player);
+    all?.add(slot);
+    onDestroy(dom, () => (all ? all.remove(slot) : slot.player.stop()));
+    return dom;
+  }
+}
+
+function mediaPlayer(host: EmbedHost, path: string, kind: "audio" | "video", size: EmbedSize, all: Players | null): Player {
+  const el = document.createElement(kind);
+  el.controls = true;
+  el.preload = "metadata";
+  keepHotkeys(el);
+  if (el instanceof HTMLVideoElement) el.playsInline = true;
+  if (size.width) el.style.width = `${size.width}px`;
+  if (size.height && el instanceof HTMLVideoElement) el.height = size.height;
+  const dom = h("span", { class: "media-player" }, el);
+  let held: ReturnType<EmbedHost["media"]> | null = null;
+  let started = false;
+  const fail = (text: string) => {
+    if (held) dom.replaceChildren(text);
+  };
+  const load = () => {
+    started = false;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+    held?.release();
+    if (el.parentElement !== dom) dom.replaceChildren(el);
+    const mine = (held = host.media(path));
+    mine.url.then(
+      (url) => {
+        if (held !== mine) return;
+        started = true;
+        el.src = url;
+      },
+      (err) => held === mine && fail(mediaFailText(err, kind)),
+    );
+  };
+  el.addEventListener("error", () => {
+    if (held && started) fail(MEDIA_PLAY_FAIL);
+  });
+  load();
+  const unwatch = host.watch(path, load);
+  const player: Player = {
+    dom,
+    slot: null,
+    stop() {
       unwatch();
       el.pause();
       el.removeAttribute("src");
       held?.release();
-    });
-    return dom;
-  }
+      held = null;
+    },
+  };
+  el.addEventListener("play", () => all?.play(player));
+  el.addEventListener("pause", () => all?.paused(player));
+  return player;
 }
 
 type Span = { from: number; to: number };
@@ -675,7 +795,10 @@ export class PdfWidget extends DrawnWidget {
     const frame = createPdfFrame(fileName(path));
     // A |width is the most it takes: never wider than the note (see blocks.css).
     if (size.width) frame.style.maxWidth = `${size.width}px`;
-    if (size.height) frame.style.height = `${size.height}px`;
+    // "#page=2&height=300" after the name: the page it opens at, and its height, as in Obsidian.
+    const place = pdfPlace(this.src);
+    const height = size.height ?? place.height;
+    if (height) frame.style.height = `${height}px`;
     const actions = editButton();
     const dom = h("span", { class: "internal-embed block-embed pdf-embed" }, actions);
     actions.addEventListener("mousedown", (e) => {
@@ -703,7 +826,8 @@ export class PdfWidget extends DrawnWidget {
         (url) => {
           if (held !== mine) return;
           dom.replaceChildren(frame, actions);
-          showPdf(frame, url);
+          // Page 1 without one: the viewer would go to where the file was last left, in its tab or another embed.
+          showPdf(frame, pdfAt(url, place.page ?? 1));
           dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),

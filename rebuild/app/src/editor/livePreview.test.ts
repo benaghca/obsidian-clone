@@ -126,6 +126,16 @@ test("an audio or video embed is a player, a PDF is the document, and a script s
   expect(widgets.some((widget) => widget.src === "run.sh")).toBe(false);
 });
 
+// The editor refuses to draw a plugin's replacement over a line's end: such a note did not open (S1208 TD review r6).
+test("an image or a link over two lines hides nothing across the line's end", () => {
+  const text = "first\n\n![a\npicture](b.png) ![c](\nd.png) ![e\nf](https://g.h/i.png) ![j\nk](l.pdf) [see\nmore](\nNote.md)\n";
+  for (const reading of [true, false]) {
+    const { lp } = editor(text, 0, reading), hidden: string[] = [];
+    lp.decorations.between(0, text.length, (from, to, d) => void (!d.spec.class && to > from && hidden.push(text.slice(from, to))));
+    expect(hidden).toEqual(["[", "](", "Note.md)"]);
+  }
+});
+
 // S1208 SW (SR item 8): with the caret at the start of an embed's line, the line read "!" and a
 // drawn link. Obsidian shows the whole source there, as Grove does from inside the brackets.
 test("a caret on an embed's ! shows the embed's whole source, as one inside its brackets does", () => {
@@ -159,6 +169,8 @@ test("a bracketed word with no definition is text; a defined or full reference l
   expect(linked("See [ref] here.\n\n```\n[ref]: https://example.com\n```\n")).toEqual([]);
   expect(linked("See [ref] here.\n\n    [ref]: https://example.com\n")).toEqual([]);
   expect(linked("See [My  Ref] here.\n\n[my ref]: https://example.com\n")).toEqual(["My  Ref"]);
+  // TD review r7: a quote's mark is no part of a label that goes on to its next line.
+  expect(linked("See [my ref].\n\n> [My\n> Ref]: https://example.com\n")).toEqual(["my ref"]);
   // Read once per parse: a caret move keeps the labels found, an edit reads them again.
   const state = EditorState.create({ doc: "See [ref].\n\n[ref]: https://example.com\n", extensions: [markdownSyntax] });
   const moved = state.update({ selection: { anchor: 3 } }).state;

@@ -55,6 +55,7 @@ import {
 import { editorHost, type PropertyHost } from "./host";
 import { readingMode } from "./render";
 import { editable, keyInput, TYPE_ICONS, TYPE_NAMES, typeItems } from "./propertyFields";
+import { typeDates } from "./dateTyping";
 
 export type PropertiesDisplay = "visible" | "hidden" | "source";
 
@@ -174,6 +175,28 @@ export function openAlias(view: EditorView): boolean {
   return true;
 }
 
+// Date fields by the editor whose note they write (see leaveDate).
+const dateViews = new WeakMap<HTMLInputElement, EditorView>();
+const dateCancels = new WeakMap<HTMLElement, () => void>();
+
+/** Cancel what is typed in a date field: it shows its last committed value, and leaving it writes nothing. False for any other field. */
+export function cancelDate(field: HTMLElement): boolean {
+  const cancel = dateCancels.get(field);
+  cancel?.();
+  return !!cancel;
+}
+
+/**
+ * Leave a date field of `view`'s note that has focus, while `view` still shows that note: what was typed
+ * there is written on leaving (or dropped, if unfinished). Called before `view` shows another note, which
+ * takes the field off the page without a blur and would leave nowhere to write it. With no `view`, a
+ * focused date field of any note: the page is going (a reload), and gets no blur either.
+ */
+export function leaveDate(view?: EditorView) {
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement && dateViews.has(el) && (!view || dateViews.get(el) === view)) el.blur();
+}
+
 /**
  * `view` is about to show another note: a property still being typed for this one (in its block or
  * the File properties view) is written first, as leaving its field does. The swap takes the field
@@ -241,6 +264,8 @@ class Block {
   /** A row added with "Add property" whose key isn't written yet. */
   private pending: HTMLElement | null = null;
   private focusNext: FocusAt | null = null;
+  /** The date field whose own value is being written (render keeps its row). */
+  private writing: HTMLInputElement | null = null;
   /** Set while a field here is being left (its blur writes what was typed): where the focus goes, if known. */
   private left: { to: HTMLElement | null } | null = null;
   /** Values shown in their chosen type after "Display as ...?" (that type, by name). */
@@ -328,6 +353,8 @@ class Block {
    * then on its way to what was clicked, tabbed to or opened (the quick switcher), and taking it back
    * would send the next keys here. When that was a part of the row redrawn just now (Enter goes from a
    * value to its row), the same part of the new row has it; when it ended up nowhere, `focus` does.
+   * A date field's own write keeps its row (render), so a date left for nowhere stays left: the pane
+   * may be about to show another note (leaveDate).
    */
   private dispatch(change: Change, focus: FocusAt | null) {
     const left = this.left;
@@ -338,7 +365,7 @@ class Block {
     if (!focus || !left) return;
     if (left.to) {
       if (!left.to.isConnected) this.focus({ key: focus.key, part: left.to.dataset.part ?? "row" });
-    } else setTimeout(() => (!document.activeElement || document.activeElement === document.body) && this.focus(focus));
+    } else if (!this.writing?.isConnected) setTimeout(() => (!document.activeElement || document.activeElement === document.body) && this.focus(focus));
   }
 
   /** Draw the rows for the note's frontmatter now, keeping the ones that didn't change (and their focus). */
@@ -346,6 +373,11 @@ class Block {
     const fm = this.fm;
     const props = fm?.props ?? [];
     const active = document.activeElement as HTMLElement | null;
+    // A date field writing its own value (Chromium writes each part as it fills, while its focus moves between
+    // parts) keeps its row, unfocused by this, so the field stays on the part it is on.
+    const writing = this.writing?.closest<HTMLElement>(".property") ?? null;
+    const unvalued = (sig: string) => sig.split("\u0000").toSpliced(2, 1).join("\u0000");
+    let kept = false;
     const focusAt =
       this.focusNext ?? (active && this.rows.contains(active) ? { key: active.closest<HTMLElement>(".property")!.dataset.key!, part: active.dataset.part ?? "row" } : null);
     const old = new Map<string, HTMLElement>();
@@ -353,8 +385,13 @@ class Block {
     const next = props.map((p) => {
       const shown = this.shownAs(p);
       const sig = [p.key, p.type, JSON.stringify(p.value), shown.type, shown.want, shown.mismatch].join("\u0000");
-      const row = old.get(sig) ?? this.row(p);
-      old.delete(sig);
+      let row = old.get(sig);
+      if (!row && writing && old.get(writing.dataset.sig!) === writing && unvalued(writing.dataset.sig!) === unvalued(sig) && this.writing!.value === shown.value) {
+        row = writing;
+        kept = true;
+      }
+      row ??= this.row(p);
+      old.delete(row.dataset.sig!);
       row.dataset.sig = sig;
       return row;
     });
@@ -364,7 +401,7 @@ class Block {
     });
     if (this.pending) this.rows.append(this.pending);
     this.el.classList.toggle("is-empty", !props.length && !this.pending);
-    if (focusAt && !this.rows.contains(document.activeElement)) this.focus(focusAt);
+    if (focusAt && !kept && !this.rows.contains(document.activeElement)) this.focus(focusAt);
   }
 
   private focus({ key, part }: FocusAt) {
@@ -644,8 +681,21 @@ class Block {
         // The default step is 60s, which rejects a value that has seconds and draws a blank field.
         if (type === "datetime") input.step = "1";
         input.value = typeof value === "string" ? value : "";
-        input.addEventListener("change", () => input.validity.valid && set(input.value, "value"));
+        // A field taken off the page writes nothing: its row was replaced because the property changed
+        // under it (undo, the file changed on disk), or its editor shows another note now.
+        const commit = () => {
+          if (!input.validity.valid || !input.isConnected) return;
+          this.writing = input;
+          try {
+            set(input.value, "value");
+          } finally {
+            this.writing = null;
+          }
+        };
         input.addEventListener("keydown", (e) => e.key === "Enter" && leave(input));
+        // The field's only writer: typed dates, and the native change (picker, or digits the field took).
+        dateCancels.set(input, typeDates(input, commit));
+        dateViews.set(input, this.view);
         // Both values keep a calendar on the left. The native picker glyph is hidden and its click target covers that icon, so a datetime still opens the clock.
         const field = h("label", { class: "property-date" }, input, h("span", { class: "property-date-icon", "aria-hidden": "true" }, dateGlyph()));
         box.append(field);

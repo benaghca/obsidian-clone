@@ -85,7 +85,7 @@ export function formatLink(target: string, from: string | null, notes: NoteLike[
 }
 
 /** A link target without its #heading, with Markdown escapes and percent encoding decoded. */
-function bareTarget(target: string): string {
+export function bareTarget(target: string): string {
   const t = markdownURL(target.split("#")[0].trim());
   try {
     return /%[0-9a-f]{2}/i.test(t) ? decodeURIComponent(t) : t;
@@ -256,7 +256,8 @@ export function linkTargets(files: readonly { path: string; is_dir: boolean }[],
   };
 }
 
-const WIKILINK = /(!?)\[\[([^\]|#\n]*)(#[^\]|\n]*)?(\|[^\]\n]*)?\]\]/g;
+/** In a table the "|" is written "\|" (`[[Note\|alias]]`, `![[pic.png\|300]]`): its backslash is no part of the target (S1208 TH). */
+const WIKILINK = /(!?)\[\[([^\]|#\n]*?)(#[^\]|\n]*?)?(\\?\|[^\]\n]*)?\]\]/g;
 /**
  * A Markdown link from the end of its text: "](", then its destination, in `<angle brackets>` (group 1, spaces allowed) or
  * not (group 2, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them

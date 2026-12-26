@@ -4,9 +4,10 @@
 // Obsidian's; an unknown type looks like a note, titled after itself.
 // "[!type]-" starts folded and "[!type]+" open; the chevron (or the title)
 // folds and unfolds without touching the note (and it stays so while the
-// note is open, as in Obsidian). A click elsewhere in the box,
-// or its "Edit this block" button, puts the caret in it, which shows the
-// source (blocks.ts).
+// note is open, as in Obsidian, also as its text changes: a task ticked in
+// it, an edit). A click elsewhere in the box puts the caret at the text
+// clicked, and its "Edit this block" button in it, which shows the source
+// (blocks.ts).
 
 import type { EditorView } from "@codemirror/view";
 import { kept } from "../memo";
@@ -14,7 +15,7 @@ import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { fragmentOf, withCalloutFootnotes } from "./footnoteView";
 import { calloutParts } from "./calloutText";
-import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, release } from "./render";
+import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, release, textPosAt } from "./render";
 
 export { type CalloutHeader, calloutBody, calloutHeader } from "./calloutText";
 
@@ -41,11 +42,20 @@ export function calloutKind(type: string): { icon: IconName; color: string } {
   return { icon: kindIcon, color };
 }
 
-/** The callouts folded or unfolded by a click, by their text: drawn again (scrolled away and back), they stay so. */
-const toggled = new WeakMap<EditorView, Set<string>>();
+/** The callouts of embedded notes and cards folded or unfolded by a click, by the notes they are inside of. The note's own are kept by their block (`folds`). */
+const toggled = new WeakMap<EditorView, Map<string, Set<number>>>();
+/** While a callout paints its body: where the ones in it keep their folds, and where an offset into that body is in the outermost one's text. */
+let around: { folds: Set<number>; at(pos: number): number } | null = null;
 
 export class CalloutWidget extends BlockWidget {
+  /** Which callouts of this block a click folded or unfolded, by where they are in its text (0: itself). blocks.ts carries it over a change of the text. */
+  folds = new Set<number>();
   toDOM(view: EditorView) {
+    const own = !around && !this.chain.length && this.origin >= 0;
+    const folds = around?.folds ?? (own ? this.folds : kept(kept(toggled, view, () => new Map<string, Set<number>>()), this.chain.join("\n"), () => new Set<number>()));
+    const outer = around;
+    const place = (pos: number) => (own ? pos : outer ? outer.at(this.origin + pos) : this.origin + pos);
+    const key = place(0);
     // Its title and body, and where they are in its text (the PDF gate reads them the same way).
     const { header: found, titleAt, body, bodyAt } = calloutParts(this.text);
     const header = found!;
@@ -67,16 +77,23 @@ export class CalloutWidget extends BlockWidget {
     if (body.trim()) {
       // Its tasks can be ticked: line k of the body is line k + 1 of the callout.
       painted = withCalloutFootnotes(this.text, "body", owner, () => decorate(body, view, this.chain, (line) => this.tick(view, dom, line + 1)), at);
-      paintLines(painted, content);
+      around = { folds, at: (pos) => place(bodyAt(pos)!) };
+      try {
+        paintLines(painted, content);
+      } finally {
+        around = outer;
+      }
     }
     const fold = header.fold ? h("div", { class: "callout-fold" }, icon("chevron-down")) : null;
     if (fold) {
       title.append(fold);
       box.classList.add("is-collapsible");
-      box.classList.toggle("is-collapsed", (header.fold === "-") !== !!toggled.get(view)?.has(this.text));
+      box.classList.toggle("is-collapsed", (header.fold === "-") !== folds.has(key));
     }
     // The title folds and unfolds it (in Reading view too).
     const dom = this.box(view, "cm-callout", box, (e, dom) => {
+      const at = textPosAt(view, e.clientX, e.clientY);
+      if (at !== null && !(e.target as Element).closest(".embed-actions")) return at;
       const start = view.state.doc.lineAt(view.posAtDOM(dom));
       const row = (e.target as Element).closest<HTMLElement>(".callout-content > .cm-line[data-line]");
       if (!row) return start.from;
@@ -88,8 +105,7 @@ export class CalloutWidget extends BlockWidget {
       if ((e.target as Element).closest(".markdown-embed-link")) return true;
       if (!fold || !title.contains(e.target as Node)) return false;
       box.classList.toggle("is-collapsed");
-      const set = kept(toggled, view, () => new Set<string>());
-      if (!set.delete(this.text)) set.add(this.text);
+      if (!folds.delete(key)) folds.add(key);
       return true;
     });
     if (titleAt >= 0) titled.home = { dom, at: (pos) => titleAt + pos };

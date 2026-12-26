@@ -10,7 +10,7 @@ import { formatDate } from "../settings/dateFormat";
 import { isNoteFile, isUnder, noteName, parentDir, trimSlashes } from "../paths";
 import { propertyValue } from "../editor/properties";
 import { TYPE_ICONS } from "../editor/propertyFields";
-import { propertyIndex } from "../shell/propertyIndex";
+import { landingCount, propertyIndex } from "../shell/propertyIndex";
 import { vaultTags } from "../shell/vaultTags";
 import { tagsInText } from "../shell/linksTags";
 import { whereFromEvent, type Group, type Tab } from "../tabs";
@@ -21,8 +21,8 @@ import { createKanban } from "./kanban";
 import { createList } from "./list";
 import { columnControls, columnWidth, type ColumnSample, type ColumnWidthInput } from "./columns";
 import { cellEditor } from "./cells";
-import { baseModel, baseNoteFiles, noteKey, propertyId, viewGlyph, type Row } from "./model";
-import type { Reads, Value } from "./expression";
+import { baseModel, baseNoteFiles, noteKey, propertyId, propOf, viewGlyph, type Row } from "./model";
+import { shownItems, shownValue, type Reads, type Value } from "./expression";
 import { linkEntryOf } from "../links/linkDelta";
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { createGroupedView, runSliced, type Entry } from "./groups";
@@ -375,11 +375,12 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   });
   // Leaving a cell's field catches up on rebuilds held back while it had focus; other focus moves (Search, toolbar buttons) change no rows.
   el.addEventListener("focusout", e => { if (field(e.target)) setTimeout(() => { if (!gone && !editing()) schedule(); }, 0); });
-  function type(key: string, value?: Value): PropertyType {
+  /** `prop`: the row's property, whose own type counts when no note spells its name as the column does. */
+  function type(key: string, value?: Value, prop?: Property): PropertyType {
     if (key === "file.mtime" || key === "file.ctime") return "datetime";
     if (key === "file.tags") return "tags";
     if (key === "file.size" || typeof value === "number") return "number";
-    return types.get(noteKey(key)) ?? (Array.isArray(value) ? "list" : typeof value === "boolean" ? "checkbox" : "text");
+    return types.get(noteKey(key)) ?? prop?.type ?? (Array.isArray(value) ? "list" : typeof value === "boolean" ? "checkbox" : "text");
   }
   function columnSpec(key: string): ColumnWidthInput {
     const kind = type(key);
@@ -388,7 +389,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     // Opening still lets a bad list value fail the base. A fit skips that cell.
     if (list) for (const entry of selected) {
       const value = entry.context.get(key);
-      if (Array.isArray(value)) pills.push(value.map(item => String(item)));
+      if (Array.isArray(value)) pills.push(shownItems(value));
     }
     return { key, label: model!.label(key), sorted: model!.sorts.some(s => noteKey(s.property) === noteKey(key)), type: kind, pills };
   }
@@ -397,11 +398,11 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     let value: Value;
     try { value = entry.context.get(key); }
     catch (error) { return { kind: "text", text: error instanceof Error ? error.message : String(error) }; }
-    const prop = entry.row.props.find(p => p.key === noteKey(key));
+    const prop = propOf(entry.row.props, key);
     const want = index.host.typeOf(noteKey(key));
     if (prop && want && fits(prop, want)) value = asType(prop, want);
     if (value instanceof Error) return { kind: "text", text: String(value) };
-    const kind = type(key, value);
+    const kind = type(key, value, prop);
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       const p: Property = prop ?? { key: noteKey(key), type: kind, value: ["tags", "list", "aliases"].includes(kind) ? [] : kind === "checkbox" ? false : "", line: 0, count: 0 };
       const shown = fits(p, kind) ? kind : p.type;
@@ -412,7 +413,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     if (key === "file.name") return { kind: "text", text: String(value) };
     if (kind === "date" || kind === "datetime") return { kind };
     if (typeof value === "boolean") return { kind: "checkbox" };
-    if (Array.isArray(value)) return value.length ? { kind: "list", pills: value.map(item => String(item)) } : undefined;
+    if (Array.isArray(value)) return value.length ? { kind: "list", pills: shownItems(value) } : undefined;
     return { kind: "text", text: String(value) };
   }
   function sampleFrom(kind: string, value: Property["value"]): ColumnSample | undefined {
@@ -460,12 +461,12 @@ export function createBase(ws: Workspace, o: BaseOptions) {
   }
   function cell(key: string, entry: typeof selected[number]) {
     let value = entry.context.get(key);
-    const p = entry.row.props.find(p => p.key === noteKey(key)), want = index.host.typeOf(noteKey(key));
+    const p = propOf(entry.row.props, key), want = index.host.typeOf(noteKey(key));
     if (p && want && fits(p, want)) value = asType(p, want);
-    const kind = type(key, value), td = h("td", { "data-property": key, "data-value": value === null ? "" : String(value), "data-type": kind });
+    const kind = type(key, value, p), td = h("td", { "data-property": key, "data-value": value === null ? "" : shownValue(value), "data-type": kind });
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       td.classList.add("property"); td.tabIndex = -1;
-      td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, schedule, error));
+      td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, entry.row.readAt ?? landingCount(), schedule, error));
       // A primary click anywhere in an empty/text cell places the caret in its value.
       td.addEventListener("mousedown", e => {
         if (e.button !== 0 || e.target !== td) return;
@@ -480,7 +481,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
       const link = h("a", { class: "internal-link", onclick: open, onauxclick: (e: MouseEvent) => { if (e.button === 1) open(e); } }, String(value));
       link.href = entry.row.file.path; td.append(link);
     } else if (kind === "date" || kind === "datetime") {
-      const text = /Z$/.test(String(value)) ? formatDate(new Date(String(value)), "YYYY-MM-DDTHH:mm:ss") : String(value);
+      const shown = shownValue(value), text = /Z$/.test(shown) ? formatDate(new Date(shown), "YYYY-MM-DDTHH:mm:ss") : shown;
       const field = propertyValue(ws.editors.viewOf(group), {key, type:kind, value:text, line:0, count:0}, () => {});
       field.querySelectorAll("input").forEach(input => {input.readOnly = true; input.tabIndex = -1;});
       td.classList.add("bases-file-date"); td.append(field);
@@ -488,7 +489,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
       const checkbox = h("input", { type: "checkbox", "aria-label": model!.label(key) });
       checkbox.checked = value; checkbox.disabled = true; td.append(checkbox);
     } else if (Array.isArray(value)) {
-      for (const item of value) td.append(h("span", { class: "property-pill is-tag" }, String(item)));
+      for (const item of shownItems(value)) td.append(h("span", { class: "property-pill is-tag" }, item));
     } else td.textContent = String(value);
     return td;
   }
@@ -635,7 +636,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
           if (needsTags && ws.editors.isLoaded(file.path)) {
             allTags = tagsInText(ws.editors.doc(file.path)!.toString());
           }
-          return { file, props, tags: allTags, hasLink: link => {
+          return { file, props, readAt: index.readAt(properties, file.path), tags: allTags, hasLink: link => {
             const cacheKey = `${parentDir(file.path)}\0${link}`;
             if (!linkCache.has(cacheKey)) linkCache.set(cacheKey, ws.resolve(link.replace(/^\[\[|\]\]$/g, ""), file.path));
             // One note's entry, without building the whole maps (review 2).

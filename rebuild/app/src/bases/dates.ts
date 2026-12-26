@@ -126,9 +126,12 @@ export function durationMilliseconds(duration: FormulaDuration): number {
   return n;
 }
 
-export function datePart(date: FormulaDate, part: "year" | "month" | "day"): number {
+export const DATE_PARTS = ["year", "month", "day", "hour", "minute", "second"] as const;
+export type DatePart = typeof DATE_PARTS[number];
+export function datePart(date: FormulaDate, part: DatePart): number {
   const d = new Date(date.time);
-  return part === "year" ? d.getFullYear() : part === "month" ? d.getMonth() + 1 : d.getDate();
+  return part === "year" ? d.getFullYear() : part === "month" ? d.getMonth() + 1 : part === "day" ? d.getDate()
+    : part === "hour" ? d.getHours() : part === "minute" ? d.getMinutes() : d.getSeconds();
 }
 
 /** Reuse Grove's Moment-style formatter, adding fractional seconds/offset/epoch tokens. */

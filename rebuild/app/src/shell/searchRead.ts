@@ -7,7 +7,13 @@ import { api, type SearchNote, type FileEntry } from "../api";
 import { compareNames, type SortOrder } from "../paths";
 import type { Workspace } from "../workspace";
 
-export interface SearchRequest { query: string; matchCase: boolean; seq: number }
+export interface SearchRequest {
+  query: string;
+  matchCase: boolean;
+  seq: number;
+  /** The notes changed, not the search: read what is saved, without saving first. */
+  live?: boolean;
+}
 
 let mapBuilds = 0;
 let collatorSorts = 0;
@@ -112,7 +118,7 @@ export function searchReader(ws: Pick<Workspace, "editors">, receive: (request: 
         const mine = version;
         latest = null;
         try {
-          await ws.editors.flush();
+          if (!request.live) await ws.editors.flush();
           if (mine !== version) continue; // Input changed during the flush: send only the newest.
           const pending = api.searchNotes(request.query, request.matchCase, mine);
           const finished = pending.then(

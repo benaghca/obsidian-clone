@@ -42,10 +42,15 @@ export function createCalendarView(ws: Workspace): SideView {
   let active = false;
   let stale = true;
   let opening = false;
+  /** Today, as this calendar last knew it. */
+  let today = now;
+  let clock = 0;
   /** The note list and settings the dots were last counted from. */
   let counted: { notes: typeof ws.vault.notes; folder: string; format: string; days: Set<number> } | null = null;
 
+  /** Go to a month because someone asked: it is not followed anywhere (`catchUp`) in the same step. */
   function show(date: Date) {
+    catchUp();
     year = date.getFullYear();
     month = date.getMonth();
     stale = true;
@@ -64,6 +69,27 @@ export function createCalendarView(ws: Workspace): SideView {
     const next = dailyNoteDays(ws.vault.notes, folder, format);
     counted = { notes: ws.vault.notes, folder, format, days: next };
     return next;
+  }
+
+  /**
+   * After midnight today moves on, and the month with it if it was today's month that showed; another month
+   * someone went to stays. Before every paint, whatever it is for: once a paint has marked the new day,
+   * nothing is left to say that the old month was today's. True when the day changed.
+   */
+  function catchUp(): boolean {
+    const now = new Date();
+    if (now.toDateString() === today.toDateString()) return false;
+    if (year === today.getFullYear() && month === today.getMonth()) {
+      year = now.getFullYear();
+      month = now.getMonth();
+    }
+    today = now;
+    return true;
+  }
+
+  /** Looked at every half minute rather than timed for midnight: a timer does not count the hours a laptop was asleep. */
+  function follow() {
+    if (catchUp()) paint();
   }
 
   function mark() {
@@ -86,12 +112,12 @@ export function createCalendarView(ws: Workspace): SideView {
 
   function paint() {
     if (!active) return;
+    catchUp();
     stale = false;
     const daily = settings.get("daily-notes.json");
     const weekStart: WeekStart = daily.weekStart === "sunday" ? "sunday" : "monday";
     const present = days();
     const open = dailyNoteTime(ws.active.path, daily.folder, daily.format);
-    const today = new Date();
     title.textContent = monthTitle(year, month);
     names.replaceChildren(...weekdayLabels(weekStart).map((label) => h("span", {}, label)));
     const buttons: HTMLButtonElement[] = [];
@@ -137,7 +163,10 @@ export function createCalendarView(ws: Workspace): SideView {
     setActive(next: boolean) {
       if (next === active) return;
       active = next;
-      if (active && stale) paint();
+      clearInterval(clock);
+      if (!active) return;
+      if (catchUp() || stale) paint();
+      clock = window.setInterval(follow, 30_000);
     },
   };
 }

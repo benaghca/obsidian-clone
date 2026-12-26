@@ -19,9 +19,10 @@ import { sourceVault } from "../vaultRoot";
 import { trackWork } from "../editGate";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
-import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
-import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
+import { canPlayMedia, keepHotkeys, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
+import { fileName, isNoteFile, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
+import { pdfAt } from "../pdfPlace";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
 import { dragPointer, fieldError, h, iconButton } from "./dom";
@@ -147,7 +148,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         },
         openMissing: (name, where) => void ws.openLink(name, where || (local ? "tab" : false), ws.groupOf(tab)),
         searchTag: (tag) => extras.searchTag(tag),
-        menu: (path, at) => showMenu(menus().graphNode(path), at),
+        // A canvas or a base has its file's menu: "Merge" is for notes.
+        menu: (path, at) => showMenu(isNoteFile(path) ? menus().graphNode(path) : menus().link(path, true), at),
       });
       g = { view, type: tab.type!, file: tab.viewFile ?? null };
       graphs.set(tab, g);
@@ -623,79 +625,94 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     new ResizeObserver(() => fitEmptyLabels()).observe(empty);
     new MutationObserver(() => fitEmptyLabels()).observe(empty, { subtree: true, characterData: true, childList: true });
 
-    // An image tab: the picture at its own size, centred, through the same blob: URLs as embeds.
+    // An image tab: the picture at its own size, centred, through the same blob: URLs as embeds. Read again when the
+    // file changes, and a file that is gone says so: the tab went on showing the old picture (S1208 TH).
     const picture = h("img", { alt: "" });
     const imageView = h("div", { class: "view-content image-container" }, picture);
-    let shownImage: { path: string; held: ReturnType<typeof ws.embeds.image> } | null = null;
+    let shownImage: { path: string; stop(): void } | null = null;
     function renderImage(path: string | null) {
       if (shownImage?.path === path) return;
-      shownImage?.held.release();
+      shownImage?.stop();
       shownImage = null;
       picture.removeAttribute("src");
       if (!path) return;
-      const held = ws.embeds.image(path);
-      shownImage = { path, held };
-      void held.url.then((url) => shownImage?.held === held && (picture.src = url), () => {});
+      let held: ReturnType<typeof ws.embeds.image> | null = null;
+      const load = () => {
+        held?.release();
+        const mine = (held = ws.embeds.image(path));
+        mine.url.then(
+          (url) => {
+            if (held !== mine) return;
+            picture.src = url;
+            imageView.replaceChildren(picture);
+          },
+          () => held === mine && imageView.replaceChildren(h("p", { class: "media-fail" }, `“${fileName(path)}” can't be shown. It may have been moved or deleted.`)),
+        );
+      };
+      const unwatch = ws.embeds.watch(path, load);
+      shownImage = { path, stop: () => { unwatch(); held?.release(); held = null; } };
+      load();
     }
 
-    // A recording: one player, from the same blob: URLs as an embed. Over the size cap, a short message.
-    // A vault change drops the holder and reads again, including after a failed read.
+    // A recording: one player a tab, from the same blob: URLs as an embed. Over the size cap, a short message.
+    // A vault change drops the holder and reads again, including after a failed read. The player stays while its tab
+    // is open: it plays on, and keeps its place, while the pane shows another tab (S1208 TH).
     const mediaView = h("div", { class: "view-content media-view" });
     mediaView.hidden = true;
-    let shownMedia: { path: string; kind: "audio" | "video"; held: ReturnType<typeof ws.embeds.media>; el: HTMLMediaElement } | null = null;
-    let mediaWatch: (() => void) | null = null;
-    function stopMedia() {
-      mediaWatch?.();
-      mediaWatch = null;
-      if (shownMedia) {
-        shownMedia.el.pause();
-        shownMedia.el.removeAttribute("src");
-        shownMedia.el.load();
-        shownMedia.held.release();
-        shownMedia = null;
+    const players = new Map<Tab, { path: string; kind: "audio" | "video"; box: HTMLElement; stop(): void }>();
+    function mediaPlayer(path: string, kind: "audio" | "video") {
+      const box = h("div", { class: "media-player" });
+      const fail = (text: string) => box.replaceChildren(h("p", { class: "media-fail" }, text));
+      if (!canPlayMedia()) {
+        fail(NO_PLAYER);
+        return { path, kind, box, stop: () => {} };
       }
-      mediaView.replaceChildren();
-    }
-    function renderMedia(path: string | null, kind: "audio" | "video" | null) {
-      if (shownMedia && shownMedia.path === path && shownMedia.kind === kind) return;
-      stopMedia();
-      if (!path || !kind) return;
-      if (!canPlayMedia()) { mediaView.append(h("p", { class: "media-fail" }, NO_PLAYER)); return; }
       const el = document.createElement(kind);
       el.controls = true;
       el.preload = "metadata";
+      keepHotkeys(el);
       if (el instanceof HTMLVideoElement) el.playsInline = true;
+      let held: ReturnType<typeof ws.embeds.media> | null = null;
       let armed = false;
-      el.addEventListener("error", () => {
-        if (shownMedia?.el === el && armed) mediaView.replaceChildren(h("p", { class: "media-fail" }, MEDIA_PLAY_FAIL));
-      });
-      const show = (held: ReturnType<typeof ws.embeds.media>) => {
-        shownMedia = { path, kind, held, el };
-        void held.url.then(
-          (url) => {
-            if (shownMedia?.held !== held) return;
-            mediaView.replaceChildren(el);
-            armed = true;
-            el.src = url;
-          },
-          (err) => {
-            if (shownMedia?.held !== held) return;
-            mediaView.replaceChildren(h("p", { class: "media-fail" }, mediaFailText(err, kind)));
-          },
-        );
-      };
-      mediaView.append(el);
-      show(ws.embeds.media(path));
-      mediaWatch = ws.embeds.watch(path, () => {
-        if (!shownMedia || shownMedia.path !== path || shownMedia.el !== el) return;
+      el.addEventListener("error", () => armed && fail(MEDIA_PLAY_FAIL));
+      const drop = () => {
         armed = false;
         el.pause();
         el.removeAttribute("src");
         el.load();
-        shownMedia.held.release();
-        mediaView.replaceChildren(el);
-        show(ws.embeds.media(path));
-      });
+        held?.release();
+        held = null;
+      };
+      const load = () => {
+        drop();
+        box.replaceChildren(el);
+        const mine = (held = ws.embeds.media(path));
+        mine.url.then(
+          (url) => {
+            if (held !== mine) return;
+            armed = true;
+            el.src = url;
+          },
+          (err) => held === mine && fail(mediaFailText(err, kind)),
+        );
+      };
+      load();
+      const unwatch = ws.embeds.watch(path, load);
+      return { path, kind, box, stop: () => { unwatch(); drop(); } };
+    }
+    function renderMedia(tab: Tab | null, path: string | null, kind: "audio" | "video" | null) {
+      for (const [t, p] of players) {
+        if (tab && group.tabs.includes(t) && t.type === p.kind && t.viewFile === p.path) continue;
+        p.stop();
+        p.box.remove();
+        players.delete(t);
+      }
+      if (tab && path && kind && !players.has(tab)) {
+        const p = mediaPlayer(path, kind);
+        players.set(tab, p);
+        mediaView.append(p.box);
+      }
+      for (const [t, p] of players) p.box.hidden = t !== tab;
     }
 
     // A PDF: the iframe is attached only after the bytes succeed, so a failed read never navigates.
@@ -713,8 +730,9 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       shownPdf = null;
       pdfView.replaceChildren();
     }
-    function renderPdf(path: string | null) {
-      if (shownPdf?.path === path) return;
+    /** `page`: the page to open at. Without one the viewer goes back to where that file was left. */
+    function renderPdf(path: string | null, page?: number) {
+      if (shownPdf?.path === path && !page) return;
       stopPdf();
       if (!path) return;
       const show = (held: ReturnType<typeof ws.embeds.media>) => {
@@ -724,7 +742,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             if (shownPdf?.held !== held) return;
             pdfFrame.title = fileName(path);
             pdfView.replaceChildren(pdfFrame);
-            showPdf(pdfFrame, url);
+            showPdf(pdfFrame, pdfAt(url, page));
+            page = undefined;
           },
           (err) => {
             if (shownPdf?.held !== held) return;
@@ -806,8 +825,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       mediaView.hidden = !mediaPath;
       pdfView.hidden = !pdfPath;
       renderImage(image);
-      renderMedia(mediaPath, mediaKindNow);
-      renderPdf(pdfPath);
+      renderMedia(tab, mediaPath, mediaKindNow);
+      renderPdf(pdfPath, pdfPath ? ws.takePdfPage(tab) : undefined);
       for (const child of [...leaf.children]) if (child.classList.contains("graph-view") && child !== graph?.el) child.remove();
       if (graph && graph.el.parentElement !== leaf) leaf.append(graph.el);
       const pathChanged = path !== titlePath;
@@ -1097,7 +1116,21 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     const el = h("div", { class: "workspace-tabs" }, strip.el, leaf);
     // A press or focus anywhere in a pane makes it the active one.
     const activate = () => ws.focusGroup(group);
-    el.addEventListener("pointerdown", activate, true);
+    el.addEventListener("pointerdown", (e) => {
+      if (group === ws.activeGroup) return;
+      const target = e.target as Element;
+      // Closing a tab here (its button, a middle click), or unpinning or unlinking it, leaves the pane being
+      // worked in as it is, as in Obsidian.
+      if (target.closest(".workspace-tab-header") && (e.button === 1 || target.closest(".workspace-tab-header-inner-close-button, .workspace-tab-header-status-icon"))) return;
+      activate();
+      // A press on the tabs or the header keeps the focus where it is. Left in the pane that is no longer the
+      // active one, typing went there while every command acted on this one.
+      if (!target.closest(".workspace-tab-header-container, .view-header")) return;
+      const typing = document.activeElement?.closest(".workspace-tabs");
+      if (!typing || typing === el) return;
+      if (ws.active.path) ws.view.focus();
+      else (document.activeElement as HTMLElement).blur();
+    }, true);
     el.addEventListener("focusin", activate);
 
     return {
@@ -1121,7 +1154,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         backlinks?.setActive(false);
         linksTab?.setActive(false);
         renderImage(null);
-        renderMedia(null, null);
+        renderMedia(null, null, null);
         renderPdf(null);
         canvas?.dispose();
         drawing?.dispose();

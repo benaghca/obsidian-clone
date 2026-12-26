@@ -48,7 +48,8 @@
 }
 :is(.cm-callout, .cm-table-widget, .image-embed):hover > .embed-actions,
 :is(.media-embed.is-audio, .media-embed.is-video, .pdf-embed):hover > .embed-actions,
-.cm-codeblock-begin:hover .copy-code-button {
+.cm-codeblock-begin:hover .copy-code-button,
+.copy-code-button:is(.is-shown, :focus-visible) {
   opacity: 1;
 }
 /* Hidden controls in rendered blocks, collapsed bodies and empty embed titles. */
@@ -259,6 +260,10 @@
 .media-embed.is-audio audio {
   width: min(520px, 100%);
 }
+/* A column as narrow as its text left the player no room for its play button. */
+:is(td, th) .media-embed.is-audio audio {
+  min-width: 300px;
+}
 .media-embed.is-video video,
 .view-content.media-view video {
   max-width: 100%;
@@ -266,6 +271,9 @@
 }
 .media-embed.is-video video {
   max-height: 70vh;
+}
+.media-player:not([hidden]) {
+  display: contents;
 }
 .view-content.media-view {
   display: flex;
