@@ -4,7 +4,7 @@ export const mapping = (v: Yaml | undefined): Record<string, Yaml> => v !== null
 
 // Comments and map separators only count outside quoted scalars.
 function boundary(text: string, marker: string) {
-  let quote = "";
+  let quote = "", start = true, flow = marker === ",";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quote) {
@@ -13,11 +13,15 @@ function boundary(text: string, marker: string) {
         if (quote === "'" && text[i + 1] === "'") i++;
         else quote = "";
       }
-    } else if ((ch === '"' || ch === "'") && (i === 0 || !/[\w]/.test(text[i - 1]))) {
-      // A quote opens a value only where one starts. Later in a plain value (`The '90s`) an unpaired one is a letter.
-      if (/(?:^|[:,\-[{])\s*$/.test(text.slice(0, i)) || text.includes(ch, i + 1)) quote = ch;
+      continue;
     }
-    else if (ch === marker && (marker === "," || (marker === "#" ? i === 0 || /\s/.test(text[i - 1]) : i + 1 === text.length || /\s/.test(text[i + 1])))) return i;
+    if (/\s/.test(ch)) continue;
+    const colon = ch === ":" && (i + 1 === text.length || /\s/.test(text[i + 1]));
+    if (ch === marker && (marker === "," || colon || (ch === "#" && (i === 0 || /\s/.test(text[i - 1]))))) return i;
+    // Commas only separate flow items. A dash inside a plain scalar is literal too.
+    if (start && (ch === '"' || ch === "'")) quote = ch;
+    if (start && ch === "[") flow = true;
+    start = colon || (flow && ch === ",") || (start && (ch === "[" || (ch === "-" && /\s/.test(text[i + 1]))));
   }
   if (quote) throw Error("Unclosed quoted value");
   return -1;

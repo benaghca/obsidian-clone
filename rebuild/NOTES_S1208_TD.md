@@ -333,3 +333,9 @@ Add view and `writeTop` now include every block scalar row when scanning forward
 Four tests in `src/bases/write.test.ts` compare the complete output and reopen it for both writers and both characters. All four failed on e8ef933b and passed with the fix.
 
 Through `gheavy`, `tsc --noEmit` and `npm run audit:offline` passed. Vitest passed all 2446 tests with three workers after separate failures in the editor caret and scene timing tests on two default runs. The sandbox denied the loopback listener for `test-s1208-td.mjs` (EPERM on 127.0.0.1). The approval request failed, so browser behavior remains unverified.
+
+## Review r17 fixes
+
+The YAML scanner now opens quotes only at scalar starts. An apostrophe in a plain display name such as `The '90s` no longer hides a comment like `# Bob's shelf`. The sibling rename tests compare the complete saved file and reopen all three labels, including a quoted label with a literal #. All three cases failed on 85a3da84 and passed with the fix.
+
+Through `gheavy`, `tsc --noEmit`, Vitest with four workers (2449 tests), and `npm run audit:offline` passed. A temporary adapter opened the existing shared lock read-only for exclusive locking, and local links allowed writable Vite caches. The sandbox blocked the browser test listener on 127.0.0.1 (EPERM) and the approval request failed, so browser behavior remains unverified.

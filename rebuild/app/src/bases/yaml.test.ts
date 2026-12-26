@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
 import { addView, writeTop, writeView } from "./write";
 import { writeViewSetting } from "./groups";
-import { readYaml } from "./yaml";
+import { mapping, readYaml } from "./yaml";
+import { baseModel } from "./model";
 
 // S1208 TD: .base files Obsidian writes or reads that Grove refused to open.
 it("reads a formula of several lines, as Obsidian writes it", () => {
@@ -347,4 +348,29 @@ it("fills views that are empty, however that is written, and keeps the comment t
     }
     expect(outs.map((out) => readYaml(out).views)).toEqual([[{ ...table, limit: 5 }], [{ ...table, groupBy: { property: "note.a" } }], [table, { type: "table", name: "Two" }]]);
   }
+});
+
+it.each(["The '90s", "Hits, '90s", "Mid-'90s"])("keeps comments out of %s during a sibling rename", era => {
+  const views = "views:\n- type: table\n  order: [note.status, note.era, note.rank]\n";
+  const source = `properties:
+  note.status:
+    displayName: |-
+      Status
+  note.era:
+    displayName: ${era} # Bob's shelf
+  note.rank:
+    displayName: 'Rank # one'
+` + views;
+  const props = mapping(baseModel(source).root.properties);
+  const output = writeTop(source, "properties", { ...props, "note.status": { displayName: "State" } });
+  expect(output).toBe(`properties:
+  note.status:
+    displayName: State
+  note.era:
+    displayName: ${era}
+  note.rank:
+    displayName: "Rank # one"
+` + views);
+  const reopened = baseModel(output);
+  expect(["note.status", "note.era", "note.rank"].map(key => reopened.label(key))).toEqual(["State", era, "Rank # one"]);
 });
