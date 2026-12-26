@@ -135,7 +135,9 @@ export class SettingsStore {
    * An insert does not floor the group it names: another insert into that group is not the same one.
    * A placement is floored by creation time and every field but the title, so two bookmarks that
    * share a path do not cancel each other. The path key still carries that placement, so an older
-   * removal of the path loses to it.
+   * removal of the path loses to it. An identical snapshot records those floors too: the batches
+   * stay, and without them an older removal replays first and the placement has nothing to move.
+   * A placement into a removed group, including one nested inside the drop, is rejected as an insert is.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
@@ -613,10 +615,12 @@ export class SettingsStore {
    * so an older insert aimed at one of them is not played back at the root. A newer insert still applies.
    * Landing an insert does not remember the group under presence, so a second insert into that group stays.
    * When the written list is already the one on screen, the batches stay (replaying them onto that
-   * snapshot would apply them twice), but a covered removal is still remembered. Otherwise a delayed
-   * older insert into a dropped group changes what the group holds, and the drop no longer applies.
-   * A placement floor is per bookmark, creation time included, so another file with the same path
-   * keeps a move of its own.
+   * snapshot would apply them twice), but a covered removal is still remembered, and so is a covered
+   * placement and the path floor that records it. Otherwise a delayed older insert into a dropped
+   * group changes what the group holds, and the drop no longer applies; an older removal of a placed
+   * path replays first and the placement has nothing left to move. A placement into a removed group,
+   * or into a group inside it, is rejected the same way as an insert. A placement floor is per
+   * bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -624,6 +628,7 @@ export class SettingsStore {
     const before = JSON.stringify(this.bookmarkList);
     // The list on screen is already this snapshot, so the batches still rebuild it. Replaying them onto it would apply them twice.
     // A covered removal still leaves its absence floor, including every group inside a drop.
+    // A covered placement leaves its floor too, and the path floor, so an older removal cannot delete it.
     if (before === JSON.stringify(items)) {
       this.noteCoveredBookmarkFloors(items, true);
       return;
@@ -643,13 +648,18 @@ export class SettingsStore {
       if (!floors) return false;
       for (const [landed, floor] of floors) {
         if (removalOnly && landed !== "absence") continue;
-        if (bookmarkOrderBefore(order, floor) && effects.some((earlier) => effectSupersedes(landed, earlier))) return true;
+        // A removed destination rejects a placement as well as an insert. A removal of the bookmark
+        // itself does not: absence does not supersede placement on the bookmark's own key.
+        const undone = (earlier: BookmarkEffect) => effectSupersedes(landed, earlier) || (removalOnly && earlier === "placement");
+        if (bookmarkOrderBefore(order, floor) && effects.some(undone)) return true;
       }
       return false;
     };
     if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
-    // The group an insert names is shared with every sibling insert. Only a removal of that group rejects it.
-    const removal = insertRemovalKey(op);
+    // The group an insert or a placement names is shared with every sibling aimed there.
+    // Only a removal of that group rejects it, including a group nested inside a drop.
+    // Absence does not otherwise supersede a placement, so the destination check does that itself.
+    const removal = destinationRemovalKey(op);
     return removal !== null && blocked(removal, true);
   }
 
@@ -687,8 +697,10 @@ export class SettingsStore {
 
   /**
    * Remember covered effects `snapshot` contains, walking batches in replay order.
-   * `absenceOnly` stores removals and nothing else. An identical snapshot keeps its batches, and
-   * only those floors stop a delayed insert from undoing a drop. Returns the ops the snapshot contains.
+   * `absenceOnly` stores removals and placements, and nothing else. An identical snapshot keeps its
+   * batches. Removal floors stop a delayed insert from undoing a drop. A placement floor, and the
+   * path floor recorded with it, stop an older removal from deleting the bookmark that place landed.
+   * Returns the ops the snapshot contains.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceOnly: boolean): Set<BookmarkOp> {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -709,7 +721,9 @@ export class SettingsStore {
         const after = applyBookmarkOps(structuredClone(cursor) as unknown[], [op]);
         if (bookmarkEffectContained(op, before, after, snapshot)) {
           contained.add(op);
-          if (!absenceOnly || effectsOf(op).includes("absence")) this.raiseBookmarkFloor(change, op, index);
+          // Placements too: an identical snapshot used to remember only removals, so an older removal
+          // of the placed path replayed first and the placement lost its target.
+          if (!absenceOnly || effectsOf(op).includes("absence") || op.op === "place") this.raiseBookmarkFloor(change, op, index);
           // The group is gone, and so is every group it held. An older insert into one of them would
           // otherwise land at the root, because the target is no longer there.
           if (op.op === "drop") this.raiseEffectFloor(descendantGroupKeys(before, op), ["absence"], this.bookmarkOrder(change, op, index));
@@ -959,10 +973,11 @@ function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): bool
 
 /**
  * Identity of the bookmark an op changes. Ops that share one do not commute: an older add and a later
- * remove of the same path, a move's old and new paths, or two tree edits of one entry. An insert's
- * destination group is not an identity. Sibling inserts share it, and only a removal is checked there.
- * A placement is the bookmark bookmarkTree would find for it: creation time and every field but the
- * title. Another file that only shares the path is not this one.
+ * remove of the same path, a move's old and new paths, or two tree edits of one entry. An insert's or
+ * a placement's destination group is not an identity. Siblings share it, and only a removal of that
+ * group is checked there, including a group nested inside a drop. A placement is the bookmark
+ * bookmarkTree would find for it: creation time and every field but the title. Another file that only
+ * shares the path is not this one.
  */
 function bookmarkOpKeys(op: BookmarkOp): string[] {
   if (op.op === "add") return [pathKey(op.item.path)];
@@ -973,15 +988,21 @@ function bookmarkOpKeys(op: BookmarkOp): string[] {
   return refKeys(op.item.sig);
 }
 
-/** The group an insert was aimed at, when that is not the inserted entry itself. */
-function insertRemovalKey(op: BookmarkOp): string | null {
-  if (op.op !== "insert" || !op.into) return null;
+/**
+ * The group an insert or a placement was aimed at, when that is not the entry itself.
+ * A removal of that group rejects the op. The entry's own key is not a destination: a group
+ * placed into itself is not rejected for naming its own removal.
+ */
+function destinationRemovalKey(op: BookmarkOp): string | null {
+  if ((op.op !== "insert" && op.op !== "place") || !op.into) return null;
   const into = groupRemovalKey(itemFromSig(op.into.sig));
-  if (!into || itemKeys(op.item).includes(into)) return null;
+  if (!into) return null;
+  const own = op.op === "insert" ? itemKeys(op.item) : refKeys(op.item.sig);
+  if (own.includes(into)) return null;
   return into;
 }
 
-/** Identity of a group a drop removed, shared with an insert's `into` ref. */
+/** Identity of a group a drop removed, shared with an insert's or a placement's `into` ref. */
 function groupRemovalKey(item: Record<string, unknown> | null): string | null {
   if (!item || item.type !== "group") return null;
   if (typeof item.ctime !== "number" && typeof item.ctime !== "string") return null;

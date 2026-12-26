@@ -193,3 +193,7 @@ A landed insert into a group no longer records a presence floor on that group, s
 ## Reconciliation r7
 
 Dropping a group still records an absence floor when the written list is already the one on screen, including each group inside it, so a delayed older insert cannot bring the drop back by changing what the group holds. A placement floor is per bookmark: creation time and every field but the title. Two bookmarks that share a path and were created apart do not cancel each other's moves. An older removal of that path still loses to the placement that landed.
+
+## Reconciliation r8
+
+An ordinary flush, where the written list is already the one on screen, also records a placement floor and the path floor that goes with it. An older removal of that path no longer replays first and leaves the placement with nothing to move. A placement into a removed group is rejected the same way an insert is, for the group itself and for a group inside it, so an older place cannot change what the drop holds and bring the group back.
