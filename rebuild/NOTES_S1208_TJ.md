@@ -233,3 +233,7 @@ A covered drop that a changed snapshot already contains is kept as identity evid
 ## Reconciliation r17
 
 An identical adoption prunes a covered drop whose group or bookmark has come back, so a later disappearance is not that drop. A chain that is still open renames the survivor again. A covered drop is remembered by the rename identities it took, at the path each rename recorded. A different file in the dropped group does not account for a renamed bookmark outside it, even when the creation time is the same or both are missing.
+
+## Reconciliation r18
+
+A bookmark a covered drop took counts as back only on a path its renames tracked. An unrelated file with the same creation time, or with none, does not clear that evidence, so the chain still retires once the survivor arrives. A later file that puts the survivor on the original path leaves it there. The same bookmark back on a tracked path still clears the drop, and an open chain renames it.
