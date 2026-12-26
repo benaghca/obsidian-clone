@@ -69,7 +69,7 @@ test("text goes into YAML and comes back the same, or not at all (S1208 TI revie
   expect(fromYaml('\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41', "double")).toBe("\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41");
 });
 
-test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r8)", () => {
+test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r10)", () => {
   const at = (...lines: string[]) => yamlTexts(["---", "x: '@'", ...lines, "---"])(1, 4);
   expect(at("a: 'b'")).toBe("single");
   for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"],
@@ -96,6 +96,19 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ['a: {!str Null: 1, "Null": 2}'], ['a: {"Null": 1, !str Null: 2}'], ['a: {! Null: 1, "Null": 2}'], ['a: {"Null": 1, ! Null: 2}'],
     ['a: {!!Str Null: 1, "Null": 2}'], ['a: {"Null": 1, !!Str Null: 2}'], ['a: {!<tag:yaml.org,2002:str> Null: 1, "Null": 2}'], ['a: {"Null": 1, !<tag:yaml.org,2002:str> Null: 2}'],
     ['a: {!!str"Null": 1, "Null": 2}'],
+    // A capitalization the core schema does not name is that string, in either order. So is a number it does not resolve (review r10).
+    ['a: {!!str TrUe: 1, TrUe: 2}'], ['a: {TrUe: 1, !!str TrUe: 2}'], ["!!str TrUe: 1", "TrUe: 2"], ["TrUe: 1", "!!str TrUe: 2"],
+    ['a: {!!str FaLse: 1, FaLse: 2}'], ['a: {FaLse: 1, !!str FaLse: 2}'],
+    ['a: {!!str nUll: 1, nUll: 2}'], ['a: {nUll: 1, !!str nUll: 2}'],
+    ['a: {!!str 0X10: 1, 0X10: 2}'], ['a: {0X10: 1, !!str 0X10: 2}'],
+    ['a: {!!str 0b10: 1, 0b10: 2}'], ['a: {0b10: 1, !!str 0b10: 2}'],
+    ['a: {!!str 0B10: 1, 0B10: 2}'], ['a: {0B10: 1, !!str 0B10: 2}'],
+    ['a: {!!str 0O10: 1, 0O10: 2}'], ['a: {0O10: 1, !!str 0O10: 2}'],
+    ['a: {!!str .iNf: 1, .iNf: 2}'], ['a: {.iNf: 1, !!str .iNf: 2}'],
+    // The spellings the core schema does name still compare.
+    ['a: {true: 1, TRUE: 2}'], ['a: {False: 1, FALSE: 2}'], ['a: {NULL: 1, ~: 2}'],
+    ['a: {0x10: 1, 16: 2}'], ['a: {0o10: 1, 8: 2}'], ['a: {0xAb: 1, 171: 2}'],
+    ['a: {.inf: 1, .Inf: 2}'], ['a: {+.inf: 1, .INF: 2}'], ['a: {-.inf: 1, -.INF: 2}'], ['a: {.nan: 1, .NAN: 2}'],
     ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
@@ -106,7 +119,12 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ['a: {"\\U00000042": 1, "A": 2}'], ['a: {"\\U0000F600": 1, "\\U0001F600": 2}'],
     // `!!str Null` is the string "Null", not null, and `!!str 1.0` is not the number 1 (review r9).
     ['a: {!!str Null: 1, ~: 2}'], ['a: {~: 1, !!str Null: 2}'], ['a: {!!str 1.0: 1, 1: 2}'], ['a: {1: 1, !!str 1.0: 2}'],
-    ['a: {!!str True: 1, true: 2}'], ['a: {true: 1, !!str True: 2}'], ['a: {!!str Note: 1, "Null": 2}'], ['a: {&a !!str Note: 1, b: 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
+    ['a: {!!str True: 1, true: 2}'], ['a: {true: 1, !!str True: 2}'], ['a: {!!str Note: 1, "Null": 2}'], ['a: {&a !!str Note: 1, b: 2}'],
+    // `TrUe` is not true, `0X10` is not 16, `0b10` is not 2, and `.iNf` is not infinity (review r10).
+    ['a: {!!str TrUe: 1, true: 2}'], ['a: {true: 1, !!str TrUe: 2}'], ['a: {TrUe: 1, true: 2}'], ['a: {nUll: 1, null: 2}'], ['a: {FaLse: 1, false: 2}'],
+    ['a: {!!str 0X10: 1, 16: 2}'], ['a: {0X10: 1, 16: 2}'], ['a: {!!str 0x10: 1, 0x10: 2}'], ['a: {0x10: 1, !!str 0x10: 2}'],
+    ['a: {!!str 0b10: 1, 2: 2}'], ['a: {0b10: 1, 2: 2}'], ['a: {!!str 0B10: 1, 2: 2}'], ['a: {0O10: 1, 8: 2}'], ['a: {!!str 0O10: 1, 8: 2}'],
+    ['a: {!!str .Inf: 1, .inf: 2}'], ['a: {.inf: 1, !!str .Inf: 2}'], ['a: {.iNf: 1, .inf: 2}'], ['a: {+.nan: 1, .nan: 2}'], ['a: {-.inf: 1, .inf: 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
   // The same names in different maps are fine.
   for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).

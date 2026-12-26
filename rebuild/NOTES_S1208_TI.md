@@ -373,3 +373,21 @@ Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are l
 | `vitest` on `yamlText.test.ts` and `update.test.ts` | 74 passed |
 
 Both orders of `{!!str Null: 1, "Null": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for `!!str 01` and `"01"`, `!!str 1.0` and `"1.0"`, and for `!!float`, `!!int`, `!!bool`, `!!null`, `!str`, and `!`. `!!str Null` beside `~` is still followed: one is the string "Null" and the other is null. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
+
+## Review r10 fixes
+
+Review: `REVIEW_TI_r10.md` (NEEDS-FIX on 04bf7ff8).
+
+### What changed
+1. **A mixed-case plain key could hide a duplicate of `!!str` (should-fix).** Plain keys were folded with `/true|false|null/i` and with `Number`, so `TrUe` became `true` and did not match `!!str TrUe`, which stays the string `TrUe`. `Number` did the same for forms YAML 1.2 leaves as strings: `0X10`, `0O10`, `0b10`, `0B10`. Only the core schema's spellings are folded now. `null`/`Null`/`NULL`/`~`, `true`/`True`/`TRUE` and `false`/`False`/`FALSE` compare, and so do decimal numbers, `0x` and `0o`, and `.inf`/`.Inf`/`.INF` and `.nan`/`.NaN`/`.NAN`. `TrUe`, `nUll`, `FaLse`, `0X10`, `0b10` and `.iNf` stay as written, so the `!!str` key of the same letters is the same name.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 89 passed |
+
+Both orders of `{!!str TrUe: 1, TrUe: 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for `FaLse`, `nUll`, `0X10`, `0b10`, `0O10` and `.iNf`. `TrUe` beside `true`, and `0X10` beside `16`, are still followed: one is the string and the other is the typed value. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.

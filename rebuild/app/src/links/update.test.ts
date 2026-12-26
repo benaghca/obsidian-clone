@@ -689,7 +689,22 @@ test.each([
   ["a local tag spelling Null, last", `${link}other: {"Null": 1, !str Null: 2}\n`],
   ["a non-specific tag spelling Null, first", `${link}other: {! Null: 1, "Null": 2}\n`],
   ["a non-specific tag spelling Null, last", `${link}other: {"Null": 1, ! Null: 2}\n`],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r9): %s", async (_, lines) => {
+  // `TrUe` is the string "TrUe", in either order. So are `FaLse`, `nUll`, and numbers the core schema does not resolve (review r10).
+  ["a mixed-case true, the tag first", `${link}other: {!!str TrUe: 1, TrUe: 2}\n`],
+  ["a mixed-case true, the tag last", `${link}other: {TrUe: 1, !!str TrUe: 2}\n`],
+  ["a mixed-case false, the tag first", `${link}other: {!!str FaLse: 1, FaLse: 2}\n`],
+  ["a mixed-case false, the tag last", `${link}other: {FaLse: 1, !!str FaLse: 2}\n`],
+  ["a mixed-case null, the tag first", `${link}other: {!!str nUll: 1, nUll: 2}\n`],
+  ["a mixed-case null, the tag last", `${link}other: {nUll: 1, !!str nUll: 2}\n`],
+  ["an uppercase hex, the tag first", `${link}other: {!!str 0X10: 1, 0X10: 2}\n`],
+  ["an uppercase hex, the tag last", `${link}other: {0X10: 1, !!str 0X10: 2}\n`],
+  ["a binary number, the tag first", `${link}other: {!!str 0b10: 1, 0b10: 2}\n`],
+  ["a binary number, the tag last", `${link}other: {0b10: 1, !!str 0b10: 2}\n`],
+  ["an uppercase octal, the tag first", `${link}other: {!!str 0O10: 1, 0O10: 2}\n`],
+  ["an uppercase octal, the tag last", `${link}other: {0O10: 1, !!str 0O10: 2}\n`],
+  ["a mixed-case infinity, the tag first", `${link}other: {!!str .iNf: 1, .iNf: 2}\n`],
+  ["a mixed-case infinity, the tag last", `${link}other: {.iNf: 1, !!str .iNf: 2}\n`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r10): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
@@ -708,4 +723,16 @@ test("a string tag that is not another name is still followed (S1208 TI review r
   expect((await collision("---\nother: {!!str Null: 1, ~: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str Null: 1, ~: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
   vi.mocked(updateNoteText).mockClear();
   expect((await collision("---\nother: {!!str Note: 1, \"Null\": 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str Note: 1, \"Null\": 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+});
+
+test("a mixed-case spelling the core schema leaves as a string is still followed (S1208 TI review r10)", async () => {
+  // `TrUe` is not true, and `0X10` is not 16, so the link is written.
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {TrUe: 1, true: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {TrUe: 1, true: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {!!str TrUe: 1, true: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str TrUe: 1, true: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {0X10: 1, 16: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {0X10: 1, 16: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
 });

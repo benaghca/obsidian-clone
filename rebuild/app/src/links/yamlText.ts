@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6, r7, r8, r9).
+ * same as another. No link is written there (review r4, r5, r6, r7, r8, r9, r10).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -27,8 +27,8 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
 /**
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
- * given twice in one map, including one that `\U` spells in eight digits or `!!str` keeps as a string, a flow key has no
- * colon, a key is an alias, or a key's tag is not `!!str`.
+ * given twice in one map, including one that `\U` spells in eight digits or `!!str` keeps as a string (`TrUe` is that
+ * string, not true), a flow key has no colon, a key is an alias, or a key's tag is not `!!str`.
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -52,8 +52,9 @@ function scan(lines: readonly string[]): Span[][] | null {
       else sure = false;
     }
     const quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
-    // Some plain names have more than one spelling: `~` and `Null`, `1` and `1.0`. A string tag does not use those.
-    const plain = asString ? text : /^(?:~|null)$/i.test(text) ? "null" : /^(?:true|false)$/i.test(text) ? text.toLowerCase() : text && isFinite(Number(text)) ? String(Number(text)) : text;
+    // Some plain names have more than one spelling: `~` and `Null`, `True` and `TRUE`, `1` and `1.0`. A string tag does not use those.
+    // `TrUe`, `0X10` and `0b10` are not among them: they stay as written, the same as `!!str` keeps them (review r10).
+    const plain = asString ? text : coreKey(text);
     const name = quoted ? fromYaml(text.slice(1, -1), quoted) : plain;
     // No name on this line, one that is an alias, a list or a map, one given twice, or one with an escape that is not read here.
     if (/^(?:$|[*[{])/.test(text) || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;
@@ -222,6 +223,26 @@ function scan(lines: readonly string[]): Span[][] | null {
     return out;
   });
   return sure && !quote && !open.length ? spans : null;
+}
+
+/**
+ * A plain key as the YAML 1.2 core schema reads it, so two spellings of one value compare.
+ * Only the spellings the schema names. `Number` would also fold `0X10`, `0O10`, `0b10` and `0B10`, which are strings there,
+ * and then `!!str` of the same letters would not match (review r10). A number this cannot hold stays as written.
+ */
+const CORE_NUMBER = /^(?:0x[0-9a-fA-F]+|0o[0-7]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?)$/;
+function coreKey(text: string): string {
+  if (/^(?:~|null|Null|NULL)$/.test(text)) return "null";
+  if (/^(?:true|True|TRUE)$/.test(text)) return "true";
+  if (/^(?:false|False|FALSE)$/.test(text)) return "false";
+  const inf = /^([-+]?)(?:\.inf|\.Inf|\.INF)$/.exec(text);
+  if (inf) return (inf[1] === "-" ? "-" : "") + ".inf";
+  if (/^\.(?:nan|NaN|NAN)$/.test(text)) return ".nan";
+  if (CORE_NUMBER.test(text)) {
+    const n = Number(text);
+    if (isFinite(n)) return String(n);
+  }
+  return text;
 }
 
 /** What may follow a backslash in double quotes. */
