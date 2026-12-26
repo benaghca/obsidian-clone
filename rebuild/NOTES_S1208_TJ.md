@@ -205,3 +205,7 @@ A placement keeps its floor when a later sibling is placed into the same group b
 ## Reconciliation r10
 
 A landed placement keeps its floor when any later sibling op is in the same flush, not only a later placement. An insert into the group, an add at the end of the list, or a title of that new sibling is replayed with the place, so the file comes back as it was written and an older removal of the placed bookmark does not delete it. Dropping a group rejects every older edit that would change what the group held or the name the drop was aimed at: a title, a removal, a move or a drop of an entry inside it, directly or in a group inside it, a title of the group, and an insert aimed at it. A newer edit, and an older one outside the dropped group, still apply.
+
+## Reconciliation r11
+
+A placement keeps its floor when a sibling inserted, added or placed after it is renamed before the flush. The introduced entry is followed through that rename, including a chain of renames, a title along the way, and a sibling inside a nested group, so the file comes back as it was written and an older removal of the placed bookmark does not delete it. A newer removal still applies. Dropping a group remembers each path a descendant had before a rename in that flush, including a chain and a descendant inside a nested group. An older edit aimed at one of those former paths cannot change what the drop held. The rename itself still replays. An older edit outside the group, and a newer edit, still apply.
