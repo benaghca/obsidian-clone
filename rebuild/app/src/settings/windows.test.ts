@@ -40,10 +40,11 @@ class CountingBroadcastChannel extends realBroadcastChannel {
     return super.onmessage;
   }
 }
-/** Wait until posted settings broadcasts have been delivered. A post made in this timer phase arrives after the turn that posted it, so the first quiet turn can miss it. Two quiet turns in a row are the drain. A delivery starts that wait over. */
+/** Wait until a settings broadcast posted for this wait has been delivered. The counter has to move: two quiet turns alone can pass before the message arrives. Quiet time starts after that delivery, and a further delivery starts it over. */
 function heard(): Promise<void> {
   const started = Date.now();
-  let seen = broadcastDeliveries;
+  const mark = broadcastDeliveries;
+  let seen = mark;
   let quiet = 0;
   return new Promise((resolve, reject) => {
     const turn = () => {
@@ -54,6 +55,10 @@ function heard(): Promise<void> {
       if (broadcastDeliveries !== seen) {
         seen = broadcastDeliveries;
         quiet = 0;
+        setTimeout(turn, 0);
+        return;
+      }
+      if (seen === mark) {
         setTimeout(turn, 0);
         return;
       }
@@ -96,9 +101,10 @@ test("a change made while another window reads the files is not lost by that win
   const go = hold();
   const note = start();
   await heard(); // it has read the old file, and its answer waits
+  const pending = heard();
   main.store.set("canvas.json", "snapToGrid", !was);
   await main.store.flush();
-  await heard();
+  await pending;
   go();
   await note.loaded;
   expect(note.store.get("canvas.json").snapToGrid).toBe(!was);
@@ -117,9 +123,10 @@ test("a change not written yet, or just written, when a window starts reaches it
   main.store.set("canvas.json", "snapToGrid", !was); // written half a second later
   main.store.setHotkeys("app:go-back", [{ modifiers: ["Mod"], key: "J" }]);
   expect(onDisk()).toEqual({});
+  const pending = heard();
   const note = start();
   await note.loaded;
-  await heard();
+  await pending;
   expect(note.store.get("canvas.json").snapToGrid).toBe(!was);
   expect(note.store.hotkeys["app:go-back"]?.[0].key).toBe("J");
 });
@@ -143,16 +150,19 @@ test("a surviving window cannot replay an older grid setting after the last writ
   const a = start(), b = start();
   await Promise.all([a.loaded, b.loaded]);
   const { snapToGrid, snapToObjects } = a.store.get("canvas.json");
+  const pendingA = heard();
   a.store.set("canvas.json", "snapToGrid", !snapToGrid);
   await a.store.flush();
-  await heard();
+  await pendingA;
+  const pendingB = heard();
   b.store.set("canvas.json", "snapToGrid", snapToGrid);
   await b.store.flush();
   b.store.leaveWindows();
-  await heard();
+  await pendingB;
+  const pendingC = heard();
   const c = start();
   await c.loaded;
-  await heard();
+  await pendingC;
   c.store.set("canvas.json", "snapToObjects", !snapToObjects);
   await c.store.flush();
   a.store.leaveWindows();
@@ -168,17 +178,20 @@ test("a closed writer's bookmark removal survives startup replay and an unrelate
   const a = start(), b = start();
   await Promise.all([a.loaded, b.loaded]);
   const old = { type: "file" as const, path: "old.md", ctime: 1 };
+  const pendingA = heard();
   a.store.editBookmarks([{ op: "add", item: old }]);
   await a.store.flush();
-  await heard();
+  await pendingA;
   expect(b.store.bookmarks).toEqual([old]);
+  const pendingB = heard();
   b.store.editBookmarks([{ op: "remove", path: old.path }]);
   await b.store.flush();
   b.store.leaveWindows();
-  await heard();
+  await pendingB;
+  const pendingC = heard();
   const c = start();
   await c.loaded;
-  await heard();
+  await pendingC;
   expect(c.store.bookmarks).toEqual([]);
   const item = { ...old, path: "new.md" };
   c.store.editBookmarks([{ op: "add", item }]);
@@ -308,9 +321,10 @@ test("independent pending bookmark batches can have the same timestamp", async (
   } finally {
     now.mockRestore();
   }
+  const pending = heard();
   const c = start();
   await c.loaded;
-  await heard();
+  await pending;
   expect(c.store.bookmarks).toHaveLength(2);
   expect(c.store.bookmarks).toEqual(expect.arrayContaining([first, second]));
   await a.store.flush();

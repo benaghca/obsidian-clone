@@ -248,4 +248,10 @@ The page-layout checks wait until the probed node moves, a queued graph paint se
 
 A covered drop records the move ops that carried each bookmark, in order, when the drop is covered. Later snapshots decide that the bookmark came back, or that a rename is consumed, only from that record. Another chain that reached the same path earlier, such as Q to W to Y before X to W to Z, a second chain into that path, a chain that crossed the destination, a later arrival on the path, or the creation time added again on a path the earlier chain left, does not count. That holds when the creation time is the same and when both are missing. The chain still retires once the survivor reaches Z, and putting that survivor back at X leaves it there. The same bookmark back on a path its own chain recorded still clears the drop.
 
-`heard()` waits out two quiet timer turns, so a broadcast posted in the same timer phase is delivered before a negative assertion.
+`heard()` waits out two quiet timer turns after a delivery, so a broadcast posted in the same timer phase is delivered before a negative assertion.
+
+## Reconciliation r21
+
+A rename is superseded by the chain of moves that carried its bookmarks, not by a path those moves used. A later rename through that path, one that ends on it, or an add or a removal of another file there, does not retire an earlier chain that is still open. The unrelated bookmark stays, when the creation time matches and when both files have none. The chain still retires once the survivor reaches Z, and putting that survivor back at X leaves it there. The path floor that rejects an older removal stays on the path the rename landed on.
+
+`heard()` also requires the delivery counter to advance before those quiet turns, so a wait cannot succeed on silence alone.

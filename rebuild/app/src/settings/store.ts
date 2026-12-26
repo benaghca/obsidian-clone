@@ -191,8 +191,20 @@ export class SettingsStore {
    * as an insert is. So is any older op that rewrites an entry the drop took, or the group's own
    * title: replayed first, it changes what the drop held, or the entry the drop names, and the
    * group comes back.
+   * A rename is superseded by the chain that carried its bookmarks, not by a path it used.
+   * A later rename that shares a path, one that ends there, or an add or removal of another
+   * file on that path, does not retire an earlier chain that is still open. The path floor
+   * that rejects an older removal of a rename stays on the path that rename landed on.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
+  /**
+   * Chain key for each remembered move, from the earliest move that carried one of its bookmarks.
+   * Two moves share a key only when they carried the same bookmark. A later chain that reused a
+   * path does not. Rebuilt whenever covered floors are recorded.
+   */
+  private moveIdentityKeys = new Map<BookmarkOp, readonly string[]>();
+  /** Where each contained move's bookmarks ended, followed through later contained steps of that chain. */
+  private moveLandedPaths = new Map<BookmarkOp, readonly string[]>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
   private early: SharedChange[] | null = null;
 
@@ -342,6 +354,8 @@ export class SettingsStore {
     this.coveredRemovals = [];
     this.seenBatch.clear();
     this.bookmarkFloor.clear();
+    this.moveIdentityKeys.clear();
+    this.moveLandedPaths.clear();
     resetBookmarkOpEpoch();
     // An Obsidian vault is set up already: nothing is imported into it.
     this.fresh = !found && !obsidian;
@@ -732,7 +746,11 @@ export class SettingsStore {
    * missing. The drop is not replayed. It is forgotten once the rename is retired, or once
    * the dropped group or that bookmark is back on a path its own chain recorded, and an
    * identical snapshot forgets it too. A different file with the same creation time, or with
-   * none, is not that return. A placement
+   * none, is not that return. A rename is superseded by the chain that carried its bookmarks,
+   * not by a path it used. A later rename that shares a path, one that ends there, or an add
+   * or removal of another file on that path, does not retire an earlier chain that is still
+   * open. The path floor that rejects an older removal stays on the path that rename landed
+   * on. A placement
    * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -776,7 +794,13 @@ export class SettingsStore {
       }
       return false;
     };
-    if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
+    // A remembered rename is superseded by a later step of the chain that carried its bookmarks.
+    // A path it used is not that chain: another rename, or an add or removal of a different file
+    // on that path, does not retire it while one of its bookmarks is still on the old path.
+    // A move with no recorded chain keeps the path check, so an older path-wide edit still loses.
+    if (op.op === "move") {
+      if (this.moveSuperseded(change, op, index)) return true;
+    } else if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
     // The group an insert or a placement names is shared with every sibling aimed there.
     // Only a removal of that group rejects it, including a group nested inside a drop.
     // Absence does not otherwise supersede a placement, so the destination check does that itself.
@@ -812,10 +836,85 @@ export class SettingsStore {
   /** Remember that `op` landed, so a later-heard older op of a conflicting effect can be rejected. */
   private raiseBookmarkFloor(change: SharedChange, op: BookmarkOp, index: number) {
     const order = this.bookmarkOrder(change, op, index);
+    if (op.op === "move") {
+      // The chain, so a later step of the same bookmarks supersedes this one. The path the
+      // bookmarks landed on, so an older removal of that path still loses. An intermediate
+      // path is not floored: another chain that used it is not this one.
+      const keys = this.moveIdentityKeys.get(op);
+      if (keys?.length) this.raiseEffectFloor(keys, ["path"], order);
+      const landed = this.moveLandedPaths.get(op);
+      const paths = landed?.length ? landed : [op.to];
+      this.raiseEffectFloor(paths.map((path) => pathKey(path)), ["path"], order);
+      return;
+    }
     this.raiseEffectFloor(bookmarkOpKeys(op), effectsOf(op), order);
     // Placement-versus-placement uses the creation key. The path key still carries the effect so an
     // older removal of that path cannot delete the bookmark the place just landed.
     if (op.op === "place") this.raiseEffectFloor(refKeys(op.item.sig), effectsOf(op), order);
+  }
+
+  /**
+   * True when a later step of a chain this move carried has already landed.
+   * Every such chain has to have moved on. One bookmark still on this move keeps it,
+   * including when another bookmark it also carried has a later step.
+   * Nothing recorded yet: an older path-wide move loses to a later effect on either path.
+   */
+  private moveSuperseded(change: SharedChange, op: Extract<BookmarkOp, { op: "move" }>, index: number): boolean {
+    const order = this.bookmarkOrder(change, op, index);
+    const keys = this.moveIdentityKeys.get(op);
+    if (keys?.length) {
+      return keys.every((key) => {
+        const floor = this.bookmarkFloor.get(key)?.get("path");
+        return !!floor && bookmarkOrderBefore(order, floor);
+      });
+    }
+    return [op.from, op.to].some((path) => {
+      const floors = this.bookmarkFloor.get(pathKey(path));
+      if (!floors) return false;
+      for (const [landed, floor] of floors) {
+        if (!bookmarkOrderBefore(order, floor)) continue;
+        if (effectSupersedes(landed, "path")) return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * Record which chain each move carried, and where a contained move's bookmarks ended.
+   * The chain is the earliest move `carryLineage` still includes, so a gap on the path
+   * starts a new chain. A later adoption uses that key instead of the path.
+   */
+  private rememberMoveLineage(
+    steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
+    landedOps: ReadonlySet<BookmarkOp>,
+  ) {
+    this.moveIdentityKeys.clear();
+    this.moveLandedPaths.clear();
+    for (let index = 0; index < steps.length; index++) {
+      const step = steps[index];
+      if (step.op.op !== "move") continue;
+      const known = this.movedAs.get(step.op) ?? [];
+      if (!known.length) continue;
+      const keys: string[] = [];
+      const landed = new Set<string>();
+      for (const item of known) {
+        const lineage = carryLineage(steps, index, item);
+        const root = lineage[0]?.op ?? step.op;
+        const key = renameChainKey(root);
+        if (!keys.includes(key)) keys.push(key);
+        if (!landedOps.has(step.op)) continue;
+        let path = step.op.to;
+        for (const entry of lineage) {
+          if (entry.op === step.op) continue;
+          const at = steps.findIndex((candidate) => candidate.op === entry.op);
+          if (at <= index || !landedOps.has(entry.op)) continue;
+          if (entry.from === path) path = entry.to;
+        }
+        landed.add(path);
+      }
+      if (keys.length) this.moveIdentityKeys.set(step.op, keys);
+      if (landed.size) this.moveLandedPaths.set(step.op, [...landed]);
+    }
   }
 
   private raiseEffectFloor(keys: readonly string[], effects: readonly BookmarkEffect[], order: BookmarkOrder) {
@@ -849,6 +948,8 @@ export class SettingsStore {
    * A covered drop this snapshot contains is returned as well, each bookmark tied to the
    * move ops that carried it, in chain order, so the caller can remember that lineage
    * after the drop leaves the replay list. A later pass does not derive the chain again.
+   * A contained rename records its floor on that chain and on the path its bookmarks
+   * landed on, so a later op that only shares a path does not retire a chain still open.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[] } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -883,6 +984,7 @@ export class SettingsStore {
     }
     this.movedAs = identities;
     const landedOps = effectsContained(steps, snapshot, identities);
+    this.rememberMoveLineage(steps, landedOps);
     const contained = new Set<BookmarkOp>();
     for (const step of steps) {
       if (!step.covered || !landedOps.has(step.op)) continue;
@@ -1162,6 +1264,15 @@ type BookmarkOrder = { at: number; writer: string; index: number };
  */
 let bookmarkEpoch = 0;
 const bookmarkOpStamp = new WeakMap<BookmarkOp, { epoch: number; index: number }>();
+/** One id per earliest move of a carried chain. The op object is the identity, so a path reuse is a different chain. */
+let renameChainSerial = 0;
+const renameChainIds = new WeakMap<BookmarkOp, number>();
+
+function renameChainKey(root: BookmarkOp): string {
+  let id = renameChainIds.get(root);
+  if (id == null) renameChainIds.set(root, (id = ++renameChainSerial));
+  return `rename-chain:${id}`;
+}
 
 function resetBookmarkOpEpoch() {
   bookmarkEpoch++;
