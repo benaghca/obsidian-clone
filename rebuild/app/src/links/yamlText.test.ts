@@ -81,6 +81,21 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ["a: {b}"], ["a: {b, c: 1}"], ["a: {c: 1, b}"], ["a: {b: 1, 'c'", "  }"], ["a: &b c", "d: {*b : 1}"], ["a: &b c", "d:", "  *b : 1"], ["a: {[b]: 1}"], ['a: {"", "": 2}'], ['a: {"": 1, ""}'], ["a: {~: 1, null: 2}"], ["a: {1: 1, 1.0: 2}"], ["a: {true: 1, True: 2}"],
     // `\U` of eight digits is that character, in either order, including one past U+FFFF (review r8).
     ['a: {"\\U00000041": 1, "A": 2}'], ['a: {"A": 1, "\\U00000041": 2}'], ['a: {"\\U0001F600": 1, "\u{1F600}": 2}'], ['a: {"\u{1F600}": 1, "\\U0001F600": 2}'],
+    // `!!str` is that string, so it matches the quoted spelling, in either order. An anchor does not change it (review r9).
+    ['a: {!!str Null: 1, "Null": 2}'], ['a: {"Null": 1, !!str Null: 2}'], ["!!str Null: 1", '"Null": 2'], ['"Null": 1', "!!str Null: 2"],
+    [`a: {!!str 'Null': 1, "Null": 2}`], [`a: {"Null": 1, !!str 'Null': 2}`], ['a: {!!str \'\': 1, "": 2}'], ['a: {"": 1, !!str \'\': 2}'],
+    ['a: {&a !!str Null: 1, "Null": 2}'], ['a: {"Null": 1, &a !!str Null: 2}'], ['a: {!!str &a Null: 1, "Null": 2}'], ['a: {"Null": 1, !!str &a Null: 2}'],
+    ['a: {!!str 01: 1, "01": 2}'], ['a: {"01": 1, !!str 01: 2}'], ['a: {!!str 1.0: 1, "1.0": 2}'], ['a: {"1.0": 1, !!str 1.0: 2}'],
+    ['a: {!!str ~: 1, "~": 2}'], ['a: {"~": 1, !!str ~: 2}'], ['a: {!!str True: 1, "True": 2}'], ['a: {"True": 1, !!str True: 2}'],
+    ['a: {!!str +1: 1, "+1": 2}'], ['a: {"+1": 1, !!str +1: 2}'], ['a: {!!str 1e2: 1, "1e2": 2}'], ['a: {"1e2": 1, !!str 1e2: 2}'],
+    ['a: {!!str "\\U00000041": 1, "A": 2}'], ['a: {"A": 1, !!str "\\U00000041": 2}'], ['a: {!!str Null: 1, !!str "Null": 2}'], ['a: {!!str "Null": 1, !!str Null: 2}'],
+    // Any other tag is refused. Stripping it and reading a plain or quoted scalar misses the other spelling (review r9).
+    ['a: {!!float "1.0": 1, 1.0: 2}'], ['a: {1.0: 1, !!float "1.0": 2}'], ['a: {!!int "0x10": 1, 16: 2}'], ['a: {16: 1, !!int "0x10": 2}'],
+    ['a: {!!bool "True": 1, true: 2}'], ['a: {true: 1, !!bool "True": 2}'], ['a: {!!null "~": 1, ~: 2}'], ['a: {~: 1, !!null "~": 2}'],
+    ['a: {!!binary "YQ==": 1, "a": 2}'], ['a: {"a": 1, !!binary "YQ==": 2}'], ['a: {!!timestamp 2020-01-01: 1, "2020-01-01": 2}'], ['a: {"2020-01-01": 1, !!timestamp 2020-01-01: 2}'],
+    ['a: {!str Null: 1, "Null": 2}'], ['a: {"Null": 1, !str Null: 2}'], ['a: {! Null: 1, "Null": 2}'], ['a: {"Null": 1, ! Null: 2}'],
+    ['a: {!!Str Null: 1, "Null": 2}'], ['a: {"Null": 1, !!Str Null: 2}'], ['a: {!<tag:yaml.org,2002:str> Null: 1, "Null": 2}'], ['a: {"Null": 1, !<tag:yaml.org,2002:str> Null: 2}'],
+    ['a: {!!str"Null": 1, "Null": 2}'],
     ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
@@ -88,7 +103,10 @@ test("what is quoted in properties that are not understood is unsure, and no lin
   expect(yamlTexts(long.slice(0, -2))(1, 5)).toBeNull(); // never closed
   for (const lines of [['a: "\\t\\x1f\\u00e9\\U0001F600\\"\\\\"'], ['a: "b \\', '  c"'], ['a: {"": 1, b: 2}'], ["a: &b c", "d: *b"], ["a:", "- b: 1", "  c:", "  - d", "- - e", "  - f", "g: !!str h"], ["a:", "  b:", "    c: 1", "  d: 2", "e: |", "", "    f", "      g", "h: [i, ]"], ["a: {b: 1, }", "c: {}", "d: [{b: 1}, e, {}]", "f: {1: 1, 2: [g, h], 01a: 3}"],
     // Different characters, so eight digits are read, not refused, and the last 16 bits are not the whole name (review r8).
-    ['a: {"\\U00000042": 1, "A": 2}'], ['a: {"\\U0000F600": 1, "\\U0001F600": 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
+    ['a: {"\\U00000042": 1, "A": 2}'], ['a: {"\\U0000F600": 1, "\\U0001F600": 2}'],
+    // `!!str Null` is the string "Null", not null, and `!!str 1.0` is not the number 1 (review r9).
+    ['a: {!!str Null: 1, ~: 2}'], ['a: {~: 1, !!str Null: 2}'], ['a: {!!str 1.0: 1, 1: 2}'], ['a: {1: 1, !!str 1.0: 2}'],
+    ['a: {!!str True: 1, true: 2}'], ['a: {true: 1, !!str True: 2}'], ['a: {!!str Note: 1, "Null": 2}'], ['a: {&a !!str Note: 1, b: 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
   // The same names in different maps are fine.
   for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).

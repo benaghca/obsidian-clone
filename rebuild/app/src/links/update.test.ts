@@ -670,7 +670,26 @@ test.each([
   ["a name from an alias, last", "related: &k '[[Plan]]'\nother: {'[[M/Plan]]': first, *k : second}\n"],
   ["a name in eight digits, first", `${link}other: {"\\U00000041": 1, "A": 2}\n`],
   ["a name in eight digits, last", `${link}other: {"A": 1, "\\U00000041": 2}\n`],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r8): %s", async (_, lines) => {
+  // `!!str Null` is the string "Null", in either order. Other tags are refused: stripping them misses the other spelling.
+  ["a string tag spelling Null, first", `${link}other: {!!str Null: 1, "Null": 2}\n`],
+  ["a string tag spelling Null, last", `${link}other: {"Null": 1, !!str Null: 2}\n`],
+  ["a string tag spelling 01, first", `${link}other: {!!str 01: 1, "01": 2}\n`],
+  ["a string tag spelling 01, last", `${link}other: {"01": 1, !!str 01: 2}\n`],
+  ["a string tag spelling 1.0, first", `${link}other: {!!str 1.0: 1, "1.0": 2}\n`],
+  ["a string tag spelling 1.0, last", `${link}other: {"1.0": 1, !!str 1.0: 2}\n`],
+  ["a float tag spelling 1, first", `${link}other: {!!float "1.0": 1, 1.0: 2}\n`],
+  ["a float tag spelling 1, last", `${link}other: {1.0: 1, !!float "1.0": 2}\n`],
+  ["an int tag spelling 16, first", `${link}other: {!!int "0x10": 1, 16: 2}\n`],
+  ["an int tag spelling 16, last", `${link}other: {16: 1, !!int "0x10": 2}\n`],
+  ["a bool tag spelling true, first", `${link}other: {!!bool "True": 1, true: 2}\n`],
+  ["a bool tag spelling true, last", `${link}other: {true: 1, !!bool "True": 2}\n`],
+  ["a null tag spelling null, first", `${link}other: {!!null "~": 1, ~: 2}\n`],
+  ["a null tag spelling null, last", `${link}other: {~: 1, !!null "~": 2}\n`],
+  ["a local tag spelling Null, first", `${link}other: {!str Null: 1, "Null": 2}\n`],
+  ["a local tag spelling Null, last", `${link}other: {"Null": 1, !str Null: 2}\n`],
+  ["a non-specific tag spelling Null, first", `${link}other: {! Null: 1, "Null": 2}\n`],
+  ["a non-specific tag spelling Null, last", `${link}other: {"Null": 1, ! Null: 2}\n`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r9): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
@@ -681,4 +700,12 @@ test.each([
 
 test("links in the text below properties that Grove can't follow are followed as ever (S1208 TI review r5)", async () => {
   expect((await collision("---\nother: 'a' b\n---\n[[Plan]]\n")).written).toBe("---\nother: 'a' b\n---\n[[O'Brien/Plan]]\n");
+});
+
+test("a string tag that is not another name is still followed (S1208 TI review r9)", async () => {
+  // `!!str Null` is the string "Null". `~` is null, so the link is written. `!!str Note` is a different name.
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {!!str Null: 1, ~: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str Null: 1, ~: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {!!str Note: 1, \"Null\": 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str Note: 1, \"Null\": 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
 });

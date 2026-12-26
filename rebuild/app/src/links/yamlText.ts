@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6, r7, r8).
+ * same as another. No link is written there (review r4, r5, r6, r7, r8, r9).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -27,7 +27,8 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
 /**
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
- * given twice in one map, including one that `\U` spells in eight digits, a flow key has no colon, or a key is an alias.
+ * given twice in one map, including one that `\U` spells in eight digits or `!!str` keeps as a string, a flow key has no
+ * colon, a key is an alias, or a key's tag is not `!!str`.
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -39,9 +40,20 @@ function scan(lines: readonly string[]): Span[][] | null {
   /** The tag and anchor given for the value to come. */
   let given = "";
   const use = (names: Set<string>, written: string) => {
-    const text = written.trim().replace(/^(?:[&!]\S*\s+)+/, ""), quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
-    // Some plain names have more than one spelling: `~` and `Null`, `1` and `1.0`.
-    const plain = /^(?:~|null)$/i.test(text) ? "null" : /^(?:true|false)$/i.test(text) ? text.toLowerCase() : text && isFinite(Number(text)) ? String(Number(text)) : text;
+    // An anchor does not change a name. `!!str` keeps the spelling (`!!str Null` is "Null", not null). Any other tag is
+    // refused: stripping it misses a second spelling (`!!float "1.0"`, `!!int "0x10"`, `!!bool "True"`, `!!null "~"`, `!str`).
+    let text = written.trim(), asString = false;
+    while (/^[&!]/.test(text)) {
+      const mark = /^(?:[&!]\S*)(?:\s+|$)/.exec(text)!;
+      const token = mark[0].trim();
+      text = text.slice(mark[0].length);
+      if (token[0] !== "!") continue;
+      if (token === "!!str" && !asString) asString = true;
+      else sure = false;
+    }
+    const quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
+    // Some plain names have more than one spelling: `~` and `Null`, `1` and `1.0`. A string tag does not use those.
+    const plain = asString ? text : /^(?:~|null)$/i.test(text) ? "null" : /^(?:true|false)$/i.test(text) ? text.toLowerCase() : text && isFinite(Number(text)) ? String(Number(text)) : text;
     const name = quoted ? fromYaml(text.slice(1, -1), quoted) : plain;
     // No name on this line, one that is an alias, a list or a map, one given twice, or one with an escape that is not read here.
     if (/^(?:$|[*[{])/.test(text) || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;

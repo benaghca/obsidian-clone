@@ -355,3 +355,21 @@ Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are l
 | `vitest` on `yamlText.test.ts` and `update.test.ts` | 55 passed |
 
 Both orders of `{"\U00000041": 1, "A": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
+
+## Review r9 fixes
+
+Review: `REVIEW_TI_r9.md` (NEEDS-FIX on cd48b6a8).
+
+### What changed
+1. **A string tag on a key could hide a duplicate name (should-fix).** `use` took the tag off and then read the rest as a plain name, so `!!str Null` became null and did not match `"Null"`. `!!str` is now that string: `!!str Null` is "Null", `!!str 01` is "01", `!!str 1.0` is "1.0". An anchor before or after the tag does not change the name. Any other tag on a key is refused. Stripping it misses another spelling: `!!float "1.0"` and `1.0`, `!!int "0x10"` and `16`, `!!bool "True"` and `true`, `!!null "~"` and `~`, `!!binary` and `!!timestamp`, a local tag `!str`, a non-specific `!`, a different case `!!Str`, and a verbatim `!<tag:yaml.org,2002:str>`. A tag with no space before its scalar was already refused, and still is.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 74 passed |
+
+Both orders of `{!!str Null: 1, "Null": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for `!!str 01` and `"01"`, `!!str 1.0` and `"1.0"`, and for `!!float`, `!!int`, `!!bool`, `!!null`, `!str`, and `!`. `!!str Null` beside `~` is still followed: one is the string "Null" and the other is null. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
