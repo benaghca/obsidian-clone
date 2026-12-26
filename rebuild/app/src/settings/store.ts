@@ -123,6 +123,9 @@ export class SettingsStore {
    * Files and folders each remembered move placed at its new path, creation time included.
    * Replaying that move renames those identities only. A different bookmark that reused the
    * path, including a path a chain passed through, stays where the snapshot put it.
+   * A later adoption replays by this memory before refreshing it, and does not add a file
+   * that memory does not already name. An identity the list no longer holds is kept, so the
+   * next replay does not rename every file on the path.
    */
   private movedAs = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
   /**
@@ -669,7 +672,12 @@ export class SettingsStore {
    * does not replay a rename that removal took, when the bookmark is gone and the file at the old
    * path is a different one: replaying it would rename that file. The same bookmark still there
    * is renamed, and so is a rename the drop did not take. A chain that still replays renames
-   * that bookmark and leaves a different one that reused a path along the way. A placement floor
+   * that bookmark and leaves a different one that reused a path along the way. Adopting that
+   * list again replays the chain by those remembered identities before refreshing them, so
+   * the file on a path the chain passed is not recorded as one the later move created, and a
+   * further adoption still leaves it. The same holds for one rename of a path another file
+   * shares. A bookmark the move created that this list does not hold stays remembered, so the
+   * next replay does not rename whatever file is on that path. A placement floor
    * is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -770,7 +778,9 @@ export class SettingsStore {
    * renamed afterwards. A drop remembers the paths its descendants had before those renames.
    * A rename consumed by a removal the snapshot contains is returned beside those ops, so a changed
    * snapshot does not replay it onto a different bookmark at the old path. The batches that rebuild
-   * an identical list are left as they are, and that rename still runs there.
+   * an identical list are left as they are, and that rename still runs there. Remembered moves are
+   * replayed by identity on the way through, and the memory is refreshed from that. A file that
+   * reused a path is not added to it. An identity this list does not hold is not dropped from it.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp> } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -786,17 +796,21 @@ export class SettingsStore {
       for (let index = 0; index < ops.length; index++) {
         const op = ops[index];
         const before = structuredClone(cursor) as unknown[];
-        const after = applyBookmarkOps(structuredClone(cursor) as unknown[], [op]);
+        // The same replay a later adoption will run. A path-wide apply would rename a file that
+        // reused this path, and the refresh below would then remember that file as this move's.
+        const after = this.replayBookmarkOps(structuredClone(cursor) as unknown[], [op]);
         steps.push({ change, op, index, before, after, covered });
         cursor = after;
       }
       memory = cursor;
     }
     const landedOps = effectsContained(steps, snapshot);
-    this.movedAs.clear();
+    const remembered = this.movedAs;
+    this.movedAs = new Map();
     for (const step of steps) {
       if (step.op.op !== "move") continue;
-      this.movedAs.set(step.op, createdByMove(step.before, step.after, step.op).map((item) => ({ ...item })));
+      const created = createdByMove(step.before, step.after, step.op);
+      this.movedAs.set(step.op, retainedMoveIdentities(remembered.get(step.op), created));
     }
     const contained = new Set<BookmarkOp>();
     for (const step of steps) {
@@ -1329,6 +1343,31 @@ function itemsWithPath(items: readonly unknown[], path: string): Record<string, 
 function createdByMove(before: readonly unknown[], after: readonly unknown[], op: Extract<BookmarkOp, { op: "move" }>): Record<string, unknown>[] {
   const prior = new Set(itemsWithPath(before, op.to).map((item) => stableJson(item)));
   return itemsWithPath(after, op.to).filter((item) => !prior.has(stableJson(item)));
+}
+
+/**
+ * Who a remembered move renames, after one reconstruction. Nothing remembered yet: whoever this
+ * reconstruction placed at the new path, which is the list the move was first applied to.
+ * Already remembered: those identities, as this reconstruction moved them when they were here.
+ * A file this reconstruction also placed there, but the memory does not name, is not added.
+ * An identity this list does not hold is kept, so the next replay does not rename every file
+ * on the path.
+ */
+function retainedMoveIdentities(
+  prior: readonly Record<string, unknown>[] | undefined,
+  created: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  if (!prior?.length) return created.map((item) => ({ ...item }));
+  const kept = created.filter((item) => prior.some((old) => sameMovedIdentity(item, old))).map((item) => ({ ...item }));
+  for (const item of prior) {
+    if (!kept.some((got) => sameMovedIdentity(got, item))) kept.push({ ...item });
+  }
+  return kept;
+}
+
+/** The same moved file or folder: type, creation time and heading. The path compared is `a's`. */
+function sameMovedIdentity(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  return sameMovedMember(a, b, typeof a.path === "string" ? a.path : "");
 }
 
 /** The bookmark `moved` names, sitting at `path` in `items`. Creation time tells a reuse of the path from the one that left it. */
