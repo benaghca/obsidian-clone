@@ -1343,6 +1343,55 @@ test("removing a group rejects an older insert into it or a group inside it", as
   }
 });
 
+test("dropping a group records absence floors when the flush matches the list on screen", async () => {
+  // B drops G, which holds H, and nothing else changes the file. The written list is the one already
+  // on screen, so reconciliation used to skip the absence floors. An older insert into H would then
+  // replay before the drop, change what G holds, and both groups would come back. An older insert at
+  // the top still applies, and so does a newer insert into G.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const groupH = { type: "group" as const, ctime: 11, title: "H", items: [] as unknown[] };
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
+  const initial = [groupG];
+  const insert = (path: string, ctime: number, into: string | null) => ({
+    op: "insert" as const,
+    item: file(path, ctime),
+    into: into ? bookmarkRef(initial, into) : null,
+  });
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const deliver = (channel: BroadcastChannel, op: ReturnType<typeof insert>, at: number, writer: string) => {
+    channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
+    return heard();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      settings.editBookmarks([{ op: "drop", item: bookmarkRef(initial, "G") }]);
+      expect(settings.bookmarks).toEqual([]);
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([]);
+      expect(settings.bookmarks).toEqual([]);
+      await deliver(channel, insert("R.md", 3, null), 1, "window-a");
+      expect(settings.bookmarks).toEqual([file("R.md", 3)]);
+      await deliver(channel, insert("X.md", 4, "G"), 2, "window-a");
+      expect(settings.bookmarks).toEqual([file("R.md", 3)]);
+      await deliver(channel, insert("D.md", 5, "H"), 3, "window-b");
+      expect(settings.bookmarks).toEqual([file("R.md", 3)]);
+      await deliver(channel, insert("U.md", 6, "G"), 9e15, "window-a");
+      expect(settings.bookmarks).toEqual([file("R.md", 3), file("U.md", 6)]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("a landed insert into a group does not discard another insert into that group", async () => {
   // A inserts X into G and has not saved it. B inserts Y into G, and that write lands.
   // Y must not suppress X through the shared group. An insert of Z that arrives only after the snapshot still applies.
@@ -1501,6 +1550,56 @@ test("an old placement does not move a bookmark added again with another creatio
       const written = [...both, file("W.md", 5)];
       expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(written);
       expect(settings.bookmarks).toEqual([file("X.md", 4), { ...group, items: [old] }, file("F.md", 3), file("W.md", 5)]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a placement of one bookmark does not floor another bookmark that shares its path", async () => {
+  // Two files are both X.md and differ only in ctime. Both are in the list, and they are placed
+  // into different groups. A's place of ctime 1 is pending when B's place of ctime 4 lands. That
+  // landing must not drop A's place. A later-heard older place of ctime 1 into a third group still
+  // runs. An older place of ctime 4 itself does not: that is the bookmark whose place landed.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const x = (ctime: number) => ({ type: "file" as const, ctime, path: "X.md" });
+  const group = (ctime: number, title: string, items: unknown[] = []) => ({ type: "group" as const, ctime, title, items });
+  const initial = [x(1), x(4), group(10, "G"), group(11, "H"), group(12, "K")];
+  const refAt = (ctime: number) => {
+    let found: { sig: string; holds: string; whole: string; nth: number } | undefined;
+    walkBookmarks(initial, (item, ref) => {
+      if (!found && item.path === "X.md" && item.ctime === ctime) found = ref;
+    });
+    if (!found) throw new Error(`no X.md at ${ctime}`);
+    return found;
+  };
+  const place = (ctime: number, into: string) => ({ op: "place" as const, item: refAt(ctime), into: bookmarkRef(initial, into), before: null });
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const deliver = (channel: BroadcastChannel, op: ReturnType<typeof place>, at: number, writer: string) => {
+    channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
+    return heard();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      await deliver(channel, place(1, "G"), 1, "window-a");
+      expect(settings.bookmarks).toEqual([x(4), group(10, "G", [x(1)]), group(11, "H"), group(12, "K")]);
+      settings.editBookmarks([place(4, "H")]);
+      expect(settings.bookmarks).toEqual([group(10, "G", [x(1)]), group(11, "H", [x(4)]), group(12, "K")]);
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([x(1), group(10, "G"), group(11, "H", [x(4)]), group(12, "K")]);
+      expect(settings.bookmarks).toEqual([group(10, "G", [x(1)]), group(11, "H", [x(4)]), group(12, "K")]);
+      await deliver(channel, place(1, "K"), 2, "window-b");
+      expect(settings.bookmarks).toEqual([group(10, "G"), group(11, "H", [x(4)]), group(12, "K", [x(1)])]);
+      await deliver(channel, place(4, "G"), 3, "window-c");
+      expect(settings.bookmarks).toEqual([group(10, "G"), group(11, "H", [x(4)]), group(12, "K", [x(1)])]);
     } finally {
       channel.close();
     }

@@ -189,3 +189,7 @@ A landed title does not drop an earlier move of that bookmark into a group. Thos
 ## Reconciliation r6
 
 A landed insert into a group no longer records a presence floor on that group, so a second insert into the same group is kept. The group is still checked when it was removed. A placement finds its group, and the entry it goes before, after a rename: every field but the title, creation time included. A title stays on the strict signature. A file added again with another creation time is not moved by the old placement. A placement that the adopted file already satisfies, renamed entry included, is dropped and is not replayed onto a later snapshot.
+
+## Reconciliation r7
+
+Dropping a group still records an absence floor when the written list is already the one on screen, including each group inside it, so a delayed older insert cannot bring the drop back by changing what the group holds. A placement floor is per bookmark: creation time and every field but the title. Two bookmarks that share a path and were created apart do not cancel each other's moves. An older removal of that path still loses to the placement that landed.

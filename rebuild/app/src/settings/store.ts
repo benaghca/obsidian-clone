@@ -133,6 +133,9 @@ export class SettingsStore {
    * bookmark, or a newer re-add, is not rejected. Dropping a group also floors each group inside
    * it, under the same absence effect, so an older insert aimed there is not replayed at the root.
    * An insert does not floor the group it names: another insert into that group is not the same one.
+   * A placement is floored by creation time and every field but the title, so two bookmarks that
+   * share a path do not cancel each other. The path key still carries that placement, so an older
+   * removal of the path loses to it.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
@@ -609,13 +612,22 @@ export class SettingsStore {
    * before it. Order inside a batch is the op's index. Dropping a group remembers each group inside it,
    * so an older insert aimed at one of them is not played back at the root. A newer insert still applies.
    * Landing an insert does not remember the group under presence, so a second insert into that group stays.
+   * When the written list is already the one on screen, the batches stay (replaying them onto that
+   * snapshot would apply them twice), but a covered removal is still remembered. Otherwise a delayed
+   * older insert into a dropped group changes what the group holds, and the drop no longer applies.
+   * A placement floor is per bookmark, creation time included, so another file with the same path
+   * keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
     if (!Array.isArray(items)) return;
     const before = JSON.stringify(this.bookmarkList);
     // The list on screen is already this snapshot, so the batches still rebuild it. Replaying them onto it would apply them twice.
-    if (before === JSON.stringify(items)) return;
+    // A covered removal still leaves its absence floor, including every group inside a drop.
+    if (before === JSON.stringify(items)) {
+      this.noteCoveredBookmarkFloors(items, true);
+      return;
+    }
     this.bookmarkBatches = this.uncoveredBookmarkBatches(items);
     this.bookmarkBase = structuredClone(items) as unknown[];
     this.replayBookmarks();
@@ -655,7 +667,11 @@ export class SettingsStore {
 
   /** Remember that `op` landed, so a later-heard older op of a conflicting effect can be rejected. */
   private raiseBookmarkFloor(change: SharedChange, op: BookmarkOp, index: number) {
-    this.raiseEffectFloor(bookmarkOpKeys(op), effectsOf(op), this.bookmarkOrder(change, op, index));
+    const order = this.bookmarkOrder(change, op, index);
+    this.raiseEffectFloor(bookmarkOpKeys(op), effectsOf(op), order);
+    // Placement-versus-placement uses the creation key. The path key still carries the effect so an
+    // older removal of that path cannot delete the bookmark the place just landed.
+    if (op.op === "place") this.raiseEffectFloor(refKeys(op.item.sig), effectsOf(op), order);
   }
 
   private raiseEffectFloor(keys: readonly string[], effects: readonly BookmarkEffect[], order: BookmarkOrder) {
@@ -670,12 +686,11 @@ export class SettingsStore {
   }
 
   /**
-   * Batches still to replay after a snapshot lands. A covered op is dropped only when its effect is in
-   * the snapshot; that effect and its order are remembered. An earlier op is dropped only when it would
-   * undo that effect, and its id stays seen so a redelivery cannot apply it. An op the snapshot does
-   * not contain stays. A dropped group's nested groups are remembered with it.
+   * Remember covered effects `snapshot` contains, walking batches in replay order.
+   * `absenceOnly` stores removals and nothing else. An identical snapshot keeps its batches, and
+   * only those floors stop a delayed insert from undoing a drop. Returns the ops the snapshot contains.
    */
-  private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
+  private noteCoveredBookmarkFloors(snapshot: unknown[], absenceOnly: boolean): Set<BookmarkOp> {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
     const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
     // The list the window held, so a covered op can be told from one that never applied.
@@ -694,7 +709,7 @@ export class SettingsStore {
         const after = applyBookmarkOps(structuredClone(cursor) as unknown[], [op]);
         if (bookmarkEffectContained(op, before, after, snapshot)) {
           contained.add(op);
-          this.raiseBookmarkFloor(change, op, index);
+          if (!absenceOnly || effectsOf(op).includes("absence")) this.raiseBookmarkFloor(change, op, index);
           // The group is gone, and so is every group it held. An older insert into one of them would
           // otherwise land at the root, because the target is no longer there.
           if (op.op === "drop") this.raiseEffectFloor(descendantGroupKeys(before, op), ["absence"], this.bookmarkOrder(change, op, index));
@@ -703,6 +718,18 @@ export class SettingsStore {
       }
       memory = cursor;
     }
+    return contained;
+  }
+
+  /**
+   * Batches still to replay after a snapshot lands. A covered op is dropped only when its effect is in
+   * the snapshot; that effect and its order are remembered. An earlier op is dropped only when it would
+   * undo that effect, and its id stays seen so a redelivery cannot apply it. An op the snapshot does
+   * not contain stays. A dropped group's nested groups are remembered with it.
+   */
+  private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
+    const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
+    const contained = this.noteCoveredBookmarkFloors(snapshot, false);
     const kept: SharedChange[] = [];
     for (const change of this.bookmarkBatches) {
       const all = bookmarkOps(change);
@@ -934,12 +961,15 @@ function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): bool
  * Identity of the bookmark an op changes. Ops that share one do not commute: an older add and a later
  * remove of the same path, a move's old and new paths, or two tree edits of one entry. An insert's
  * destination group is not an identity. Sibling inserts share it, and only a removal is checked there.
+ * A placement is the bookmark bookmarkTree would find for it: creation time and every field but the
+ * title. Another file that only shares the path is not this one.
  */
 function bookmarkOpKeys(op: BookmarkOp): string[] {
   if (op.op === "add") return [pathKey(op.item.path)];
   if (op.op === "remove") return [pathKey(op.path)];
   if (op.op === "move") return [pathKey(op.from), pathKey(op.to)];
   if (op.op === "insert") return itemKeys(op.item);
+  if (op.op === "place") return placementKeys(op.item.sig);
   return refKeys(op.item.sig);
 }
 
@@ -991,6 +1021,7 @@ function descendantGroupKeys(before: readonly unknown[], op: Extract<BookmarkOp,
   return keys;
 }
 
+/** Path identity shared by an add, a remove, and an insert. Two placements do not conflict on it: see `placementKeys`. */
 const pathKey = (path: string, subpath?: unknown) => `path:${path}${typeof subpath === "string" && subpath ? subpath : ""}`;
 
 function itemKeys(item: Record<string, unknown>): string[] {
@@ -1136,7 +1167,18 @@ function placedEffectContained(op: Extract<BookmarkOp, { op: "place" }>, snapsho
   return stableJson(projected) === stableJson(snapshot);
 }
 
-/** A tree ref's signature is the entry's fields, as bookmarkTree's `signature` writes them. */
+/**
+ * Conflict key for a placement. The same bookmark bookmarkTree finds loosely: every field but the
+ * title, creation time included (`kindOf`). Two files that share a path and differ in when they were
+ * created do not floor each other. A title change does not make a new key.
+ */
+function placementKeys(sig: string): string[] {
+  const item = itemFromSig(sig);
+  if (!item) return [`sig:${sig}`];
+  return [`kind:${bookmarkSignature({ ...item, title: null })}`];
+}
+
+/** A tree ref's signature is the entry's fields, as bookmarkTree's `signature` writes them. Placements use `placementKeys`. */
 function refKeys(sig: string): string[] {
   try {
     const fields = JSON.parse(sig) as unknown;
