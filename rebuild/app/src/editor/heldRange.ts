@@ -31,10 +31,15 @@ export const heldRanges = EditorView.updateListener.of((u: ViewUpdate) => {
     // A collapsed caret stays before what is typed at it. Tab's padding is not typing: a row
     // without an opening pipe gains "| " in front of the cell's text, and staying before that
     // pipe would put the paste outside the cell. Keep the caret's offset in the cell (review int3).
-    // A space typed there is only the gap in front of the text. Tab inserts the pipe at the caret,
-    // and the next character is that space, so the caret still goes past the pipe and stays before
-    // the space (review int4). Otherwise the paste opens another cell in front of the row.
+    // Spaces typed there are only the gap in front of the text. One space shares the formatted
+    // gap's space, so Tab inserts "|" at the caret and the caret goes past it, staying before the
+    // space (review int4). Two or more spaces share only the last one: the edit deletes the extra
+    // spaces and inserts "|". A position at the start of that deletion stays in front of the
+    // replacement for both associations, so the paste would open a cell of its own (review int5).
+    // Step over the padding written at the caret.
     let assoc = edited || range.from === range.to ? -1 : 1;
+    // Where the caret belongs after padding inserted at it, in the new document. Null keeps mapPos.
+    let paddedAt: number | null = null;
     if (!edited && range.from === range.to && u.transactions?.some((tr) => tr.isUserEvent("input.table"))) {
       const line = u.startState.doc.lineAt(range.from);
       const rest = line.text.slice(range.from - line.from);
@@ -42,12 +47,15 @@ export const heldRanges = EditorView.updateListener.of((u: ViewUpdate) => {
       // A pipe or the line's end is not.
       const next = /^\s*(.)/.exec(rest)?.[1] ?? "";
       if (next !== "" && !/[\s|]/.test(next)) {
-        u.changes.iterChanges((from, to, _fromB, _toB, inserted) => {
-          if (from === range.from && to === range.from && /^[ \t|:-]*$/.test(inserted.toString())) assoc = 1;
+        u.changes.iterChanges((from, to, _fromB, toB, inserted) => {
+          if (from !== range.from || !/^[ \t|:-]*$/.test(inserted.toString())) return;
+          // A longer gap deletes its extra spaces. Anything else deleted is not the gap.
+          if (to !== from && !/^[ \t]*$/.test(u.startState.doc.sliceString(from, to))) return;
+          paddedAt = toB;
         }, true);
       }
     }
-    const from = u.changes.mapPos(range.from, assoc);
+    const from = paddedAt === null ? u.changes.mapPos(range.from, assoc) : paddedAt;
     range.to = edited ? from : Math.max(from, u.changes.mapPos(range.to, -1));
     range.from = from;
     range.doc = u.state.doc;

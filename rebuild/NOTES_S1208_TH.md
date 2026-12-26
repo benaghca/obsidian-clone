@@ -329,3 +329,11 @@ A space typed at a collapsed caret before `milk`, in a table without outer pipes
 The appended-row unit test holds the caret on the typed `q` and checks that cell. A caret left in `two` no longer passes. The browser script types the space before Tab and expects the image in front of that space.
 
 `git diff --check` passed. `vitest run src/editor/heldRange.test.ts` passed 7 of 7. The browser script was not run.
+
+## int5 fix
+
+Two or more spaces typed at a collapsed caret before `milk`, in a table without outer pipes, stay inside the cell when Tab inserts the opening pipe. The padding edit deletes the extra spaces and inserts `|`, and a position at the start of that deletion cannot cross it. The held caret is placed after the inserted padding, so the delayed image lands as `|![[image.png]] milk | 100 |` and `100` stays under `qty`. One space, no space, a closing ` |`, a non-collapsed selection, and typing that is not table padding are unchanged.
+
+The unit test types 2, 3, and 4 spaces, then Tab, and checks the image is in the first cell and `100` in the second. Typing two spaces with no table padding still leaves the caret before them. The browser script types two spaces before Tab and expects the same cell as one space.
+
+`git diff --check` passed. `tsc --noEmit` passed. `vitest run src/editor/heldRange.test.ts` passed 8 of 8. The browser script was not run.

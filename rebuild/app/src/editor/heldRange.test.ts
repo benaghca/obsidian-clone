@@ -85,6 +85,45 @@ test("a collapsed caret keeps its offset when table padding is inserted in front
   expect(end.take()).toEqual({ from: 8, to: 8, touched: true });
 });
 
+test("two or more spaces typed at a collapsed caret stay inside the cell when Tab inserts the opening pipe (review int5)", () => {
+  for (const gap of ["  ", "   ", "    "]) {
+    const before = "name|qty\n---|---\nmilk|100";
+    const e = editor(before);
+    const at = before.indexOf("milk");
+    const place = holdRange(e.view, at, at);
+    // Each space is typed after the last, and the held caret stays before all of them.
+    let typedAt = at;
+    for (let i = 0; i < gap.length; i++) {
+      e.change({ from: typedAt, insert: " " }, "input.type");
+      typedAt += 1;
+    }
+    const spaced = e.view.state.doc.toString();
+    expect(spaced).toBe(`name|qty\n---|---\n${gap}milk|100`);
+    const padded = formatTable(parseTable(spaced));
+    e.change(padChanges(0, spaced, padded)!, "input.table");
+    const got = place.take()!;
+    expect(got.from).toBe(got.to);
+    // After the inserted pipe, before the space and milk: still the first cell.
+    const want = padded.lastIndexOf("| milk") + 1;
+    expect(got.from).toBe(want);
+    expect(padded[got.from - 1]).toBe("|");
+    expect(padded.slice(got.from, got.from + 5)).toBe(" milk");
+    const embed = "![[Pasted image.png]]";
+    const landed = padded.slice(0, got.from) + embed + padded.slice(got.from);
+    expect(landed).toBe(padded.replace("| milk |", `|${embed} milk |`));
+    const row = landed.split("\n").at(-1)!;
+    const cells = splitRow(row);
+    expect(cells).toHaveLength(2);
+    expect(row.slice(cells[0].from, cells[0].to)).toBe(`${embed} milk`);
+    expect(row.slice(cells[1].from, cells[1].to)).toBe("100");
+  }
+  // Typing the spaces is not padding: the caret stays before them.
+  const typed = editor("milk"), spaces = holdRange(typed.view, 0, 0);
+  typed.change({ from: 0, insert: " " }, "input.type");
+  typed.change({ from: 1, insert: " " }, "input.type");
+  expect(spaces.take()).toEqual({ from: 0, to: 0, touched: true });
+});
+
 test("a space typed at a collapsed caret stays inside the cell when Tab inserts the opening pipe (review int4)", () => {
   const before = "name|qty\n---|---\nmilk|100";
   const e = editor(before);
