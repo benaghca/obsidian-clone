@@ -327,8 +327,9 @@ fn parse_aliases(content: &str) -> Vec<String> {
     let mut aliases = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let rest = key_rest(trimmed, "aliases").or_else(|| key_rest(trimmed, "alias"));
+        // Only column-one keys count. Indented text may belong to a YAML literal.
+        let line = lines[i];
+        let rest = key_rest(line, "aliases").or_else(|| key_rest(line, "alias"));
         let Some(rest) = rest else {
             i += 1;
             continue;

@@ -504,3 +504,10 @@ App source without tests, against 399d9aae: +64 −58 over 2 files.
 - Both writers also verify the original closing line and line ending after editing. Native raw frontmatter and the mock backend now skip indented rules. Property indexing and edits still tolerate leading whitespace on the opener. A closer may have trailing spaces only. The two old spaced-fence inputs now expect no properties or refusal with unchanged text. Separate positive cases cover trailing spaces.
 - A shared index case checks the full unknown scalar and the status below it. Two shared property-edit cases compare the entire note after inserting or updating status below a literal containing an indented rule. Both preserve the literal, blank line and body.
 - Verification was blocked before execution. The sandbox denied write access to gheavy’s shared lock and escalation requests failed. Neither the baseline failures on 16a007cf nor the fixed TypeScript, Vitest, Rust and offline audit runs were verified. The browser script did not run, so loopback access was not checked this round.
+
+# Integration review int8 fix
+
+- Native link resolution now recognizes only column-one `alias` and `aliases` keys. Indented list items still count under a genuine key.
+- The regression checks that `[[Project]]` resolves to Z.md even when A.md contains an indented rule and `aliases: [Project]` inside a YAML literal. It also checks that `[[Local]]` resolves to A.md through the list below the literal.
+- `git diff --check` passed. The focused Rust test could not start because the sandbox made gheavy’s lock read-only and the approval request failed.
+- Follow-up from int8: align the TypeScript and Rust search region readers with the column-one closing rule and cover section and block searches through YAML literals.
