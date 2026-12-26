@@ -489,3 +489,11 @@ All through gheavy.
 
 ## Net change with int5
 App source without tests, against 399d9aae: +64 −58 over 2 files.
+
+# Integration review int6 fixes
+
+- The editor and embeds now use the same note mode in `splitFrontmatter`. Both delimiters must start in column one. Trailing whitespace is fine. The index keeps its existing whitespace and BOM handling for parity with Rust.
+- With an indented `---` and `See ^abc` in a YAML literal, the jump and embed both select `Real block.` on line 8, whether `^AbC` is inline or on its own line. The literal remains an unknown, read-only property. Editing the title below it preserves the literal exactly.
+- With an indented opener, both readers keep the paragraph in Markdown. The jump goes to the ID on line 2 and the embed includes the paragraph from line 1.
+- All four new tests failed against 8d3ab833 in the focused Vitest run through gheavy.
+- Through gheavy after the fix, `tsc --noEmit`, Vitest (2,554 tests across 160 files) and `npm run audit:offline` passed. The TG browser script ran through gheavy but stopped before any checks because the sandbox denied listening on 127.0.0.1 (EPERM). Approval requests for a loopback run failed.

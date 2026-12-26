@@ -98,7 +98,7 @@ function blockPart(lines: string[], headings: NoteHeading[], id: string | undefi
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */
 export function embedPart(text: string, sub: string): NotePart | null {
-  const fm = splitFrontmatter(text);
+  const fm = splitFrontmatter(text, "note");
   const skip = fm ? fm.close + 1 : 0;
   const body = { text: fm ? text.split("\n").slice(skip).join("\n") : text, line: 0 };
   const part = sub ? embedSection(body.text, sub) : body;

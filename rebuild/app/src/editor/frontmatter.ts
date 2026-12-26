@@ -47,13 +47,15 @@ const MAX_LINES = 2000;
  * never a long note's body. A YAML `...` end line doesn't close it, as in
  * Obsidian (such a note has no frontmatter, so nothing in it is rewritten).
  */
-export function splitFrontmatter(text: string | Iterable<string>): { lines: string[]; close: number } | null {
+export function splitFrontmatter(text: string | Iterable<string>, mode: "index" | "note" = "index"): { lines: string[]; close: number } | null {
   const out: string[] = [];
   let n = 0;
   for (const raw of typeof text === "string" ? linesOf(text) : text) {
     const line = raw.replace(/\r$/, "");
-    if (n === 0 && line.trim() !== "---") return null;
-    if (n > 0 && line.trim() === "---") return { lines: out, close: n };
+    // The index mirrors Rust. In a note, an indented rule can belong to a YAML literal.
+    const delimiter = (mode === "note" ? line.trimEnd() : line.trim()) === "---";
+    if (n === 0 && !delimiter) return null;
+    if (n > 0 && delimiter) return { lines: out, close: n };
     if (n > 0) out.push(line);
     if (++n > MAX_LINES) return null;
   }
@@ -71,8 +73,7 @@ function* linesOf(text: string) {
 
 /** The note's frontmatter, or null if it has none. */
 export function readFrontmatter(doc: Text): Frontmatter | null {
-  if (!doc.line(1).text.startsWith("---")) return null;
-  const split = splitFrontmatter(doc.iterLines(1, Math.min(doc.lines, MAX_LINES + 1) + 1));
+  const split = splitFrontmatter(doc.iterLines(1, Math.min(doc.lines, MAX_LINES + 1) + 1), "note");
   if (!split) return null;
   const starts = split.lines.map((_, i) => doc.line(i + 2).from);
   const close = doc.line(split.close + 1);

@@ -122,8 +122,18 @@ test("of ids alike but for their case, the one written as the target is meant", 
   expect(["^ABC", "^abc", "^Abc", "^aBC"].map((id) => state.doc.lineAt(headingPos(state, id)!).number)).toEqual([1, 3, 5, 1]);
 });
 
+const LITERAL = "---\ndescription: |\n  Intro\n  ---\n  See ^abc\n\n---\n";
+test("an indented opener stays in the Markdown paragraph for links and embeds", () => {
+  const text = " ---\ndescription: See ^abc\n\n---\nReal block. ^AbC\n";
+  const state = stateOf(text);
+  expect(state.doc.lineAt(headingPos(state, "^abc")!).number).toBe(2);
+  expect(embedPart(text, "^abc")).toEqual({ line: 0, text: " ---\ndescription: See" });
+});
+
 const PROPERTY = "---\ndescription: See ^abc\n---\n", COLLISION = "^abc\n---\n\nHERE\n\n## abc\n\nReal block.";
 test.each([
+  ["an indented rule in a literal, inline id", LITERAL + "Real block. ^AbC\n", "^abc", 8],
+  ["an indented rule in a literal, standalone id", LITERAL + "Real block.\n\n^AbC\n", "^abc", 8],
   ["an id in a property", `${PROPERTY}${COLLISION} ^AbC\n`, "^abc", 11],
   ["an id in a property, the block's alone", `${PROPERTY}${COLLISION}\n\n^AbC\n`, "^abc", 11],
   ["an id alone in a property", "---\nnote: |\n  ^abc\n---\nReal block. ^abc\n", "^abc", 5],
