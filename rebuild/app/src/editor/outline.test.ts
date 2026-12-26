@@ -14,7 +14,7 @@ function headings(text: string) {
 
 test("ATX and setext headings in order, with levels and line starts", () => {
   const text = "# Title\nintro\n## Part *one* ##\n\nSetext two\n---\n### Deep\n";
-  expect(headings(text)).toEqual([
+  expect(headings(text)).toMatchObject([
     { level: 1, text: "Title", from: text.indexOf("# Title") },
     { level: 2, text: "Part one", from: text.indexOf("## Part") },
     { level: 2, text: "Setext two", from: text.indexOf("Setext") },

@@ -52,7 +52,7 @@ await withBrowser(async ({ send, run, move, click, open, check }) => {
   const frames = () => run(() => document.querySelectorAll('iframe').length);
   // What the shown blob URL holds: the PDF file's own bytes.
   const blobHolds = url => run(async url => {
-    const blob = window.blobs.get(url);
+    const blob = window.blobs.get(url.split("#")[0]);
     const text = await blob.text();
     return blob.type === 'application/pdf' && text.startsWith('%PDF') && text.includes('/Type /Page ');
   }, url);

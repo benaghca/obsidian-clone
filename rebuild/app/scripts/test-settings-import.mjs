@@ -62,6 +62,8 @@ await withBrowser(async ({ run, click, check }) => {
   // The imported settings are the ones in use: Settings shows them, and today's daily note goes in Journal.
   const live = await run(() => ({ daily: settings.get('daily-notes.json').folder, attach: settings.get('app.json').attachmentFolderPath, location: settings.get('app.json').newFileLocation }));
   assert.deepEqual(live, { daily: 'Journal', attach: 'Files/Pasted', location: 'folder' });
+  // Its template has to be there: without it no daily note is made (S1208 TG).
+  await run(async () => { const { api } = await import('/src/api.ts'); await api.createNote('Templates/Daily.md', '# Today\n'); await ws.vault.refreshFiles(); });
   await run(() => grove.run('daily-notes'));
   let daily = '';
   for (let i = 0; i < 30 && !daily.startsWith('Journal/'); i++) { await sleep(100); daily = await run(() => ws.active.path ?? ''); }

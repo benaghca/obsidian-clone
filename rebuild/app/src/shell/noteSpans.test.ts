@@ -1,4 +1,4 @@
-import { Text } from "@codemirror/state";
+import { EditorState, Text } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { headingPos } from "../editor/headings";
 import { blockIdStart } from "../editor/livePreview";
@@ -78,7 +78,7 @@ test("a block's id is taken wherever a link to it or Reading view finds one", ()
     const line = `${before}^${id}${after}`, text = `A${eol}${eol}${line}${end}`, at = text.indexOf("^") + 1, { taken } = spansIn(text), what = JSON.stringify(text);
     // After a nonbreaking space only Reading view finds an id, and only one of plain letters, digits and "-".
     if (before.endsWith("\u00a0") && !/^[a-zA-Z0-9-]+$/.test(id)) continue;
-    expect(headingPos(Text.of(text.split(/\r\n?|\n/)), `^${id}`) !== null || blockIdStart(line) >= 0, what).toBe(true);
+    expect(headingPos(EditorState.create({ doc: Text.of(text.split(/\r\n?|\n/)) }), `^${id}`) !== null || blockIdStart(line) >= 0, what).toBe(true);
     for (let i = 0; i < id.length; i++) expect(taken(at + i, at + i + 1), what).toBe(true);
     expect(taken(0, 1), what).toBe(false);
     if (end.endsWith("A")) expect(taken(text.length - 1, text.length), what).toBe(false);

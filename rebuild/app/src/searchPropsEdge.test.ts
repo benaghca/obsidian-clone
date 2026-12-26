@@ -1,7 +1,8 @@
-import { Text } from "@codemirror/state";
+import { EditorState, Text } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { readProperties, splitFrontmatter } from "./editor/frontmatter";
 import { headingPos } from "./editor/headings";
+import { markdownSyntax } from "./editor/syntax";
 import { linkTargets, resolveLink } from "./links/internal";
 import { isNoteFile } from "./paths";
 import { tagsInText } from "./shell/linksTags";
@@ -143,13 +144,13 @@ test("missing headings and blocks still name the note; the caret has nowhere to 
     { name: "Target", path: "Target.MD" },
     { name: "Source", path: "Source.md" },
   ];
-  const doc = Text.of(["# Real", "", "paragraph ^known", ""]);
+  const state = EditorState.create({ doc: "# Real\n\nparagraph ^known\n", extensions: markdownSyntax });
   expect(resolveLink("Target#Missing Heading", "Source.md", notes)).toBe("Target.MD");
   expect(resolveLink("Target#^nope", "Source.md", notes)).toBe("Target.MD");
   expect(resolveLink("Target|shown", "Source.md", notes)).toBeNull();
-  expect(headingPos(doc, "Missing Heading")).toBeNull();
-  expect(headingPos(doc, "^nope")).toBeNull();
-  expect(headingPos(doc, "Real")).toBe(0);
-  expect(headingPos(doc, "^known")).toBe(doc.line(3).from);
+  expect(headingPos(state, "Missing Heading")).toBeNull();
+  expect(headingPos(state, "^nope")).toBeNull();
+  expect(headingPos(state, "Real")).toBe(0);
+  expect(headingPos(state, "^known")).toBe(state.doc.line(3).from);
   expect(resolveLink("Ghost#Gone", "Source.md", notes)).toBeNull();
 });

@@ -21,6 +21,7 @@ import { copyNote, createDrawing, deleteFile, newCanvas, newDrawing, newNote } f
 import { openFileRecovery } from "./fileRecovery/modal";
 import { copyDrawingPng, exportDrawing } from "./drawing/export";
 import { hasWaitingPdf, showWaitingPdfs } from "./editor/embeds";
+import { headingsIn, targetOf } from "./editor/headings";
 import { linkAt } from "./editor/linkAt";
 import { insertMathBlock } from "./editor/mathHelp";
 import { addLines, aliasEdit, frontmatterField } from "./editor/frontmatter";
@@ -52,6 +53,7 @@ import type { IconName } from "./shell/icons";
 import { isMenuOpen } from "./shell/menu";
 import { openMergePrompt } from "./shell/mergePrompt";
 import { openMovePrompt } from "./shell/movePrompt";
+import { notice } from "./shell/notice";
 import type { Panes } from "./shell/pane";
 import { isPromptOpen } from "./shell/prompt";
 import { openQuickSwitcher } from "./shell/quickSwitcher";
@@ -359,6 +361,18 @@ export function registerAppCommands(parts: AppParts) {
   commands.suspended = () => isPromptOpen() || isMenuOpen();
 
   const lineAtCaret = () => ws.view.state.doc.lineAt(ws.view.state.selection.main.head);
+  /** The heading of the section the caret is in, if it has a text. */
+  const headingAtCaret = () => {
+    if (!hasNote()) return null;
+    const { state } = ws.view, { head } = state.selection.main;
+    const heading = headingsIn(state, state.doc.lineAt(head).to).findLast((it) => it.from <= head);
+    return heading?.label ? heading : null;
+  };
+  const bookmarkHeading = () => {
+    const heading = headingAtCaret()!, target = targetOf(ws.view.state, heading);
+    if (target) bookmarks.add({ type: "file", path: note(), subpath: `#${target}` });
+    else notice([`“${heading.label}” was not bookmarked: the bookmark would open another place in this note that goes by the same name.`, "Change the heading's text to tell them apart."]);
+  };
 
   const action = (id: string, name: string, icon: IconName | undefined, run: Command["run"], hotkeys?: Command["hotkeys"]): Command =>
     ({ id, name, icon, run, hotkeys });
@@ -537,6 +551,11 @@ export function registerAppCommands(parts: AppParts) {
         const paths = new Set(ws.groups().flatMap((g) => g.tabs.flatMap((t) => (t.path ? [t.path] : []))));
         for (const p of paths) if (!bookmarks.has(p)) bookmarks.toggle(p);
       }, () => ws.groups().some((g) => g.tabs.some((t) => t.path && !bookmarks.has(t.path)))),
+
+    pluginAction("bookmarks", "bookmarks:bookmark-current-heading", "Bookmarks: Bookmark heading under cursor", "bookmark-plus",
+      bookmarkHeading, () => !!headingAtCaret()),
+    pluginAction("bookmarks", "bookmarks:bookmark-current-search", "Bookmarks: Bookmark current search", "bookmark-plus",
+      () => bookmarks.add({ type: "search", query: parts.left.query.trim() }), () => !!parts.left.query.trim()),
 
     // ----- views -----
     { id: "file-explorer:open", name: "Files: Show file explorer", icon: "files", run: () => { showLeft("files"); parts.left.focusFiles(); } },

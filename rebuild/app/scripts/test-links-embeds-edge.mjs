@@ -217,14 +217,14 @@ try {
   const firstBlock = "^zzbid\n\npara\n";
   const firstPart = embedSection(firstBlock, "^zzbid");
   check(firstPart?.text === "" && firstPart.line === 0, "a standalone block id on the first line resolves to an empty block");
-  const firstId = headingPos(EditorState.create({ doc: firstBlock }).doc, "^zzbid");
+  const firstId = headingPos(EditorState.create({ doc: firstBlock }), "^zzbid");
   check(firstId === 0, `navigation finds a first-line block id (${firstId})`);
   check(embedSection("para\n\n^zzbid\n", "^zzbid")?.text === "para", "a standalone block id embeds the paragraph above it");
   check(embedSection("para\n\n\n^zzbid\n", "^zzbid")?.text === "para", "blank lines before a standalone block id are skipped");
   check(embedSection("\n^zzbid\n", "^zzbid") === null, "blank lines with no block above are not an empty embed");
   const fencedId = "```\ncode ^zzbid\n```\npara ^zzbid\n";
   check(embedSection(fencedId, "^zzbid")?.text === "para", "a block id inside a fence does not win over the paragraph");
-  check(headingPos(EditorState.create({ doc: fencedId }).doc, "^zzbid") === fencedId.lastIndexOf("para"), "navigation skips a block id inside a fence");
+  check(headingPos(EditorState.create({ doc: fencedId }), "^zzbid") === fencedId.lastIndexOf("para"), "navigation skips a block id inside a fence");
   check(embedSection("```\nonly ^zzbid\n```\n", "^zzbid") === null, "a block id that exists only inside a fence is ignored");
   check(embedSection("before\n```\ncode\n````\n\n^zzbid\n", "^zzbid")?.text === "```\ncode\n````", "a longer fence closer still embeds only that fence");
   check(embedSection("```\n    ```\ncode\n```\n\n^zzbid\n", "^zzbid")?.text === "```\n    ```\ncode\n```", "a marker-like line inside a fence is not the opener");

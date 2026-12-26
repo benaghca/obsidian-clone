@@ -634,20 +634,21 @@ await withBrowser(async ({ send, evaluate, run, press, chord, click, move, open,
     await named('"Files: Create new folder"', 'Untitled', 'Harbour', 'Harbour');
     check(await entryAt('Untitled') === null, 'and no "Untitled" is left');
 
-    // The same menu item on a bookmarked folder, where the file list is not the view shown.
-    await make({ 'Shelf/One.md': 'One.\n' });
-    if (await closed()) await toggleLeft();
-    await click('.mod-left-split .workspace-tab-header[aria-label="Files"]');
-    await run((row) => document.querySelector(row).scrollIntoView({ block: 'center' }), `${FILES} [data-path="Shelf"]`);
-    await clickWith(`${FILES} [data-path="Shelf"]`, { button: 'right' });
-    await pick('Bookmark');
-    await click('.mod-left-split .workspace-tab-header[aria-label="Bookmarks"]');
-    await sleep(300);
-    await run(() => ws.view.focus());
-    await clickWith('.bookmarks-list [data-path="Shelf"]', { button: 'right' });
+    // The same item in the file list's own menu, chosen while the app starts: it is held until the sidebar is back,
+    // closed and on Search. (A bookmarked folder had it too, until S1208 TG gave bookmarks their own menu.)
+    await click('.mod-left-split .workspace-tab-header[aria-label="Search"]');
+    await toggleLeft();
+    await sleep(700);
+    await run(() => { sessionStorage.setItem('grove-mock-list-wait', '1500'); window.tfStale = true; });
+    await send('Page.reload');
+    await until(() => evaluate("!window.tfStale && !!window.ws && !!document.querySelector('.workspace-ribbon')").catch(() => false));
+    await sleep(150);
+    await clickWith(FILES, { button: 'right' });
     await pick('New folder');
-    await sleep(300);
-    await named('"New folder" on a bookmark', 'Untitled', 'Inner', 'Shelf/Inner');
+    check(await run(() => ws.vault.files.length) === 0, 'New folder is chosen before the file list is in');
+    await sleep(3000);
+    await run(() => sessionStorage.removeItem('grove-mock-list-wait'));
+    await named('"New folder" chosen while the app starts', 'Untitled', 'Inner', 'Inner');
 
     // Two that did this already.
     await click('.mod-left-split .workspace-tab-header[aria-label="Search"]');
