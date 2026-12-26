@@ -225,3 +225,7 @@ A rename shared by two bookmarks is retired only when every bookmark it remember
 ## Reconciliation r15
 
 A shared rename chain is retired from the last rename back. When one bookmark has reached the end and a covered drop took the other, the earlier renames follow that consumed rename and are retired with it, including a longer chain and a bookmark nested in the dropped group. A later file that puts the survivor back on the original path leaves it there. A survivor still on the original path, or still short of a later rename the snapshot has not contained, keeps the chain, and a further file is renamed through.
+
+## Reconciliation r16
+
+A covered drop that a changed snapshot already contains is kept as identity evidence while a rename it accounts for is still open. The drop is not replayed. A later snapshot can still retire that rename once every bookmark it remembers has arrived or was taken by the drop. That holds when the survivor was put back on the original path first, or only part way along the chain, and for a bookmark nested in the dropped group. The evidence is dropped once those renames are retired. It is also dropped when the removed bookmark or its group is back in the file, so a later disappearance does not count as that drop, and a survivor that has not landed keeps the chain.

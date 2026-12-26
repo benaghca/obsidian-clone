@@ -72,6 +72,14 @@ interface SharedChange {
 /** How long a change is told again to a window that starts: longer than reading the settings takes. */
 const LATELY = 10_000;
 
+/**
+ * A covered drop removed from the replay while a rename that remembers one of its bookmarks is
+ * still open. `taken` is those bookmarks, creation time included. The drop itself is not replayed.
+ * A later snapshot uses this to account for a bookmark the drop took. It is forgotten once every
+ * such rename is retired, or once the dropped group or that bookmark is back in the file.
+ */
+type CoveredRemoval = { op: Extract<BookmarkOp, { op: "drop" }>; taken: readonly Record<string, unknown>[] };
+
 export class SettingsStore {
   private values = new Map<FileName, Record<string, unknown>>();
   private extras = new Map<FileName, Record<string, unknown>>();
@@ -127,9 +135,17 @@ export class SettingsStore {
    * that memory does not already name. An identity the list no longer holds is kept, so the
    * next replay does not rename every file on the path. The rename is retired only when
    * every identity kept here is accounted for: at the new path, or taken by a removal the
-   * snapshot contains. One that is back on the old path keeps the rename.
+   * snapshot contains. One that is back on the old path keeps the rename. A removal that
+   * left the replay while this rename is still open stays in `coveredRemovals`.
    */
   private movedAs = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
+  /**
+   * Covered drops discarded while a rename in `movedAs` still remembers a bookmark they took.
+   * The next adoption can retire that rename when the other bookmarks have arrived. The drop is
+   * not applied again. A group or bookmark that has come back is not in here, so a later
+   * disappearance is not blamed on the old drop, and a survivor still short of the rename keeps it.
+   */
+  private coveredRemovals: CoveredRemoval[] = [];
   /**
    * `${version}@${at}` for every batch in `bookmarkBatches`, and for a live batch left out of that
    * list because a later covered op on the same bookmark is already in the snapshot. Forgetting the
@@ -302,6 +318,7 @@ export class SettingsStore {
     this.bookmarkBase = structuredClone(this.bookmarkList) as unknown[];
     this.bookmarkBatches = [];
     this.movedAs.clear();
+    this.coveredRemovals = [];
     this.seenBatch.clear();
     this.bookmarkFloor.clear();
     resetBookmarkOpEpoch();
@@ -686,8 +703,11 @@ export class SettingsStore {
    * it. A chain walks those renames from the last one back. A later rename this snapshot
    * consumed still counts, so the earlier one is retired once every bookmark it remembers
    * reached that later destination or was taken by the drop. A survivor the later rename
-   * has not contained keeps the earlier one. A placement floor is per bookmark, creation
-   * time included, so another file with the same path keeps a move of its own.
+   * has not contained keeps the earlier one. A covered drop that leaves the replay while
+   * that rename is still open is remembered by the bookmarks it took, so a later snapshot
+   * can still account for them. The drop is not replayed. It is forgotten once the rename
+   * is retired, or once the dropped group or that bookmark is back in the file. A placement
+   * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -794,8 +814,10 @@ export class SettingsStore {
    * the bookmarks does not retire it while another remembered bookmark is still unaccounted for.
    * A chain is judged from its last rename back, so an earlier rename follows one a covered
    * drop already consumed. A survivor that later rename has not contained keeps the earlier one.
+   * A covered drop this snapshot contains is returned as well, so the caller can remember the
+   * bookmarks it took after the drop leaves the replay list.
    */
-  private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp> } {
+  private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[] } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
     const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
     // The list the window held, so a covered op can be told from one that never applied.
@@ -853,7 +875,37 @@ export class SettingsStore {
         for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
       }
     }
-    return { contained, consumed: movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities) };
+    const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, this.coveredRemovals);
+    const coveredDrops: CoveredRemoval[] = [];
+    for (const step of steps) {
+      if (step.op.op !== "drop" || !contained.has(step.op)) continue;
+      coveredDrops.push({ op: step.op, taken: removalIdentities(step.before, step.op) });
+    }
+    return { contained, consumed, coveredDrops };
+  }
+
+  /**
+   * Keep a covered drop's bookmarks while a rename that still replays remembers one of them.
+   * The drop is already out of the replay list, or is about to leave it. A bookmark or group
+   * that is back in `snapshot` is not kept: the removal no longer explains it. With no rename
+   * left that needs it, the evidence goes too, so it cannot retire a later chain.
+   */
+  private retainCoveredRemovals(snapshot: unknown[], keptOps: ReadonlySet<BookmarkOp>, coveredDrops: readonly CoveredRemoval[]) {
+    const seen = new Set<BookmarkOp>();
+    const next: CoveredRemoval[] = [];
+    for (const drop of [...this.coveredRemovals, ...coveredDrops]) {
+      if (seen.has(drop.op)) continue;
+      seen.add(drop.op);
+      const taken = liveRemovalIdentities(drop, snapshot);
+      if (!taken.length) continue;
+      const explains = taken.some((member) => [...keptOps].some((op) => {
+        if (op.op !== "move") return false;
+        const known = this.movedAs.get(op);
+        return known?.some((item) => !identityInList(snapshot, item) && sameCreatedBookmark(item, member));
+      }));
+      if (explains) next.push({ op: drop.op, taken });
+    }
+    this.coveredRemovals = next;
   }
 
   /**
@@ -868,17 +920,26 @@ export class SettingsStore {
    * is at the new path or was taken by a removal the snapshot contains. An earlier rename in
    * a chain is dropped the same way once a later consumed rename carried every survivor to
    * its destination, or the drop took them. One that later rename has not contained stays.
+   * A covered drop removed here while such a rename stays is remembered by the bookmarks it
+   * took. A later snapshot can still account for those bookmarks. The drop is not replayed,
+   * and the memory is dropped once the rename is retired or the bookmark or its group is back.
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
-    const { contained, consumed } = this.noteCoveredBookmarkFloors(snapshot, false);
+    const { contained, consumed, coveredDrops } = this.noteCoveredBookmarkFloors(snapshot, false);
     const kept: SharedChange[] = [];
+    const keptOps = new Set<BookmarkOp>();
     for (const change of this.bookmarkBatches) {
       const all = bookmarkOps(change);
-      const ops = all.filter((op, index) => !contained.has(op) && !consumed.has(op) && !this.bookmarkOpSuperseded(change, op, index));
+      const ops = all.filter((op, index) => {
+        if (contained.has(op) || consumed.has(op) || this.bookmarkOpSuperseded(change, op, index)) return false;
+        keptOps.add(op);
+        return true;
+      });
       if (coveredAt(change) && !ops.length) this.seenBatch.delete(`${this.bookmarkVersion(change)}@${change.at}`);
       if (ops.length) kept.push(ops.length === all.length ? change : { ...change, value: ops });
     }
+    this.retainCoveredRemovals(snapshot, keptOps, coveredDrops);
     return kept;
   }
 
@@ -1465,13 +1526,16 @@ function identitiesAccountedAtDestination(
  * Judged from the last rename back. A later rename this pass already consumed is followed,
  * so an earlier one in the chain is consumed once every bookmark it remembers reached that
  * later destination or was taken by the drop. A survivor a later rename has not contained,
- * still short of that rename, keeps the earlier one.
+ * still short of that rename, keeps the earlier one. A drop an earlier adoption already
+ * removed from the replay still counts, matched by creation time, while the dropped group
+ * stays gone and the bookmark has not come back.
  */
 function movesConsumedByCoveredRemoval(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   landed: Set<BookmarkOp>,
   snapshot: unknown[],
   remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+  priorRemovals?: readonly CoveredRemoval[],
 ): Set<BookmarkOp> {
   const consumed = new Set<BookmarkOp>();
   for (let index = steps.length - 1; index >= 0; index--) {
@@ -1500,7 +1564,7 @@ function movesConsumedByCoveredRemoval(
         if (!landed.has(next.op) || next.op.op !== "drop") continue;
         if (removalTakes(next.before, next.op, tracked)) return true;
       }
-      return false;
+      return removalEvidenceTakes(priorRemovals, snapshot, item);
     });
     if (taken) consumed.add(step.op);
   }
@@ -1563,6 +1627,50 @@ function removalTakes(before: readonly unknown[], op: Extract<BookmarkOp, { op: 
   const path = typeof tracked.path === "string" ? tracked.path : "";
   if (ident && sameMovedMember(ident, tracked, path)) return true;
   return descendantMembers(before, op).some((member) => sameMovedMember(member, tracked, path));
+}
+
+/**
+ * Files and folders a drop took, nested groups included, creation time included.
+ * The dropped entry itself counts when it is a file or a folder. Groups are not
+ * kept: a rename remembers the file, and the group's own return is checked apart.
+ */
+function removalIdentities(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  const add = (item: Record<string, unknown>) => {
+    if ((item.type !== "file" && item.type !== "folder") || typeof item.path !== "string") return;
+    if (found.some((got) => sameCreatedBookmark(got, item))) return;
+    const copy: Record<string, unknown> = { type: item.type, path: item.path };
+    if (item.ctime != null) copy.ctime = item.ctime;
+    if (typeof item.subpath === "string" && item.subpath) copy.subpath = item.subpath;
+    found.push(copy);
+  };
+  for (const member of descendantMembers(before, op)) add(member);
+  const ident = itemFromSig(op.item.sig);
+  if (ident) add(ident);
+  return found;
+}
+
+/** The drop's own bookmark is back, so the removal no longer explains who it took. A group matches on creation time. A file matches on that too, not only on the path. */
+function removalTargetReturned(drop: CoveredRemoval, snapshot: unknown[]): boolean {
+  const ident = itemFromSig(drop.op.item.sig);
+  if (!ident) return bookmarkIdentityPresent(snapshot, drop.op.item.sig);
+  if (ident.type === "group") return bookmarkIdentityPresent(snapshot, drop.op.item.sig);
+  return identityInList(snapshot, ident);
+}
+
+/** Bookmarks `drop` still accounts for: the group is gone, and so is the bookmark. One that came back is left out. */
+function liveRemovalIdentities(drop: CoveredRemoval, snapshot: unknown[]): Record<string, unknown>[] {
+  if (removalTargetReturned(drop, snapshot)) return [];
+  return drop.taken.filter((member) => !identityInList(snapshot, member));
+}
+
+/**
+ * A drop an earlier adoption removed from the replay took `item`. Creation time tells it
+ * from a different file on the same path. A group or bookmark that has since come back does not count.
+ */
+function removalEvidenceTakes(prior: readonly CoveredRemoval[] | undefined, snapshot: unknown[], item: Record<string, unknown>): boolean {
+  if (!prior?.length) return false;
+  return prior.some((drop) => !removalTargetReturned(drop, snapshot) && drop.taken.some((member) => sameCreatedBookmark(member, item)));
 }
 
 /** As bookmarkTree's `signature`: every field but a group's contents, keys sorted. */
