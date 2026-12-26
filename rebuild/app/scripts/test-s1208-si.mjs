@@ -200,10 +200,18 @@ await withBrowser(async ({ send, run, press, click, fill, check }) => {
   await click('.prompt-browse-button');
   await waitFor((x) => x.value === '/tmp/grove-s1208-si-first', 'first filled');
   const firstPick = (await picks())[0];
-  check(firstPick?.title === 'Open vault folder' && firstPick.start === undefined, `the first launch chooser has no vault to start beside (${JSON.stringify(firstPick)})`);
+  check(firstPick?.title === 'Open vault folder' && firstPick.start === '/tmp', `the chooser starts beside the path the prompt came up with (${JSON.stringify(firstPick)})`);
   await press('Enter');
   const first = await firstAnswer();
   check(first?.path === '/tmp/grove-s1208-si-first' && first.exact === true, `Enter on the picked path answers the first launch with it, to open exactly (${JSON.stringify(first)})`);
+  // A real first launch suggests no path (S1208 TE).
+  await run(async () => { void (await import('/src/shell/folderPrompt.ts')).askFirstVault(''); });
+  await arm(null);
+  await click('.prompt-browse-button');
+  for (let i = 0; i < 40 && !(await picks()).length; i++) await sleep(50);
+  const barePick = (await picks())[0];
+  check(barePick && barePick.start === undefined, `the first launch chooser has no vault to start beside (${JSON.stringify(barePick)})`);
+  await press('Escape');
   await askFirst();
   await press('Escape');
   check(await firstAnswer() === null, 'Escape answers the first launch with no folder (as Cancel on the old prompt did)');

@@ -7,14 +7,17 @@
 
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
-import { commitVaultSwitch, savesPending } from "../vaultSwitch";
+import { leaveDate } from "../editor/properties";
+import { freezeForClose } from "../quitFlush";
+import { commitVaultSwitch, type SaveBarrier, savesPending } from "../vaultSwitch";
 import type { Workspace } from "../workspace";
+import { confirmDialog } from "./confirm";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
 import { closeNotice, notice } from "./notice";
 import { openFolderPrompt, parentFolder } from "./folderPrompt";
-import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
+import { addRecent, forgetVault, placeAmong, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 export function mountVaultSwitcher(ws: Workspace) {
   const name = h("div", { class: "workspace-drawer-vault-name" });
@@ -37,12 +40,22 @@ export function mountVaultSwitcher(ws: Workspace) {
     name,
   );
 
+  let noVault = false;
   function sync() {
-    name.textContent = ws.vault.name;
+    // Startup has no name yet either: only a window known to have no vault says so.
+    name.textContent = ws.vault.name || (noVault ? "Open a vault" : "");
   }
 
   sync();
-  return { el: button, sync };
+  return {
+    el: button,
+    sync,
+    /** This window started without a vault: the footer offers to open one. */
+    showNoVault() {
+      noVault = true;
+      sync();
+    },
+  };
 }
 
 function current(ws: Workspace): VaultRef {
@@ -55,16 +68,31 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressed
   const items: MenuItems = [
     ...recents.map((vault) => ({
       title: vault.name,
+      // Two vaults of one name are told apart by where they are.
+      hotkey: recents.some((other) => other !== vault && other.name === vault.name) ? placeAmong(vault, recents) : undefined,
       checked: vault.path === here.path,
       action: () => {
         // A recent vault's path is the one the backend gave back: open exactly that folder.
-        if (vault.path !== here.path) void useVault(ws, vault.path, false, true);
+        if (vault.path !== here.path) void useVault(ws, vault.path, false, true, (problem) => offerForget(vault, problem));
       },
     })),
     SEPARATOR,
     { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor, pressedFrom) },
   ];
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
+}
+
+/** A vault on the list that did not open: why, and the way to take it off the list if it is gone for good. */
+function offerForget(vault: VaultRef, problem: string) {
+  notice(
+    [problem, "Its folder may have been moved or renamed, or its drive may not be connected."],
+    15000,
+    // Only the button: a click elsewhere just dismisses the notice.
+    (e) => {
+      if ((e.target as Element).closest(".notice-action")) forgetVault(vault.path);
+    },
+    "Remove from list",
+  );
 }
 
 /** An edit in a note this recently means the user is writing there: a refusal does not take the keyboard. */
@@ -114,7 +142,9 @@ let pendingRetry: HTMLElement | null = null;
 
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
-  const start = parentFolder(ws.vault.path);
+  const start = parentFolder(ws.vault.path || readRecents()[0]?.path);
+  // Obsidian's vault manager lists each vault with its folder and "Remove from list".
+  const others = readRecents().filter((vault) => vault.path !== ws.vault.path);
   // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
   // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
   // Escape gives focus back to what had it when the vault name was pressed, or to what the user
@@ -178,6 +208,15 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
     [
       { title: "Open another vault...", action: () => ask(false) },
       { title: "Create new vault...", action: () => ask(true) },
+      ...(others.length
+        ? [
+            SEPARATOR,
+            {
+              title: "Remove from list",
+              submenu: others.map((vault) => ({ title: vault.name, hotkey: placeAmong(vault, others), action: () => forgetVault(vault.path) })),
+            },
+          ]
+        : []),
     ],
     anchor,
   );
@@ -190,6 +229,41 @@ export function switchProblem(message: string, err?: unknown): string {
   return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 }
 
+/** This window's part in a vault switch, started here or in another window (main.ts). */
+export function saveBarrier(ws: Workspace): SaveBarrier {
+  return {
+    flushNotes: () => ws.editors.flush(),
+    dirty: () => savesPending(ws.editors),
+    reload: () => location.reload(),
+    warn: (message, err) => {
+      console.warn(message, err ?? "");
+      notice([switchProblem(message, err)], 0);
+    },
+    finishDates: () => leaveDate(),
+    // As for a close. A switch refused after all gives the keyboard back.
+    freeze: () => {
+      const from = document.activeElement as HTMLElement | null;
+      const thaw = freezeForClose();
+      return () => {
+        thaw();
+        if (from?.isConnected && (!document.activeElement || document.activeElement === document.body)) from.focus({ preventScroll: true });
+      };
+    },
+  };
+}
+
+/** Failed saves a switch would lose (a Bases cell's, S1208 RY integration review int4): the user's to give up. */
+export async function askDiscard(problems: string[]): Promise<boolean> {
+  const { ok } = await confirmDialog({
+    title: "Switch vault without saving?",
+    message: `${problems.join(". ")}. If you switch now, your change is lost; the note keeps what it has. Stay in this vault to set it again.`,
+    confirm: "Switch without saving",
+    cancel: "Stay in this vault",
+    warning: true,
+  });
+  return ok;
+}
+
 /**
  * `exact`: open `path` as given (browsed or recent), never a trimmed sibling. `again`: when the
  * backend refuses the path, it is called with the reason after the switch has given up (the
@@ -200,10 +274,9 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
   let refusal: { err: unknown } | null = null;
   let retry = "";
   await commitVaultSwitch(path, create, {
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
+    ...saveBarrier(ws),
     vault: () => ws.vault.path ?? "",
-    reload: () => location.reload(),
+    discard: askDiscard,
     // The switch did not happen: say why where the user can see it (S1208 RA review r10), with
     // the backend's reason when it gave one (S1208 SI review r10: for a refused Create it says
     // where the path now resolves and what may have been left there).

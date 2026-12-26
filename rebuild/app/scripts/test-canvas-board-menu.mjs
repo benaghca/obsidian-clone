@@ -73,7 +73,7 @@ await withBrowser(async ({ run, send, open, read, click, press, check }) => {
   await press('Escape');
 
   await click('[data-node-id="a"]', 'right');
-  check(await titles() === 'Zoom to selection|Edit|Remove', 'Right-click on a card keeps the selection menu');
+  check(await titles() === 'Zoom to selection|Edit|Convert to file...|Remove', 'Right-click on a card keeps the selection menu');
   await press('Escape');
   await openMenu();
   check((await titles()).startsWith('Add card|'), 'Right-click on empty canvas stays the board menu while a card is selected');

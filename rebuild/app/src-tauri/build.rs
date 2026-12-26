@@ -18,6 +18,8 @@ fn main() {
             "read_file_bytes",
             "read_clipboard_image",
             "write_clipboard_image",
+            "clipboard_files",
+            "read_outside_file",
             "write_note",
             "set_property",
             "write_file_bytes",

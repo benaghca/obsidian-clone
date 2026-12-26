@@ -50,7 +50,7 @@ Net source change, reviews r1 to r8 included: +691 −200 in 16 files (+491), co
 
 `format.test.ts` and `internal.test.ts`: 5 tests fail on cf9a999f and pass now.
 
-`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. It has 167 checks now; the 25 of review r4 were run on 52521456 the 21 of review r5 on 535b0431, the 2 of review r6 on 4815a136, the 16 of review r7 on 9e429b45, and the 7 of review r8 on 062b4d44 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
+`scripts/test-s1208-th.mjs` sends real keys, clicks and right-clicks in headless Chromium. It is in `npm test` after `test-s1208-sx`. The last completed browser run was r8 with 167 checks. The nested fixture added four more checks afterward. The 25 of review r4 were run on 52521456, the 21 of review r5 on 535b0431, the 2 of review r6 on 4815a136, the 16 of review r7 on 9e429b45, and the 7 of review r8 on 062b4d44 only (see there). The 96 checks of review r3 were run in full on every earlier commit of this round, each from its own copy under /tmp with `CHECK_SOFT=1`:
 
 | Commit | Pass | Fail | What fails there that the next commit fixed |
 |---|---|---|---|
@@ -274,7 +274,7 @@ The four undo checks pass on 9e429b45 too: one undo took the paste back, whereve
 | Version | Pass | Fail |
 |---|---|---|
 | 062b4d44 | 162 | 5 |
-| Now | 167 | 0 |
+| r8 | 167 | 0 |
 
 The two undo checks pass on 062b4d44 too, and so does the nit's comparison.
 
@@ -290,7 +290,8 @@ The new browser case targets the inner widget 8 px below its last row in a callo
 
 Through `gheavy`, `tsc --noEmit` passed, Vitest passed 2393/2393 and `npm run audit:offline` passed. Both runs of `test-s1208-th.mjs` (23c276d2 source with the new test, then the fix) stopped before assertions with `listen EPERM` on 127.0.0.1. The browser regression remains unverified.
 
-## Merging
+## Integrate main 86d39f8d
 
-- `syntax.ts` and `livePreview.ts` carry the same hunks as `rebuild/s1208-td`, so they should merge without conflict.
-- `shell/menus.ts`, `appCommands.ts`, `shell/pane.ts` and `editor/embeds.ts` are the likely places to meet other open rounds.
+Merged TE, TF and RY into TH. Kept main's test list and placed the TH browser script after SX. The pane imports retain both `keepHotkeys` and `isNoteFile`.
+
+The staged diff passed `git diff --cached --check`. In the temporary clone, `gheavy` could not open the shared build lock on the read-only filesystem. TypeScript, Vitest, the offline audit and the browser suite did not start. Loopback was untested.

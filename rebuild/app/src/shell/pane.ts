@@ -20,7 +20,7 @@ import { trackWork } from "../editGate";
 import { EditorView } from "@codemirror/view";
 import { editAt, readingMode } from "../editor/render";
 import { canPlayMedia, keepHotkeys, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
-import { fileName, isUnder, noteName, parentDir, viewFileExt } from "../paths";
+import { fileName, isNoteFile, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
@@ -147,7 +147,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         },
         openMissing: (name, where) => void ws.openLink(name, where || (local ? "tab" : false), ws.groupOf(tab)),
         searchTag: (tag) => extras.searchTag(tag),
-        menu: (path, at) => showMenu(menus().graphNode(path), at),
+        // A canvas or a base has its file's menu: "Merge" is for notes.
+        menu: (path, at) => showMenu(isNoteFile(path) ? menus().graphNode(path) : menus().link(path, true), at),
       });
       g = { view, type: tab.type!, file: tab.viewFile ?? null };
       graphs.set(tab, g);
@@ -1112,7 +1113,21 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
     const el = h("div", { class: "workspace-tabs" }, strip.el, leaf);
     // A press or focus anywhere in a pane makes it the active one.
     const activate = () => ws.focusGroup(group);
-    el.addEventListener("pointerdown", activate, true);
+    el.addEventListener("pointerdown", (e) => {
+      if (group === ws.activeGroup) return;
+      const target = e.target as Element;
+      // Closing a tab here (its button, a middle click), or unpinning or unlinking it, leaves the pane being
+      // worked in as it is, as in Obsidian.
+      if (target.closest(".workspace-tab-header") && (e.button === 1 || target.closest(".workspace-tab-header-inner-close-button, .workspace-tab-header-status-icon"))) return;
+      activate();
+      // A press on the tabs or the header keeps the focus where it is. Left in the pane that is no longer the
+      // active one, typing went there while every command acted on this one.
+      if (!target.closest(".workspace-tab-header-container, .view-header")) return;
+      const typing = document.activeElement?.closest(".workspace-tabs");
+      if (!typing || typing === el) return;
+      if (ws.active.path) ws.view.focus();
+      else (document.activeElement as HTMLElement).blur();
+    }, true);
     el.addEventListener("focusin", activate);
 
     return {

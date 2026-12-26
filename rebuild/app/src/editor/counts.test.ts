@@ -1,7 +1,7 @@
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { sampleVault } from "../mock/sampleVault";
-import { countWords, countsField } from "./counts";
+import { countWords, countsField, selectionCounts } from "./counts";
 import { frontmatterField } from "./frontmatter";
 
 const FORMER = /[\p{L}\p{N}][\p{L}\p{N}_'’-]*/gu;
@@ -65,4 +65,14 @@ test("the frontmatter is left out, as in Obsidian, also while it or the body is 
     state = state.update({ changes: change }).state;
     expect(state.field(countsField)).toEqual(state.field(frontmatterField) ? recount(state) : { words: countWords(state.doc.toString()), chars: state.doc.length });
   }
+});
+
+test("a selection is counted instead of the note, every range of it (S1208 TE)", () => {
+  // Obsidian 1.15.1: "one two three four" with "three four" selected is 2 words, 10 characters.
+  const doc = "one two three four\nfive";
+  const at = (...ranges: [number, number][]) =>
+    EditorState.create({ doc, selection: EditorSelection.create(ranges.map(([a, h]) => EditorSelection.range(a, h))), extensions: EditorState.allowMultipleSelections.of(true) });
+  expect(selectionCounts(at([18, 8]))).toEqual({ words: 2, chars: 10 });
+  expect(selectionCounts(at([0, 3], [19, 23]))).toEqual({ words: 2, chars: 7 });
+  expect(selectionCounts(at([5, 5]))).toBeNull();
 });

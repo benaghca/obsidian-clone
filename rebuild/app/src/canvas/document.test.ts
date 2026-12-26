@@ -232,3 +232,14 @@ test("file cards are found past a UTF-8 BOM, and a move keeps it (S1208 SK revie
   expect(moves && [...moves.paths]).toEqual([["Old.md", "New.md"]]);
   expect(applyFileMoves(`\uFEFF${body}`, moves!)).toBe(`\uFEFF${body.replace("Old.md", "New.md")}`);
 });
+
+test("a text card made into its note's card keeps its place, its edges and its unknown fields (S1208 TF)", () => {
+  const source = '{"nodes":[{"id":"a","type":"text","text":"# One","color":"2","x":1,"y":2,"width":100,"height":80,"future":1}],"edges":[{"id":"e","fromNode":"a","toNode":"a"}]}';
+  const next = JSON.parse(editCanvas(source, [{ id: "a", type: "file", file: "Notes/One.md" } as never]));
+  expect(next.nodes).toEqual([{ id: "a", type: "file", file: "Notes/One.md", color: "2", x: 1, y: 2, width: 100, height: 80, future: 1 }]);
+  expect(next.edges).toHaveLength(1);
+  // On a board another pane changed meanwhile, that change stays.
+  const shared = source.replace('"x":1', '"x":50');
+  expect(JSON.parse(rebaseCanvas(source, JSON.stringify(next), shared)).nodes[0]).toMatchObject({ type: "file", file: "Notes/One.md", x: 50 });
+  expect(JSON.parse(rebaseCanvas(source, JSON.stringify(next), shared)).nodes[0]).not.toHaveProperty("text");
+});

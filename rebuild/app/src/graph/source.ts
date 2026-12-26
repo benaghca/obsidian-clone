@@ -6,6 +6,7 @@ import type { GraphSettings } from "../settings/schema";
 import { matches, needs, needsIndex, parseQuery, termsOf, type Query } from "../shell/searchQuery";
 import { vaultTags } from "../shell/vaultTags";
 import type { Workspace } from "../workspace";
+import { boardLinks } from "./boards";
 import { buildGraphSteps, graphFileLists, type GraphModel, type GraphNode } from "./data";
 
 export interface ColorRule {
@@ -34,6 +35,7 @@ const queriesOf = (cfg: GraphSettings) => {
 export function createGraphSource(ws: Workspace, local: boolean) {
   let last: { key: string; promise: Promise<Map<string, Set<string>>> } | null = null;
   const tags = vaultTags(ws);
+  const boards = boardLinks(ws);
   /** `build` in steps (`buildGraphSteps`); the vault's files and links are read once, at the start. */
   function* buildSteps(cfg: GraphSettings, facts: Facts | null, center: string | null, shown: Set<string> | null): Generator<void, { model: GraphModel; groups: ColorRule[] }> {
     const { query, groups } = queriesOf(cfg);
@@ -51,7 +53,7 @@ export function createGraphSource(ws: Workspace, local: boolean) {
       include = path => shown.has(path) && (!base || base(path));
     }
     const model = yield* buildGraphSteps(
-      { notes, attachments, links: ws.vault.links, tags: facts?.tags },
+      { notes, attachments, links: ws.vault.links, boards: boards.entry, tags: facts?.tags },
       {
         showTags: cfg.showTags, showAttachments: cfg.showAttachments,
         hideUnresolved: cfg.hideUnresolved, showOrphans: local || cfg.showOrphans, include,
@@ -65,6 +67,7 @@ export function createGraphSource(ws: Workspace, local: boolean) {
   }
   return {
     forget() { last = null; tags.forget(); },
+    boards,
     /** Whether a build reads note text (tags, or a query the backend matches), not only files and links. */
     readsText(cfg: GraphSettings): boolean { return cfg.showTags || queriesOf(cfg).backend.length > 0; },
     facts(cfg: GraphSettings): Promise<Facts> | null {

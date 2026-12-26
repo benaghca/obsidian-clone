@@ -6,6 +6,7 @@
 // touched. Edits save through write_note after a short pause, like a canvas.
 
 import { api } from "../api";
+import { drawingViewports } from "../canvas/viewports";
 import { deliverForeignChange } from "../vaultRoot";
 import { editsFrozen } from "../editGate";
 import { dragPointer, h, keyButton } from "../shell/dom";
@@ -17,13 +18,14 @@ import { attachDrawing } from "./pending";
 import { openDrawingImages, renderDrawing, type DrawingPicture } from "./render";
 import { findElement, parseScene, serializeScene, type Point, type Scene } from "./scene";
 
-interface Viewport { path: string; cx: number; cy: number; scale: number }
-const viewports = new WeakMap<Tab, Viewport>();
 let prefixes = 0;
 const MIN_SCALE = 1 / 64;
 const MAX_SCALE = 16;
 const HEAVY_TEXT = 80_000;
 const BULK = 150;
+/** The width the style panel takes at the left, and the height the toolbar takes at the top (drawing.css). */
+const PANEL_ROOM = 228;
+const TOOLBAR_ROOM = 48;
 const clampScale = (scale: number) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
 
 export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
@@ -37,7 +39,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
   controls.append(zoom);
 
   let viewW = 0, viewH = 0, gridStep = 0;
-  let state = viewports.get(tab);
+  let state = drawingViewports.get(tab);
   if (state && state.path !== path) state = undefined;
   let viewBox: DrawingPicture["viewBox"] | null = null;
   let emptyScene = false;
@@ -82,7 +84,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     const x = viewW / 2 - state.cx * state.scale;
     const y = viewH / 2 - state.cy * state.scale;
     world.style.transform = `translate(${x}px, ${y}px) scale(${state.scale})`;
-    viewports.set(tab, state);
+    drawingViewports.set(tab, state);
     editor.viewChanged();
     if (!gridStep) return;
     let grid = gridStep * state.scale;
@@ -95,8 +97,19 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     if (!viewBox) return;
     if (!viewW || !viewH) { viewW = el.clientWidth; viewH = el.clientHeight; }
     if (!viewW || !viewH) return;
-    const scale = emptyScene ? 1 : clampScale(Math.min(viewW / viewBox.width, viewH / viewBox.height));
-    state = { path, cx: viewBox.x + viewBox.width / 2, cy: viewBox.y + viewBox.height / 2, scale };
+    const { x, y, width, height } = viewBox;
+    // The free part of the pane: the whole of it, unless the drawing would then lie under the style panel or the
+    // toolbar. A pane too narrow for the panel beside a drawing keeps its full width.
+    let left = 0, top = 0, scale = 1;
+    if (!emptyScene) {
+      const fitted = () => clampScale(Math.min((viewW - left) / width, (viewH - top) / height));
+      scale = fitted();
+      if (viewW >= PANEL_ROOM * 2.5 && (viewW - width * scale) / 2 < PANEL_ROOM) left = PANEL_ROOM;
+      if (viewH >= TOOLBAR_ROOM * 5 && (viewH - height * scale) / 2 < TOOLBAR_ROOM) top = TOOLBAR_ROOM;
+      scale = fitted();
+    }
+    // Moved by whole units, so that at 100% the drawing's own whole coordinates still fall on whole pixels.
+    state = { path, cx: x + width / 2 - Math.round(left / 2 / scale), cy: y + height / 2 - Math.round(top / 2 / scale), scale };
     draw();
   }
 
@@ -230,6 +243,14 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     emptyScene = !scene.elements.some((e) => !e.isDeleted);
   }
 
+  // The stacking order changed and nothing else: the nodes already drawn go in the new order.
+  function restack() {
+    const svg = svgOf();
+    if (!svg || !scene) return;
+    const drawn = new Map([...svg.children].flatMap((node) => (node instanceof SVGElement && node.dataset.id ? [[node.dataset.id, node]] : [])));
+    for (const e of scene.elements) { const node = drawn.get(e.id); if (node) svg.append(node); }
+  }
+
   // The editor is created just below and fills this in. A gesture still in progress waits.
   const gate = { busy: () => false, prepare: (): string | null => null };
   // Filled in once the editor exists. A clean sibling copies the saved scene
@@ -285,6 +306,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     scale: () => state?.scale ?? 1,
     node: nodeOf,
     repaint,
+    restack,
     filesChanged() { if (scene) paint(scene, darkSeen); },
     changed,
   });

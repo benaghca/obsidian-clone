@@ -122,6 +122,12 @@ interface VaultChange {
 export type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 export type Listen = (event: string, handler: (payload: unknown) => void) => Promise<() => void>;
 
+/** What one paste or drop handed to the window: files by absolute path, read with `grant`, or links. */
+export interface Handed {
+  grant: number;
+  paths: string[];
+}
+
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 let backend: Promise<{ invoke: Invoke; listen: Listen }> | null = null;
@@ -253,6 +259,13 @@ export const api = {
    */
   readClipboardImage: () =>
     call<ArrayBuffer | null>("read_clipboard_image").then((packed) => (packed ? new Uint8Array(packed) : null)),
+  /**
+   * The files copied in a file manager, for `readOutsideFile` (S1208 TE: WebKitGTK gives such a
+   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window.
+   */
+  clipboardFiles: () => call<Handed>("clipboard_files"),
+  /** One of the files of a paste or drop, once (any other is refused), at most 20 MB. Rejects with why not. */
+  readOutsideFile: (grant: number, path: string) => call<ArrayBuffer>("read_outside_file", { grant, path }),
   createNote: (path: string, content: string, vault?: string) =>
     call<FileEntry>("create_note", vault !== undefined ? { path, content, vault } : { path, content }),
   createFolder: (path: string) => call<FileEntry>("create_folder", { path }),

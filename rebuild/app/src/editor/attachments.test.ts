@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { linkTargets, resolveLink } from "../links/internal";
 import { attachmentDir, attachmentName, attachmentPaths, embedFor, pastedImageName, splitClipboardImage, uniquePath } from "./attachments";
 
 const at = new Date(2026, 9, 23, 20, 15, 0);
@@ -35,6 +36,23 @@ test("clipboard images are stamped, named files keep their names, and clashes ga
     "Pasted image 20261023201500 1.png",
     "diagram 1.png",
   ]);
+});
+
+test("an attachment is saved under a name its own embed finds (S1208 TE review r1)", () => {
+  const save = (name: string) => attachmentName({ name, type: "" }, at, false);
+  expect(["Plan #2.png", "a|b.png", "[draft] x.pdf", "x^2.png", "100%25.png", "###.png", "a.b#c"].map(save))
+    .toEqual(["Plan 2.png", "a b.png", "draft x.pdf", "x 2.png", "100 25.png", "Attachment.png", "a.b c"]);
+  expect(["50% off.png", "a  b.png", "C++ (1).png", "été.png"].map(save)).toEqual(["50% off.png", "a  b.png", "C++ (1).png", "été.png"]);
+  const names = ["Plan #2.png", "Plan 2.png", "Plan |2.png", "Plan ]2.png", "a%20b.png", "a b.png"];
+  const paths = attachmentPaths("Notes/A.md", "Files", names.map((name) => ({ name, type: "" })), [], at, false);
+  expect(new Set(paths).size).toBe(names.length);
+  const files = paths.map((path) => ({ name: path.split("/").pop()!, path, is_dir: false }));
+  for (const wikilinks of [true, false]) for (const path of paths) {
+    const embed = embedFor(path, "Notes/A.md", files, { format: "shortest", wikilinks });
+    const target = (wikilinks ? /^!\[\[([^\]|#\n]*)\]\]$/ : /^!\[[^\]\n]*\]\(([^)\s]+)\)$/).exec(embed)?.[1];
+    expect(target && resolveLink(target, "Notes/A.md", files), embed).toBe(path);
+    expect(linkTargets(files, files)(target!, "Notes/A.md")).toBe(true);
+  }
 });
 
 test("a clipboard image splits on the first line and keeps newlines in the bytes", () => {

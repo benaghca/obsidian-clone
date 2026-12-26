@@ -114,6 +114,15 @@ export function installHoverPreviews(ws: Workspace) {
       if (local) context.state.facet(editorHost)!.openLink(href, event.ctrlKey || event.metaKey ? "tab" : false);
       else { host.openUrl(href); close(); }
     });
+    // The title and the padding are not in the preview's scroller: a wheel there scrolls it too.
+    popup.addEventListener("wheel", (event) => {
+      if (event.ctrlKey || event.defaultPrevented) return;
+      const scroller = popup.querySelector<HTMLElement>(":scope > .markdown-embed > .markdown-embed-content");
+      if (!scroller || scroller.contains(event.target as Node)) return;
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? scroller.clientHeight : 1;
+      scroller.scrollBy({ top: event.deltaY * unit });
+    }, { passive: false });
     // Body, not the card: the canvas world is transformed and overflow-hidden.
     document.body.append(popup);
     const toRight = side && innerWidth - side.right >= side.left;

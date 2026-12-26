@@ -33,9 +33,20 @@ const BY_STORED = Object.fromEntries(Object.entries(STORED_TYPES).map(([type, st
 /** The type chosen for a property name in this vault (types.json), or null: automatic, from its value. */
 const chosenType = (key: string): PropertyType | null => fixedType(key) ?? BY_STORED[settings.propertyTypes[key]] ?? null;
 
+/**
+ * Counts the Bases cell writes this window has landed. A note's properties are read at a count (`readAt`),
+ * so whether a write landed before or after a row was read is known, which its values can't tell
+ * (S1208 RY integration review int6).
+ */
+let landings = 0;
+export const landingCount = () => landings;
+export const countLanding = () => ++landings;
+
 /** The workspace's properties index (one for every view that needs it). */
 export const propertyIndex = perWorkspace((ws: Workspace) => {
-  const cache = new Map<string, { mtime: number; entry: NoteProperties | null }>();
+  const cache = new Map<string, { mtime: number; entry: NoteProperties | null; at: number }>();
+  /** For each result of `notes`: the landing count each note's properties were read at. */
+  const counts = new WeakMap<ReadonlyMap<string, NoteProperties>, Map<string, number>>();
   let reading: Promise<Map<string, NoteProperties>> | null = null;
 
   async function read(): Promise<Map<string, NoteProperties>> {
@@ -43,21 +54,24 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     const mtimes = new Map(ws.vault.files.map((f) => [f.path, f.mtime_ms]));
     const stale = notes.map((n) => n.path).filter((p) => !ws.editors.isLoaded(p) && cache.get(p)?.mtime !== mtimes.get(p));
     if (stale.length) {
-      // Most of the vault (the first read): ask for everything in one go.
+      // Most of the vault (the first read): ask for everything in one go. A write landing meanwhile may be missed.
+      const at = landings;
       const blocks = await api.properties(stale.length > notes.length / 2 ? undefined : stale);
       for (const path of stale) {
-        cache.set(path, { mtime: mtimes.get(path) ?? 0, entry: blocks[path] ?? null });
+        cache.set(path, { mtime: mtimes.get(path) ?? 0, entry: blocks[path] ?? null, at });
       }
     }
     const known = new Set(notes.map((n) => n.path));
     for (const path of cache.keys()) if (!known.has(path)) cache.delete(path);
-    const out = new Map<string, NoteProperties>();
+    const out = new Map<string, NoteProperties>(), readAt = new Map<string, number>();
     for (const { path } of notes) {
       const doc = ws.editors.isLoaded(path) ? ws.editors.doc(path) : undefined;
       const fm = doc && readFrontmatter(doc);
       const entry = doc ? fm?.props && { props: fm.props, lines: fm.lines } : cache.get(path)?.entry;
       if (entry) out.set(path, entry);
+      readAt.set(path, doc ? landings : cache.get(path)?.at ?? landings);
     }
+    counts.set(out, readAt);
     return out;
   }
 
@@ -66,6 +80,9 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     reading ??= read().finally(() => (reading = null));
     return reading;
   }
+
+  /** The landing count (landingCount) at which `path`'s properties in `read`, a result of `notes`, were read. */
+  const readAt = (read: ReadonlyMap<string, NoteProperties>, path: string) => counts.get(read)?.get(path) ?? landings;
 
   /** Property names in the vault with how many notes have each, and its type (chosen, else the most common). */
   async function names(): Promise<PropertyName[]> {
@@ -124,7 +141,7 @@ export const propertyIndex = perWorkspace((ws: Workspace) => {
     values,
   };
 
-  const index = { notes, names, values, aliases, host };
+  const index = { notes, readAt, names, values, aliases, host };
   return index;
 });
 
