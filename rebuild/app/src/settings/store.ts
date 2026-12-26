@@ -119,7 +119,11 @@ export class SettingsStore {
   private bookmarkBase: unknown[] = [];
   /** Bookmark batches ahead of that snapshot, including ones that arrived out of order. */
   private bookmarkBatches: SharedChange[] = [];
-  /** `${version}@${at}` for every batch in `bookmarkBatches`. */
+  /**
+   * `${version}@${at}` for every batch in `bookmarkBatches`, and for a live batch left out of that
+   * list because a later covered op on the same bookmark is already in the snapshot. Forgetting the
+   * id would let a redelivery replay the older op and undo the later one.
+   */
   private seenBatch = new Set<string>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
   private early: SharedChange[] | null = null;
@@ -575,6 +579,10 @@ export class SettingsStore {
    * That snapshot becomes the replay base. A batch the snapshot is known to cover is dropped. A batch it does
    * not cover stays and is replayed onto it, so the next local or remote edit does not rebuild from the list
    * read at load and throw away what was just adopted.
+   *
+   * A live op that touches the same bookmark as a later covered op stays ordered before that op. The snapshot
+   * already has the later one, so replaying the earlier one on top would undo it: an older add would bring
+   * back a bookmark this window had removed.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -582,16 +590,39 @@ export class SettingsStore {
     const before = JSON.stringify(this.bookmarkList);
     // The list on screen is already this snapshot, so the batches still rebuild it. Replaying them onto it would apply them twice.
     if (before === JSON.stringify(items)) return;
-    const uncovered: SharedChange[] = [];
-    for (const change of this.bookmarkBatches) {
-      const version = this.bookmarkVersion(change);
-      if (change.at <= (this.covered.get(version) ?? 0)) this.seenBatch.delete(`${version}@${change.at}`);
-      else uncovered.push(change);
-    }
-    this.bookmarkBatches = uncovered;
+    this.bookmarkBatches = this.uncoveredBookmarkBatches();
     this.bookmarkBase = structuredClone(items) as unknown[];
     this.replayBookmarks();
     if (JSON.stringify(this.bookmarkList) !== before) this.changes.emit("bookmarks.json", "items");
+  }
+
+  /**
+   * Batches still to replay after a snapshot lands. One the snapshot covers is dropped. A live op ordered
+   * before a covered op on the same bookmark is dropped too, and its id stays seen so a redelivery cannot
+   * apply it after the op the snapshot already has.
+   */
+  private uncoveredBookmarkBatches(): SharedChange[] {
+    const covered: SharedChange[] = [];
+    const live: SharedChange[] = [];
+    for (const change of this.bookmarkBatches) {
+      const version = this.bookmarkVersion(change);
+      if (change.at <= (this.covered.get(version) ?? 0)) {
+        this.seenBatch.delete(`${version}@${change.at}`);
+        covered.push(change);
+      } else live.push(change);
+    }
+    const later = covered.map((change) => ({ change, keys: new Set(bookmarkOps(change).flatMap(bookmarkOpKeys)) }));
+    const uncovered: SharedChange[] = [];
+    for (const change of live) {
+      const all = bookmarkOps(change);
+      const ops = all.filter((op) => {
+        const keys = bookmarkOpKeys(op);
+        if (!keys.length) return true;
+        return !later.some((batch) => bookmarkBatchBefore(change, batch.change) && keys.some((key) => batch.keys.has(key)));
+      });
+      if (ops.length) uncovered.push(ops.length === all.length ? change : { ...change, value: ops });
+    }
+    return uncovered;
   }
 
   /**
@@ -759,6 +790,49 @@ const parseOr = (text: string): unknown => {
     return null;
   }
 };
+
+const bookmarkOps = (change: SharedChange): BookmarkOp[] => (Array.isArray(change.value) ? change.value as BookmarkOp[] : []);
+
+/** The order `replayBookmarks` applies batches in. */
+function bookmarkBatchBefore(a: SharedChange, b: SharedChange): boolean {
+  return a.at < b.at || (a.at === b.at && (a.writer ?? "").localeCompare(b.writer ?? "") < 0);
+}
+
+/**
+ * Identity of the bookmark an op changes. Ops that share one do not commute: an older add and a later
+ * remove of the same path, a move's old and new paths, or two tree edits of one entry.
+ */
+function bookmarkOpKeys(op: BookmarkOp): string[] {
+  if (op.op === "add") return [pathKey(op.item.path)];
+  if (op.op === "remove") return [pathKey(op.path)];
+  if (op.op === "move") return [pathKey(op.from), pathKey(op.to)];
+  if (op.op === "insert") return itemKeys(op.item);
+  return refKeys(op.item.sig);
+}
+
+const pathKey = (path: string, subpath?: unknown) => `path:${path}${typeof subpath === "string" && subpath ? subpath : ""}`;
+
+function itemKeys(item: Record<string, unknown>): string[] {
+  if (typeof item.path === "string") return [pathKey(item.path, item.subpath)];
+  if (item.type === "group" && (typeof item.ctime === "number" || typeof item.ctime === "string")) return [`group:${String(item.ctime)}`];
+  if (typeof item.query === "string") return [`query:${item.query}`];
+  if (typeof item.url === "string") return [`url:${item.url}`];
+  return [];
+}
+
+/** A tree ref's signature is the entry's fields, as bookmarkTree's `signature` writes them. */
+function refKeys(sig: string): string[] {
+  try {
+    const fields = JSON.parse(sig) as unknown;
+    if (!Array.isArray(fields)) return [`sig:${sig}`];
+    const item: Record<string, unknown> = {};
+    for (const field of fields) if (Array.isArray(field) && typeof field[0] === "string") item[field[0]] = field[1];
+    const keys = itemKeys(item);
+    return keys.length ? keys : [`sig:${sig}`];
+  } catch {
+    return [`sig:${sig}`];
+  }
+}
 
 /** A copy of a map with one entry set, or removed (null). */
 function withEntry<T>(map: Record<string, T>, key: string, value: T | null): Record<string, T> {

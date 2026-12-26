@@ -1091,6 +1091,42 @@ test("adopting a written bookmark list keeps that snapshot, and a batch the snap
   }
 });
 
+test("adopting a written bookmark list does not resurrect a bookmark removed after an older remote add", async () => {
+  // Window A adds X and saves it. Window B receives that add, then removes X. Obsidian adds E on its own.
+  // B's write contains E and not X. Adopting that snapshot must not replay A's older add on top of the removal.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [] }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("X.md", 1) }], at: 1, writer: "window-a" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["X.md"]);
+      settings.editBookmarks([{ op: "remove", path: "X.md" }]);
+      expect(paths()).toEqual([]);
+      // A's saved file, plus E from Obsidian. B's removal is the only edit this window stages.
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("X.md", 1), file("E.md", 2)] }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([file("E.md", 2)]);
+      expect(paths()).toEqual(["E.md"]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

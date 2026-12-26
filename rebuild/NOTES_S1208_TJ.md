@@ -173,3 +173,7 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 ## Merge of main (d5e3592e)
 
 `main` at `d5e3592e` (TH, on top of RY, TD and TG) is merged into this branch. `package.json` keeps every test script, including `test-s1208-th.mjs` and `test-s1208-tj.mjs`. In `editor/clipboard.ts`, TH's `same()` checks, `attachmentPaste` and cell paste stay, and so do this branch's system-clipboard `catch`, the picture hold before the bytes are read, the note path in `untouched`, and the file-manager paste action.
+
+## Reconciliation after the main merge
+
+Adopting a written bookmark list still drops a batch the snapshot covers and replays one it does not. A live operation ordered before a covered operation on the same bookmark is not replayed on top of that snapshot, so an older add from another window cannot bring back a bookmark this window already removed. `obsidianStore.test.ts` covers window A adding X and saving it, window B receiving that add and removing X, Obsidian adding E, and B's write landing as E without X.
