@@ -14,7 +14,7 @@ import { createSearchVault } from "../shell/searchVault";
 import { NO_OBSIDIAN, OBSIDIAN_FILES } from "../settings/obsidian";
 import { sampleVault, syntheticVault } from "./sampleVault";
 
-const WIKILINK = /\[\[([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]/g;
+const WIKILINK = /\[\[([^\]|#\n]+?)(?:#[^\]|\n]*?)?(?:\\?\|[^\]\n]*)?\]\]/g;
 /** [text](target) and ![alt](target); the target as written (without a title). */
 const MDLINK = /(?<!\[)\[[^\]\n]*\]\((?:<([^>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])*))[^)\n]*\)/g;
 

@@ -169,3 +169,7 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 ## Bookmark replay after adopt
 
 `adoptBookmarks` now makes the written list the replay base. Batches that snapshot is known to cover are dropped. A batch it does not cover is replayed onto it, so the next local or remote bookmark edit does not rebuild from the list read at load and drop what Obsidian or another window had put in the file. The TG bookmark fixtures plant the same snapshot into the replay base when they replace the list directly. Coverage is `obsidianStore.test.ts`, "adopting a written bookmark list keeps that snapshot, and a batch the snapshot does not cover".
+
+## Merge of main (d5e3592e)
+
+`main` at `d5e3592e` (TH, on top of RY, TD and TG) is merged into this branch. `package.json` keeps every test script, including `test-s1208-th.mjs` and `test-s1208-tj.mjs`. In `editor/clipboard.ts`, TH's `same()` checks, `attachmentPaste` and cell paste stay, and so do this branch's system-clipboard `catch`, the picture hold before the bytes are read, the note path in `untouched`, and the file-manager paste action.

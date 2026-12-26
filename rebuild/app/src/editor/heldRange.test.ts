@@ -3,6 +3,7 @@ import { ChangeSet, type ChangeSpec, EditorSelection, EditorState } from "@codem
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { expect, test } from "vitest";
 import { heldRanges, holdRange } from "./heldRange";
+import { formatTable, padChanges, parseTable, splitRow } from "./tables";
 
 /** A stand-in view that tells the listener of each change, as EditorView does. */
 function editor(doc: string) {
@@ -10,11 +11,12 @@ function editor(doc: string) {
   const view = { get state() { return state; } } as unknown as EditorView;
   return {
     view,
-    change(changes: ChangeSpec) {
+    change(changes: ChangeSpec, userEvent?: string) {
       const startState = state;
       state = state.update({ changes }).state;
       const set = ChangeSet.of(changes, startState.doc.length);
-      for (const listen of state.facet(EditorView.updateListener)) listen({ view, startState, state, changes: set, docChanged: true, selectionSet: false } as unknown as ViewUpdate);
+      const transactions = [{ isUserEvent: (event: string) => !!userEvent && (userEvent === event || userEvent.startsWith(`${event}.`)) }];
+      for (const listen of state.facet(EditorView.updateListener)) listen({ view, startState, state, changes: set, docChanged: true, selectionSet: false, transactions } as unknown as ViewUpdate);
     },
     swap(other: string) { state = EditorState.create({ doc: other, selection: EditorSelection.single(0), extensions: heldRanges }); },
   };
@@ -62,4 +64,109 @@ test("another note in the editor has no such place", () => {
   const e = editor("one two"), place = holdRange(e.view, 4, 7);
   e.swap("another");
   expect(place.take()).toBeNull();
+});
+
+test("a collapsed caret keeps its offset when table padding is inserted in front of the cell (review int3)", () => {
+  const before = "name|qty\n---|---\nmilk|100";
+  const after = formatTable(parseTable(before));
+  const e = editor(before);
+  const at = before.indexOf("milk");
+  const place = holdRange(e.view, at, at);
+  e.change(padChanges(0, before, after)!, "input.table");
+  const got = place.take();
+  expect(got?.from).toBe(got?.to);
+  expect(e.view.state.doc.sliceString(got!.from, got!.from + 4)).toBe("milk");
+  // Typing at the caret is not padding: the caret stays before it, so the embed leads.
+  const typed = editor("milk"), space = holdRange(typed.view, 0, 0);
+  typed.change({ from: 0, insert: " " }, "input.type");
+  expect(space.take()).toEqual({ from: 0, to: 0, touched: true });
+  const opened = editor("milk|100"), end = holdRange(opened.view, 8, 8);
+  opened.change({ from: 8, insert: " |" }, "input.table");
+  expect(end.take()).toEqual({ from: 8, to: 8, touched: true });
+});
+
+test("two or more spaces typed at a collapsed caret stay inside the cell when Tab inserts the opening pipe (review int5)", () => {
+  for (const gap of ["  ", "   ", "    "]) {
+    const before = "name|qty\n---|---\nmilk|100";
+    const e = editor(before);
+    const at = before.indexOf("milk");
+    const place = holdRange(e.view, at, at);
+    // Each space is typed after the last, and the held caret stays before all of them.
+    let typedAt = at;
+    for (let i = 0; i < gap.length; i++) {
+      e.change({ from: typedAt, insert: " " }, "input.type");
+      typedAt += 1;
+    }
+    const spaced = e.view.state.doc.toString();
+    expect(spaced).toBe(`name|qty\n---|---\n${gap}milk|100`);
+    const padded = formatTable(parseTable(spaced));
+    e.change(padChanges(0, spaced, padded)!, "input.table");
+    const got = place.take()!;
+    expect(got.from).toBe(got.to);
+    // After the inserted pipe, before the space and milk: still the first cell.
+    const want = padded.lastIndexOf("| milk") + 1;
+    expect(got.from).toBe(want);
+    expect(padded[got.from - 1]).toBe("|");
+    expect(padded.slice(got.from, got.from + 5)).toBe(" milk");
+    const embed = "![[Pasted image.png]]";
+    const landed = padded.slice(0, got.from) + embed + padded.slice(got.from);
+    expect(landed).toBe(padded.replace("| milk |", `|${embed} milk |`));
+    const row = landed.split("\n").at(-1)!;
+    const cells = splitRow(row);
+    expect(cells).toHaveLength(2);
+    expect(row.slice(cells[0].from, cells[0].to)).toBe(`${embed} milk`);
+    expect(row.slice(cells[1].from, cells[1].to)).toBe("100");
+  }
+  // Typing the spaces is not padding: the caret stays before them.
+  const typed = editor("milk"), spaces = holdRange(typed.view, 0, 0);
+  typed.change({ from: 0, insert: " " }, "input.type");
+  typed.change({ from: 1, insert: " " }, "input.type");
+  expect(spaces.take()).toEqual({ from: 0, to: 0, touched: true });
+});
+
+test("a space typed at a collapsed caret stays inside the cell when Tab inserts the opening pipe (review int4)", () => {
+  const before = "name|qty\n---|---\nmilk|100";
+  const e = editor(before);
+  const at = before.indexOf("milk");
+  const place = holdRange(e.view, at, at);
+  e.change({ from: at, insert: " " }, "input.type");
+  const spaced = e.view.state.doc.toString();
+  expect(spaced).toBe("name|qty\n---|---\n milk|100");
+  const padded = formatTable(parseTable(spaced));
+  e.change(padChanges(0, spaced, padded)!, "input.table");
+  const got = place.take()!;
+  expect(got.from).toBe(got.to);
+  // After the inserted pipe, before the typed space and milk: the image is inside the first cell.
+  const want = padded.lastIndexOf("| milk") + 1;
+  expect(got.from).toBe(want);
+  expect(padded.slice(got.from, got.from + 5)).toBe(" milk");
+  const embed = "![[Pasted image.png]]";
+  const landed = padded.slice(0, got.from) + embed + padded.slice(got.from);
+  expect(landed).toBe(padded.replace("| milk |", `|${embed} milk |`));
+});
+
+test("a held cell survives filling a short row and appending a row (review int3)", () => {
+  const short = "|name|qty|\n|---|---|\n|milk|100|\n|eggs|";
+  const e = editor(short);
+  const milk = holdRange(e.view, short.indexOf("milk"), short.indexOf("milk") + 4);
+  e.change(padChanges(0, short, formatTable(parseTable(short)))!, "input.table");
+  const kept = milk.take()!;
+  expect(e.view.state.doc.sliceString(kept.from, kept.to)).toBe("milk");
+
+  const base = "| a | b | c |\n| --- | --- | --- |\n| one | two | q |";
+  const parsed = parseTable(base);
+  const added = formatTable({ ...parsed, rows: [...parsed.rows, parsed.cols.map(() => "")] });
+  const row = editor(base);
+  // Where typing `q` left the caret: before that letter, in the typed cell (review int4).
+  const at = base.indexOf("q");
+  const caret = holdRange(row.view, at, at);
+  row.change(padChanges(0, base, added)!, "input.table");
+  const there = caret.take()!;
+  expect(there.from).toBe(there.to);
+  const doc = row.view.state.doc;
+  const line = doc.lineAt(there.from);
+  const cells = splitRow(line.text);
+  const col = cells.findIndex((c) => line.from + c.from <= there.from && there.from <= line.from + c.to);
+  expect(col).toBeGreaterThanOrEqual(0);
+  expect(line.text.slice(cells[col].from, cells[col].to)).toBe("q");
 });

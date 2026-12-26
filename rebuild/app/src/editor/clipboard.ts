@@ -272,15 +272,26 @@ function untouched(view: EditorView): () => boolean {
 export async function copySelection(view: EditorView, cut: boolean) {
   view.focus();
   if (document.execCommand(cut ? "cut" : "copy")) return;
+  const same = untouched(view);
   const text = selectedText(view);
   if (!text) return;
   await navigator.clipboard.writeText(text);
-  if (cut) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
+  if (cut && same()) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
+}
+
+// A nested editor shares its note's attachment storage and selection, but handles text itself.
+type SavePaste = (files: Incoming | Promise<Incoming>, keepNames?: boolean) => Promise<boolean>;
+export const attachmentPaste = Facet.define<SavePaste, SavePaste | undefined>({ combine: values => values[0] });
+
+function savePaste(view: EditorView, files: Incoming | Promise<Incoming>, keepNames = false) {
+  const save = view.state.facet(attachmentPaste);
+  return save ? save(files, keepNames) : view.state.facet(editorHost)?.saveAttachments?.(view, files, null, keepNames);
 }
 
 /** Files copied in a file manager: WebKitGTK's paste event only says that there is a list of them. */
 async function pasteCopiedFiles(view: EditorView): Promise<void> {
-  await view.state.facet(editorHost)?.saveAttachments?.(view, copiedFiles(), null, true);
+  // `copiedFiles` names this paste's action. A table cell saves them through its own handler.
+  await savePaste(view, copiedFiles(), true);
 }
 
 /** WebKitGTK's empty paste: no file and no text, so ask `read_clipboard_image`. */
@@ -292,20 +303,35 @@ async function pasteImageFallback(view: EditorView, data: DataTransfer | null): 
     const file = await readClipboardImageFile();
     return file ? [file] : [];
   })();
-  await view.state.facet(editorHost)?.saveAttachments?.(view, files);
+  await savePaste(view, files);
 }
 
 export async function paste(view: EditorView, plain: boolean) {
   if (view.state.readOnly) return;
   view.focus();
   if (!plain && document.execCommand("paste")) return;
+  const files = pasteAsync(view, plain);
+  // Hold the note selection before the first clipboard await, even if the cell closes.
+  const save = !plain && view.state.facet(attachmentPaste);
+  if (save) { await save(files); return; }
+  const images = await files;
+  if (images.length && !view.state.readOnly) await savePaste(view, images);
+}
+
+/** Apply text locally, returning only files that need the note's attachment handler. */
+async function pasteAsync(view: EditorView, plain: boolean): Promise<File[]> {
   const same = untouched(view);
   try {
-    const images = plain ? [] : await clipboardImages();
-    if (images.length) {
-      // The place is held from here (saveAttachments), before the image itself is read.
-      if (same()) await view.state.facet(editorHost)?.saveAttachments?.(view, readImages(images));
-      return;
+    if (!plain) {
+      const listed = await clipboardImages();
+      if (listed.length && (view.state.facet(attachmentPaste) || view.state.facet(editorHost)?.saveAttachments)) {
+        const bytes = readImages(listed);
+        // A table cell was given this promise already, and holds its column. Anywhere else, hold the place
+        // before the image itself is read, and not once the selection has moved.
+        if (view.state.facet(attachmentPaste)) return bytes;
+        if (same()) await savePaste(view, bytes);
+        return [];
+      }
     }
     if (!plain && navigator.clipboard.read) {
       const items = await navigator.clipboard.read().catch(() => []);
@@ -313,7 +339,7 @@ export async function paste(view: EditorView, plain: boolean) {
       if (item) {
         const html = await (await item.getType("text/html")).text();
         const text = item.types.includes("text/plain") ? await (await item.getType("text/plain")).text() : "";
-        if (!same() || insertRich(view, html, text)) return;
+        if (!same() || insertRich(view, html, text)) return [];
       }
     }
     let text = "";
@@ -321,21 +347,28 @@ export async function paste(view: EditorView, plain: boolean) {
       text = await navigator.clipboard.readText();
     } catch (err) {
       const system = await systemClipboard();
-      if (!same() || view.state.readOnly) return;
-      if (!plain && system?.files) return tellFilesKey();
-      if (!plain && system && !onlyImage(system.html) && insertRich(view, system.html, system.text)) return;
+      if (!same() || view.state.readOnly) return [];
+      if (!plain && system?.files) {
+        tellFilesKey();
+        return [];
+      }
+      if (!plain && system && !onlyImage(system.html) && insertRich(view, system.html, system.text)) return [];
       text = system ? system.text || htmlText(system.html) : "";
       if (!system) console.warn("Grove could not read the clipboard", err);
     }
-    if (!same()) return;
-    if (!text) {
-      if (!plain) await pasteImageFallback(view, null);
-      return;
+    if (!same() && !view.state.facet(attachmentPaste)) return [];
+    if (!plain && !text) {
+      const pending = readClipboardImageFile().then((file) => (file ? [file] : []));
+      // Same split as the page's images: the cell saves what this promise returns; the note holds the place now.
+      if (view.state.facet(attachmentPaste)) return pending;
+      await savePaste(view, pending);
+      return [];
     }
-    if (plain || !insertUrl(view, text)) insertText(view, text);
+    if (text && same() && (plain || !insertUrl(view, text))) insertText(view, text);
   } catch (err) {
     console.warn("Grove could not read the clipboard", err);
   }
+  return [];
 }
 
 // Protect YAML and code in both editing modes, including a selection that
@@ -408,7 +441,7 @@ export const clipboard = [
       // saved as Obsidian saves it (S1208 TE; it pasted nothing).
       if (files.length && (text || (html && !(files.every(isClipboardImage) && onlyImage(html))))) return false;
       if (files.length) {
-        void view.state.facet(editorHost)?.saveAttachments?.(view, files);
+        void savePaste(view, files);
         return true;
       }
       // No file and no text. An image type still tries the page clipboard first;

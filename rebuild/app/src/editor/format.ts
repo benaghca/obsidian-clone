@@ -394,14 +394,14 @@ export const clearFormatting: StateCommand = ({ state, dispatch }) => {
 
 export type LineKind = "body" | "bullet" | "numbered" | "task" | "quote" | `h${1 | 2 | 3 | 4 | 5 | 6}`;
 
-// Leading indentation, then at most one block prefix.
-const PREFIX = /^([ \t]*)(#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+\[[ xX]\][ \t]+|[-*+][ \t]+|\d+[.)][ \t]+)?/;
+// The quotes a line is in and its indentation, then at most one block prefix. A task's box may hold any
+// one character ("- [/] ", "1. [x] "), as in Obsidian (S1208 TH).
+const PREFIX = /^((?:[ \t]*>[ \t]?)*)([ \t]*)(#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+(?:\[[^\]\n]\][ \t]+)?)?/;
 
 function kindOf(prefix: string | undefined): LineKind {
   if (!prefix) return "body";
   if (prefix.startsWith("#")) return `h${prefix.trimEnd().length}` as LineKind;
-  if (prefix.startsWith(">")) return "quote";
-  if (/^[-*+][ \t]+\[/.test(prefix)) return "task";
+  if (prefix.includes("[")) return "task";
   if (/^[-*+]/.test(prefix)) return "bullet";
   return "numbered";
 }
@@ -411,7 +411,7 @@ function kindOf(prefix: string | undefined): LineKind {
  * is (null without one). Null for a line without markers, or in code.
  */
 export function lineMarkup(state: EditorState, line: { from: number; text: string }, tree: Tree = syntaxTree(state)): { text: number; list: number | null } | null {
-  const m = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(line.text)!;
+  const m = /^([ \t]*(?:>[ \t]*)*)((?:[-*+]|\d+[.)])[ \t]+(?:\[[^\]\n]\][ \t]+)?)?/.exec(line.text)!;
   if (!m[0].trim()) return null;
   for (let node = tree.resolveInner(line.from + m[0].length, 1); node.parent; node = node.parent) {
     if (node.name === "FencedCode" || node.name === "CodeBlock") return null;
@@ -542,7 +542,7 @@ export const backspaceList: StateCommand = ({ state, dispatch }) => {
     const { quote, space } = lineIndent(line.text);
     const indentEnd = line.from + quote.length + space.length;
     const atIndent = space.length > 0 && range.head === indentEnd;
-    const marker = /^([ \t]*(?:>[ \t]*)*)(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/.exec(line.text);
+    const marker = /^([ \t]*(?:>[ \t]*)*)(?:[-*+]|\d+[.)])[ \t]+(?:\[[^\]\n]\][ \t]+)?/.exec(line.text);
     if (range.empty && (atIndent || marker && range.head === line.from + marker[0].length)) {
       const tree = ensureSyntaxTree(state, line.to, 100) ?? syntaxTree(state);
       const fm = state.field(frontmatterField, false) ?? readFrontmatter(state.doc);
@@ -585,46 +585,50 @@ function updateLines(target: Target, specs: Parameters<EditorState["changes"]>[0
 
 /**
  * Make the selected lines headings, list items, tasks or quotes (or plain
- * body text). If every line already is that kind, it is toggled off.
+ * body text). If every line already is that kind, it is toggled off. A quoted
+ * line stays in its quote, and quoting a line keeps its own markup, as in
+ * Obsidian (S1208 TH: "> text" became "- text", out of its quote or callout).
  */
 export const setLineKind =
   (kind: LineKind): StateCommand =>
   ({ state, dispatch }) => {
-    const lines = selectedLines(state);
-    const parsed = lines.map((line) => {
-      const m = PREFIX.exec(line.text)!;
-      return { line, indent: m[1], prefix: m[2] ?? "", kind: kindOf(m[2]) };
+    const parsed = selectedLines(state).map((line) => {
+      const [, quote, indent, prefix = ""] = PREFIX.exec(line.text)!;
+      return { line, quote, indent, prefix, kind: kindOf(prefix) };
     });
-    const off = kind !== "body" && parsed.every((p) => p.kind === kind);
+    const off = kind !== "body" && parsed.every((p) => (kind === "quote" ? !!p.quote : p.kind === kind));
     let n = 0;
-    const specs = parsed.map(({ line, indent, prefix }) => {
+    const specs = parsed.map(({ line, quote, indent, prefix }) => {
+      // The outermost quote comes off (also as "body", on a quoted line with no other markup).
+      if ((kind === "quote" && off) || (kind === "body" && quote && !prefix)) {
+        return { from: line.from + /^[ \t]*/.exec(quote)![0].length, to: line.from + /^[ \t]*>[ \t]?/.exec(quote)![0].length };
+      }
+      if (kind === "quote") return { from: line.from, to: line.from, insert: "> " };
       const target = off ? "body" : kind;
       let insert = "";
       if (target === "bullet") insert = "- ";
       else if (target === "task") insert = "- [ ] ";
       else if (target === "numbered") insert = `${++n}. `;
-      else if (target === "quote") insert = "> ";
       else if (target.startsWith("h")) insert = "#".repeat(Number(target.slice(1))) + " ";
       // Headings can't be indented; everything else keeps its indentation.
-      const from = target.startsWith("h") ? line.from : line.from + indent.length;
-      return { from, to: line.from + indent.length + prefix.length, insert };
+      const start = line.from + quote.length;
+      return { from: target.startsWith("h") ? start : start + indent.length, to: start + indent.length + prefix.length, insert };
     });
     updateLines({ state, dispatch }, specs);
     return true;
   };
 
-/** Obsidian's "Toggle checkbox status": plain line → task → checked → unchecked. */
+/** Obsidian's "Toggle checkbox status": plain line → task → checked → unchecked; any other state ("[/]") → unchecked. */
 export const toggleCheckbox: StateCommand = ({ state, dispatch }) => {
   const specs = selectedLines(state).map((line) => {
-    const m = PREFIX.exec(line.text)!;
-    const at = line.from + m[1].length;
-    const prefix = m[2] ?? "";
-    const kind = kindOf(m[2]);
+    const [, quote, indent, prefix = ""] = PREFIX.exec(line.text)!;
+    const at = line.from + quote.length + indent.length;
+    const kind = kindOf(prefix);
     if (kind === "task") {
       const box = at + prefix.indexOf("[") + 1;
-      return { from: box, to: box + 1, insert: /[xX]/.test(prefix) ? " " : "x" };
+      return { from: box, to: box + 1, insert: prefix[box - at] === " " ? "x" : " " };
     }
-    if (kind === "bullet") return { from: at + prefix.length, insert: "[ ] " };
+    if (kind === "bullet" || kind === "numbered") return { from: at + prefix.length, insert: "[ ] " };
     return { from: at, to: at + prefix.length, insert: "- [ ] " };
   });
   updateLines({ state, dispatch }, specs);
@@ -649,7 +653,10 @@ export const closeCodeFence: StateCommand = ({ state, dispatch }) => {
 /**
  * Insert a block on its own line: on the caret's line if it is empty,
  * otherwise on a new line after it. `caret` is the offset within `text`
- * where the caret lands.
+ * where the caret lands. A table, a callout and a rule get a blank line
+ * between them and the text above, as in Obsidian (S1208 TH): right under a
+ * paragraph, "---" makes it a heading and a table is not one in Obsidian. The
+ * text right under a table or a callout gets one too, or it would join it.
  */
 export const insertBlock =
   (text: string, caret = text.length): StateCommand =>
@@ -657,9 +664,11 @@ export const insertBlock =
     const line = state.doc.lineAt(state.selection.main.head);
     const empty = !line.text.trim();
     const from = empty ? line.from : line.to;
-    const insert = empty ? text : state.lineBreak + text;
-    const offset = empty ? caret : caret + state.lineBreak.length;
-    update({ state, dispatch }, { changes: { from, to: empty ? line.to : from, insert }, selection: { anchor: from + offset } });
+    const blankAt = (n: number) => n < 1 || n > state.doc.lines || !state.doc.line(n).text.trim();
+    const apart = /^(?:\||>|---)/.test(text);
+    const before = (empty ? "" : state.lineBreak) + (apart && !blankAt(empty ? line.number - 1 : line.number) ? state.lineBreak : "");
+    const after = apart && !text.endsWith("\n") && !blankAt(line.number + 1) ? state.lineBreak : "";
+    update({ state, dispatch }, { changes: { from, to: empty ? line.to : from, insert: before + text + after }, selection: { anchor: from + before.length + caret } });
     return true;
   };
 

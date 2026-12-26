@@ -345,3 +345,14 @@ test("a rename follows Markdown links in angle brackets, with parentheses in the
   for (const target of ["Big plan (v2).md", "Big%20plan%20%28v2%29.md"]) expect(resolveLink(target, "Home.md", after)).toBe("Work/Big plan (v2).md");
   expect([markdownDest("<My note.md#A b>"), markdownDest("Plan\\(1\\).md")]).toEqual(["My note.md#A b", "Plan(1).md"]);
 });
+
+test("a rename follows links and embeds in a table, whose pipe is written \\| (S1208 TH)", () => {
+  const files = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
+  const text = "| a | b |\n| --- | --- |\n| [[Old\\|the old]] | [[Old#Part\\|part]] ![[Old\\|x]] |\n| ![[pic.png\\|40]] | [[Older\\|no]] [[Old]] |";
+  const style = { format: "shortest", wikilinks: true } as const;
+  expect(rewriteLinks(text, "Home.md", "Old.md", "Sub/New.md", files("Home.md", "Old.md", "Older.md", "pic.png"), files("Home.md", "Sub/New.md", "Older.md", "pic.png"), style)).toEqual({
+    text: "| a | b |\n| --- | --- |\n| [[New\\|the old]] | [[New#Part\\|part]] ![[New\\|x]] |\n| ![[pic.png\\|40]] | [[Older\\|no]] [[New]] |",
+    count: 4,
+  });
+  expect(rewriteLinks(text, "Home.md", "pic.png", "art/photo.png", files("Home.md", "Old.md", "Older.md", "pic.png"), files("Home.md", "Old.md", "Older.md", "art/photo.png"), style).text).toContain("| ![[photo.png\\|40]] |");
+});

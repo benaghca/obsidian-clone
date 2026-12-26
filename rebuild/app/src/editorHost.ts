@@ -18,7 +18,7 @@ import type { EditorView } from "@codemirror/view";
 import { embedFor } from "./editor/attachments";
 import { holdRange } from "./editor/heldRange";
 import { writeAttachments } from "./editor/saveAttachments";
-import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type Incoming } from "./editor/host";
+import { editorHost, type BaseEmbed, type EditorHost, type EmbedHost, type EmbedInsertion, type Incoming } from "./editor/host";
 import { baseEmbeds } from "./viewLoad";
 import { toggledTask } from "./editor/render";
 import { resolveLink } from "./links/internal";
@@ -170,12 +170,12 @@ export function createEditorHost(ws: Workspace): EditorHost & { embeds: EmbedHos
     },
     linkExists: (target, view) => ws.vault.linkExists(target, ws.editors.pathOf(view)),
     embeds: createEmbedHost(ws),
-    saveAttachments: (view, files, at, keepNames) => saveAttachments(ws, view, files, at, keepNames),
+    saveAttachments: (view, files, at, keepNames, format) => saveAttachments(ws, view, files, at, keepNames, format),
   };
 }
 
 /** Write each file, refresh the file list, then insert the embeds as one paste. */
-async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false): Promise<boolean> {
+async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames = false, format?: EmbedInsertion): Promise<boolean> {
   if (view.state.readOnly) return true;
   const from = ws.editors.pathOf(view);
   if (!from) return true;
@@ -195,10 +195,11 @@ async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming 
   }
   const notes = ws.vault.files.filter((f) => !f.is_dir);
   const text = saved.map((path) => embedFor(path, from, notes, ws.linkStyle())).join(view.state.lineBreak);
+  const { insert, caret, at: target } = format?.(text, to.from) ?? { insert: text, caret: text.length };
   view.dispatch({
-    changes: { from: to.from, to: to.to, insert: text },
+    changes: { from: target ?? to.from, to: target ?? to.to, insert },
     // A caret the user has moved or typed with since stays where they are writing.
-    ...(to.touched ? {} : { selection: { anchor: to.from + text.length }, scrollIntoView: true }),
+    ...(to.touched ? {} : { selection: { anchor: (target ?? to.from) + caret }, scrollIntoView: true }),
     userEvent: "input.paste",
     annotations: isolateHistory.of("full"),
   });
