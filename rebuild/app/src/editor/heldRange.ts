@@ -31,9 +31,16 @@ export const heldRanges = EditorView.updateListener.of((u: ViewUpdate) => {
     // A collapsed caret stays before what is typed at it. Tab's padding is not typing: a row
     // without an opening pipe gains "| " in front of the cell's text, and staying before that
     // pipe would put the paste outside the cell. Keep the caret's offset in the cell (review int3).
+    // A space typed there is only the gap in front of the text. Tab inserts the pipe at the caret,
+    // and the next character is that space, so the caret still goes past the pipe and stays before
+    // the space (review int4). Otherwise the paste opens another cell in front of the row.
     let assoc = edited || range.from === range.to ? -1 : 1;
     if (!edited && range.from === range.to && u.transactions?.some((tr) => tr.isUserEvent("input.table"))) {
-      const next = u.startState.doc.sliceString(range.from, range.from + 1);
+      const line = u.startState.doc.lineAt(range.from);
+      const rest = line.text.slice(range.from - line.from);
+      // The cell's text, or the character after spaces that are only the gap before it.
+      // A pipe or the line's end is not.
+      const next = /^\s*(.)/.exec(rest)?.[1] ?? "";
       if (next !== "" && !/[\s|]/.test(next)) {
         u.changes.iterChanges((from, to, _fromB, _toB, inserted) => {
           if (from === range.from && to === range.from && /^[ \t|:-]*$/.test(inserted.toString())) assoc = 1;

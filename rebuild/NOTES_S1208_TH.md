@@ -321,3 +321,11 @@ A collapsed caret at the first character of a cell keeps that offset when paddin
 The TH browser script covers a short `|eggs|` row under the selection, Tab adding a row from `100`, typing `q` in a final short row then Tab, and a collapsed caret before `milk` in a table with no outer pipes. Each checks the exact Markdown, where Tab left the focus, and one undo that keeps the intervening edits.
 
 `git diff --check` passed. Through gheavy, `vitest run src/editor/tables.test.ts src/editor/heldRange.test.ts` passed 30 of 30. The browser script was not run.
+
+## int4 fix
+
+A space typed at a collapsed caret before `milk`, in a table without outer pipes, stays inside the cell when Tab inserts the opening pipe. The caret moves past that pipe and stays before the space, so the delayed image lands as `|![[image.png]] milk | 100 |` and `100` stays under `qty`.
+
+The appended-row unit test holds the caret on the typed `q` and checks that cell. A caret left in `two` no longer passes. The browser script types the space before Tab and expects the image in front of that space.
+
+`git diff --check` passed. `vitest run src/editor/heldRange.test.ts` passed 7 of 7. The browser script was not run.
