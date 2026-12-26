@@ -63,10 +63,13 @@ test("text goes into YAML and comes back the same, or not at all (S1208 TI revie
   }
   expect(["a: b", "a #b", "Smith, John", "O'Brien"].map((text) => toYaml(text, "plain", "x") !== null)).toEqual([false, false, true, true]);
   expect(["a: b", "a #b", "Smith, John", "'t is", "O'Brien"].map((text) => toYaml(text, "flow", "x") !== null)).toEqual([false, false, false, false, true]);
-  expect(fromYaml('\\u00e9\\x41\\/\\n', "double")).toBe("\u00e9A/\\n");
+  expect(fromYaml('\\u00e9\\x41\\/\\n\\u0041\\U00000041\\U0001f600', "double")).toBe("\u00e9A/\\nAA\u{1F600}");
+  // The ends of the scalar range, and eight digits that are not a character: a surrogate, or past U+10FFFF.
+  expect(fromYaml('\\U0000D7FF\\U0000E000\\U0010FFFF\\U0000F600', "double")).toBe("\u{D7FF}\u{E000}\u{10FFFF}\u{F600}");
+  expect(fromYaml('\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41', "double")).toBe("\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41");
 });
 
-test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r7)", () => {
+test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r8)", () => {
   const at = (...lines: string[]) => yamlTexts(["---", "x: '@'", ...lines, "---"])(1, 4);
   expect(at("a: 'b'")).toBe("single");
   for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"],
@@ -76,12 +79,16 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ['a: "\\q"'], ['a: "\\x1"'], ['a: "\\u12g4"'], ['a: "\\U00110000"'], ['a: "b', '  \\q"'], ['a: {"": 1, "": 2}'], ['a: {"b"', '  : 1}'], ['a: {"\\t": 1}'], ["a: *b"], ["a: [,]"],
     // Names without a colon, from an alias, in brackets, empty with no value, or the same in another spelling (review r7).
     ["a: {b}"], ["a: {b, c: 1}"], ["a: {c: 1, b}"], ["a: {b: 1, 'c'", "  }"], ["a: &b c", "d: {*b : 1}"], ["a: &b c", "d:", "  *b : 1"], ["a: {[b]: 1}"], ['a: {"", "": 2}'], ['a: {"": 1, ""}'], ["a: {~: 1, null: 2}"], ["a: {1: 1, 1.0: 2}"], ["a: {true: 1, True: 2}"],
+    // `\U` of eight digits is that character, in either order, including one past U+FFFF (review r8).
+    ['a: {"\\U00000041": 1, "A": 2}'], ['a: {"A": 1, "\\U00000041": 2}'], ['a: {"\\U0001F600": 1, "\u{1F600}": 2}'], ['a: {"\u{1F600}": 1, "\\U0001F600": 2}'],
     ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
   expect([1, 2000, 2001, 2002].map((line) => yamlTexts(long)(line, 5))).toEqual(["unsure", "unsure", null, null]);
   expect(yamlTexts(long.slice(0, -2))(1, 5)).toBeNull(); // never closed
-  for (const lines of [['a: "\\t\\x1f\\u00e9\\U0001F600\\"\\\\"'], ['a: "b \\', '  c"'], ['a: {"": 1, b: 2}'], ["a: &b c", "d: *b"], ["a:", "- b: 1", "  c:", "  - d", "- - e", "  - f", "g: !!str h"], ["a:", "  b:", "    c: 1", "  d: 2", "e: |", "", "    f", "      g", "h: [i, ]"], ["a: {b: 1, }", "c: {}", "d: [{b: 1}, e, {}]", "f: {1: 1, 2: [g, h], 01a: 3}"]]) expect(at(...lines), lines.join("|")).toBe("single");
+  for (const lines of [['a: "\\t\\x1f\\u00e9\\U0001F600\\"\\\\"'], ['a: "b \\', '  c"'], ['a: {"": 1, b: 2}'], ["a: &b c", "d: *b"], ["a:", "- b: 1", "  c:", "  - d", "- - e", "  - f", "g: !!str h"], ["a:", "  b:", "    c: 1", "  d: 2", "e: |", "", "    f", "      g", "h: [i, ]"], ["a: {b: 1, }", "c: {}", "d: [{b: 1}, e, {}]", "f: {1: 1, 2: [g, h], 01a: 3}"],
+    // Different characters, so eight digits are read, not refused, and the last 16 bits are not the whole name (review r8).
+    ['a: {"\\U00000042": 1, "A": 2}'], ['a: {"\\U0000F600": 1, "\\U0001F600": 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
   // The same names in different maps are fine.
   for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).

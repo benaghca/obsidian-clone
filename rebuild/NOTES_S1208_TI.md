@@ -337,3 +337,21 @@ Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are l
 | `vitest` on `yamlText.test.ts` and `update.test.ts` | 53 passed |
 
 No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
+
+## Review r8 fixes
+
+Review: `REVIEW_TI_r8.md` (NEEDS-FIX on 5719ff20).
+
+### What changed
+1. **Eight-digit `\U` could hide a duplicate name (should-fix).** `ESCAPE` ignored case, so `\U00000041` was read as `\u0000` and `0041` was left behind. `A` and `\U00000041` did not compare, and no backslash remained to refuse the key, so a repair could change `related` and not report `Home.md`. `\U` is now eight digits, the same characters `ESCAPES` allows (not a surrogate, and not past U+10FFFF), read with `fromCodePoint` so a value past U+FFFF stays that character. Eight digits that are not a character are not read, and the key is refused. The other escapes were checked. `\x` and `\u` are only the lengths YAML gives them. `\X` was read only because of that ignore-case, and `ESCAPES` already refused it, so it could not hide a name; it is not read now. `\n` and the other single-character escapes are still not read, so a key that uses one still has a backslash and is refused. A surrogate `\u` is still refused by `ESCAPES` before the names are compared.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 55 passed |
+
+Both orders of `{"\U00000041": 1, "A": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.

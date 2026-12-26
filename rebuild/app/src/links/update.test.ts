@@ -668,7 +668,9 @@ test.each([
   ["a name without a value, last", "other: {'[[M/Plan]]': first, '[[Plan]]'}\n"],
   ["a name from an alias, first", "related: &k '[[Plan]]'\nother: {*k : first, '[[M/Plan]]': second}\n"],
   ["a name from an alias, last", "related: &k '[[Plan]]'\nother: {'[[M/Plan]]': first, *k : second}\n"],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r7): %s", async (_, lines) => {
+  ["a name in eight digits, first", `${link}other: {"\\U00000041": 1, "A": 2}\n`],
+  ["a name in eight digits, last", `${link}other: {"A": 1, "\\U00000041": 2}\n`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r8): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);

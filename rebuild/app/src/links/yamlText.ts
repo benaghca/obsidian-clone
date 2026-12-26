@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6, r7).
+ * same as another. No link is written there (review r4, r5, r6, r7, r8).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -27,7 +27,7 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
 /**
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
- * given twice in one map, a flow key has no colon, or a key is an alias.
+ * given twice in one map, including one that `\U` spells in eight digits, a flow key has no colon, or a key is an alias.
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -214,15 +214,19 @@ function scan(lines: readonly string[]): Span[][] | null {
 
 /** What may follow a backslash in double quotes. */
 const ESCAPES = /^\\(?:$|[0abtnvfre\t "/\\N_LP]|x[\da-fA-F]{2}|u(?![dD][89a-fA-F])[\da-fA-F]{4}|U(?!0000[dD][89a-fA-F])(?:000[\da-fA-F]|0010)[\da-fA-F]{4})/;
-/** The escapes in double quotes that are read here. */
-const ESCAPE = /\\(?:(["\\/])|u([\da-f]{4})|x([\da-f]{2}))/gi;
+/**
+ * The escapes in double quotes that are read here. The letters are as YAML writes them, so `\U` is not `\u`.
+ * Eight digits, the same ones as above: four would leave the rest of a name, and it would not compare (review r8).
+ */
+const ESCAPE = /\\(?:(["\\/])|U(?!0000[dD][89a-fA-F])((?:000[\da-fA-F]|0010)[\da-fA-F]{4})|u([\da-fA-F]{4})|x([\da-fA-F]{2}))/g;
 
 /** Text of a note's properties as YAML reads it. */
 export function fromYaml(text: string, kind: YamlText | null): string {
   // Read both ways, so that a link there is found and its note reported.
   if (kind === "single" || kind === "unsure") text = text.replace(/''/g, "'");
   if (kind !== "double" && kind !== "unsure") return text;
-  return text.replace(ESCAPE, (_, char, u, x) => char ?? String.fromCharCode(parseInt(u ?? x, 16)));
+  // `\U` may be past U+FFFF. `fromCharCode` would keep only the last 16 bits, and two names would compare as one.
+  return text.replace(ESCAPE, (_, char, U, u, x) => char ?? String.fromCodePoint(parseInt(U ?? u ?? x, 16)));
 }
 
 /** `text` as it is written there instead of `was`, or null when it cannot be: it needs quotes that are not there, or the place is not understood. */
