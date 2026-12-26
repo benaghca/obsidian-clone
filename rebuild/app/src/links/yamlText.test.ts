@@ -69,7 +69,7 @@ test("text goes into YAML and comes back the same, or not at all (S1208 TI revie
   expect(fromYaml('\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41', "double")).toBe("\\U0000D800\\U0000dfff\\U00110000\\U0041\\X41");
 });
 
-test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r10)", () => {
+test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r11)", () => {
   const at = (...lines: string[]) => yamlTexts(["---", "x: '@'", ...lines, "---"])(1, 4);
   expect(at("a: 'b'")).toBe("single");
   for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"],
@@ -109,6 +109,12 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ['a: {true: 1, TRUE: 2}'], ['a: {False: 1, FALSE: 2}'], ['a: {NULL: 1, ~: 2}'],
     ['a: {0x10: 1, 16: 2}'], ['a: {0o10: 1, 8: 2}'], ['a: {0xAb: 1, 171: 2}'],
     ['a: {.inf: 1, .Inf: 2}'], ['a: {+.inf: 1, .INF: 2}'], ['a: {-.inf: 1, -.INF: 2}'], ['a: {.nan: 1, .NAN: 2}'],
+    // A no-break space is part of the name, so the plain key and the quoted `\u00A0` are one, in either order (review r11).
+    ['a: {Plan\u00A0: 1, "Plan\\u00A0": 2}'], ['a: {"Plan\\u00A0": 1, Plan\u00A0: 2}'],
+    ["Plan\u00A0: 1", '"Plan\\u00A0": 2'], ['"Plan\\u00A0": 1', "Plan\u00A0: 2"],
+    ['a: { Plan\u00A0 : 1, "Plan\\u00A0": 2}'], ['a: {\u00A0Plan: 1, "\\u00A0Plan": 2}'], ['a: {"\\u00A0Plan": 1, \u00A0Plan: 2}'],
+    ['a: {!!str Plan\u00A0: 1, "Plan\\u00A0": 2}'], ['a: {"Plan\\u00A0": 1, !!str Plan\u00A0: 2}'],
+    ['a: {!!str\u00A0Note: 1, Plan: 2}'], ['a: {Plan: 1, !!str\u00A0Note: 2}'],
     ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
@@ -124,7 +130,10 @@ test("what is quoted in properties that are not understood is unsure, and no lin
     ['a: {!!str TrUe: 1, true: 2}'], ['a: {true: 1, !!str TrUe: 2}'], ['a: {TrUe: 1, true: 2}'], ['a: {nUll: 1, null: 2}'], ['a: {FaLse: 1, false: 2}'],
     ['a: {!!str 0X10: 1, 16: 2}'], ['a: {0X10: 1, 16: 2}'], ['a: {!!str 0x10: 1, 0x10: 2}'], ['a: {0x10: 1, !!str 0x10: 2}'],
     ['a: {!!str 0b10: 1, 2: 2}'], ['a: {0b10: 1, 2: 2}'], ['a: {!!str 0B10: 1, 2: 2}'], ['a: {0O10: 1, 8: 2}'], ['a: {!!str 0O10: 1, 8: 2}'],
-    ['a: {!!str .Inf: 1, .inf: 2}'], ['a: {.inf: 1, !!str .Inf: 2}'], ['a: {.iNf: 1, .inf: 2}'], ['a: {+.nan: 1, .nan: 2}'], ['a: {-.inf: 1, .inf: 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
+    ['a: {!!str .Inf: 1, .inf: 2}'], ['a: {.inf: 1, !!str .Inf: 2}'], ['a: {.iNf: 1, .inf: 2}'], ['a: {+.nan: 1, .nan: 2}'], ['a: {-.inf: 1, .inf: 2}'],
+    // `Plan\u00A0` is not `Plan`. The space stays, and the link is still followed (review r11).
+    ['a: {Plan\u00A0: 1, "Plan": 2}'], ['a: {"Plan": 1, Plan\u00A0: 2}'], ['a: {Plan\u00A0: 1, Plan: 2}'],
+    ['a: {!!str Plan\u00A0: 1, "Plan": 2}'], ['a: {"Plan": 1, !!str Plan\u00A0: 2}']]) expect(at(...lines), lines.join("|")).toBe("single");
   // The same names in different maps are fine.
   for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).

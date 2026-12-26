@@ -391,3 +391,21 @@ Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are l
 | `vitest` on `yamlText.test.ts` and `update.test.ts` | 89 passed |
 
 Both orders of `{!!str TrUe: 1, TrUe: 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for `FaLse`, `nUll`, `0X10`, `0b10`, `0O10` and `.iNf`. `TrUe` beside `true`, and `0X10` beside `16`, are still followed: one is the string and the other is the typed value. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
+
+## Review r11 fixes
+
+Review: `REVIEW_TI_r11.md` (NEEDS-FIX on 1dfa6890).
+
+### What changed
+1. **A no-break space could hide a duplicate name (should-fix).** A key was trimmed with JavaScript `trim()`, and `\s` was used where YAML only separates with a space or a tab. U+00A0 came off the plain key, so `Plan\u00A0` did not match `"Plan\u00A0"`. The name now keeps that character. The same rule is used for the other trims and `\s` checks that find a name, a comment, a tag, or a block: U+00A0 stays in the name, and a tag split by it is refused. The `---` lines still use Grove's `trim`. A Unicode space there makes the two ends disagree, and nothing is written.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 94 passed |
+
+Both orders of `{Plan\u00A0: 1, "Plan\u00A0": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for the two keys on their own lines. `Plan\u00A0` beside `Plan` is still followed: they are different names. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.

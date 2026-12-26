@@ -704,7 +704,12 @@ test.each([
   ["an uppercase octal, the tag last", `${link}other: {0O10: 1, !!str 0O10: 2}\n`],
   ["a mixed-case infinity, the tag first", `${link}other: {!!str .iNf: 1, .iNf: 2}\n`],
   ["a mixed-case infinity, the tag last", `${link}other: {.iNf: 1, !!str .iNf: 2}\n`],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r10): %s", async (_, lines) => {
+  // `Plan\u00A0` and `"Plan\u00A0"` are one name, in either order (review r11).
+  ["a no-break space, the plain key first", `${link}other: {Plan\u00A0: 1, "Plan\\u00A0": 2}\n`],
+  ["a no-break space, the plain key last", `${link}other: {"Plan\\u00A0": 1, Plan\u00A0: 2}\n`],
+  ["a no-break space on its own line, the plain key first", `${link}Plan\u00A0: 1\n"Plan\\u00A0": 2\n`],
+  ["a no-break space on its own line, the plain key last", `${link}"Plan\\u00A0": 1\nPlan\u00A0: 2\n`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r11): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
@@ -735,4 +740,14 @@ test("a mixed-case spelling the core schema leaves as a string is still followed
   expect((await collision("---\nother: {0X10: 1, 16: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {0X10: 1, 16: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
   vi.mocked(updateNoteText).mockClear();
   expect((await collision("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+});
+
+test("a no-break space in a different name is still followed (S1208 TI review r11)", async () => {
+  // `Plan\u00A0` is not `Plan`, so the link is written.
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {Plan\u00A0: 1, \"Plan\": 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {Plan\u00A0: 1, \"Plan\": 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {\"Plan\": 1, Plan\u00A0: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {\"Plan\": 1, Plan\u00A0: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+  vi.mocked(updateNoteText).mockClear();
+  expect((await collision("---\nother: {!!str Plan\u00A0: 1, \"Plan\": 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str Plan\u00A0: 1, \"Plan\": 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
 });

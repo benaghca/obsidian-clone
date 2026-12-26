@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6, r7, r8, r9, r10).
+ * same as another. No link is written there (review r4, r5, r6, r7, r8, r9, r10, r11).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -15,7 +15,9 @@ type Span = { from: number; kind: YamlText };
 /** Tells what the text at `column` of a line is part of, or null outside the note's properties. */
 export function yamlTexts(note: readonly string[]): (line: number, column: number) => YamlText | null {
   if (note[0]?.trim() !== "---") return () => null;
-  // Grove ends the properties at the first "---", YAML only at one that is not indented: in a `|` block another is text.
+  // Grove ends the properties at the first "---" (`trim`, as `splitFrontmatter` does), YAML only at one that is not
+  // indented: in a `|` block another is text. A Unicode space there is not a name. Where the two ends disagree, or the
+  // first line starts with one, nothing is written.
   const loose = note.findIndex((line, i) => i > 0 && line.trim() === "---");
   const strict = note.findIndex((line, i) => i > 0 && /^---[ \t\r]*$/.test(line));
   const front = strict === loose && !/^\s/.test(note[0]) ? splitFrontmatter(note) : null;
@@ -28,7 +30,8 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
  * given twice in one map, including one that `\U` spells in eight digits or `!!str` keeps as a string (`TrUe` is that
- * string, not true), a flow key has no colon, a key is an alias, or a key's tag is not `!!str`.
+ * string, not true), a flow key has no colon, a key is an alias, a key's tag is not `!!str`, or two names are one once
+ * a no-break space is kept (`Plan\u00A0` and `"Plan\u00A0"`).
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -42,10 +45,13 @@ function scan(lines: readonly string[]): Span[][] | null {
   const use = (names: Set<string>, written: string) => {
     // An anchor does not change a name. `!!str` keeps the spelling (`!!str Null` is "Null", not null). Any other tag is
     // refused: stripping it misses a second spelling (`!!float "1.0"`, `!!int "0x10"`, `!!bool "True"`, `!!null "~"`, `!str`).
-    let text = written.trim(), asString = false;
+    // Only a space or a tab comes off. U+00A0 stays, so `Plan\u00A0` and `"Plan\u00A0"` are one name (review r11). A tag
+    // separated by that space is not `!!str`: YAML does not split a name there.
+    let text = separated(written), asString = false;
     while (/^[&!]/.test(text)) {
-      const mark = /^(?:[&!]\S*)(?:\s+|$)/.exec(text)!;
-      const token = mark[0].trim();
+      const mark = /^(?:[&!][^ \t]*)(?:[ \t]+|$)/.exec(text);
+      if (!mark) { sure = false; break; }
+      const token = mark[0].replace(/[ \t]+$/, "");
       text = text.slice(mark[0].length);
       if (token[0] !== "!") continue;
       if (token === "!!str" && !asString) asString = true;
@@ -62,7 +68,7 @@ function scan(lines: readonly string[]): Span[][] | null {
   };
   /** At the end, before column `at`, of an entry in brackets. In a map one without a colon is a name of its own: not followed. */
   const entered = ({ mark, name, keyed }: (typeof open)[number], line: string, at: number) => {
-    if (mark === "{" && !keyed && (name < 0 || line.slice(name, at).trim())) sure = false;
+    if (mark === "{" && !keyed && (name < 0 || separated(line.slice(name, at)))) sure = false;
   };
   // The indent of what holds: the open `|` block; the plain text that a deeper line goes on with; the value being read; the
   // value that is still to come, on a later line.
@@ -76,7 +82,7 @@ function scan(lines: readonly string[]): Span[][] | null {
     /** The name from `from` to the colon at `to` is not written to. */
     const named = (from: number, to: number) => { mark(from, "unsure"); mark(to, open.length ? "flow" : "plain"); };
     if (/[\x00-\x08\x0b-\x1f\x7f]|^[ -]*\t/.test(line)) sure = false;
-    const indent = line.search(/\S/);
+    const indent = line.search(/[^ \t]/);
     if (block !== null) {
       // `body`: the indent of the block's first text, which no line before or after it may break.
       if (indent < 0) blank = Math.max(blank, line.length);
@@ -114,10 +120,10 @@ function scan(lines: readonly string[]): Span[][] | null {
       return top;
     };
     /** Whether what follows a closed quote or bracket may follow it. */
-    const ends = (i: number) => (open.length ? /^(?:\s*(?:$|[,\]}:])|\s+#)/ : /^(?:\s*(?:$|:(?:\s|$))|\s+#)/).test(line.slice(i));
+    const ends = (i: number) => (open.length ? /^(?:[ \t]*(?:$|[,\]}:])|[ \t]+#)/ : /^(?:[ \t]*(?:$|:(?:[ \t]|$))|[ \t]+#)/).test(line.slice(i));
     for (let i = quote ? 0 : indent; i < line.length; i++) {
       const c = line[i];
-      const last = /^(?:\s|$)/.test(line.slice(i + 1, i + 2));
+      const last = /^(?:[ \t]|$)/.test(line.slice(i + 1, i + 2));
       if (quote) {
         if (quote === "double" && c === "\\") {
           if (!ESCAPES.test(line.slice(i))) sure = false;
@@ -135,7 +141,7 @@ function scan(lines: readonly string[]): Span[][] | null {
         continue;
       }
       if (c === " " || c === "\t") continue;
-      if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      if (c === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
         mark(i, "free");
         if (!start) closed = true; // plain text does not go on after a comment
         break;
@@ -168,14 +174,14 @@ function scan(lines: readonly string[]): Span[][] | null {
         place(i, true);
         marked = true;
         parent = i;
-        entry = i + 1 + Math.max(line.slice(i + 1).search(/\S/), 0);
-      } else if (start && !open.length && /^[|>][-+]?\s*(?:\s#.*)?$/.test(line.slice(i))) {
+        entry = i + 1 + Math.max(line.slice(i + 1).search(/[^ \t]/), 0);
+      } else if (start && !open.length && /^[|>][-+]?(?:[ \t]+(?:#.*)?)?$/.test(line.slice(i))) {
         block = parent;
         body = blank = 0;
         given = "";
         break;
       } else if (start && (c === "&" || c === "!" || c === "*")) {
-        const word = /^[^\s,[\]{}]*/.exec(line.slice(i))![0];
+        const word = /^[^ \t,[\]{}]*/.exec(line.slice(i))![0];
         i += word.length - 1;
         if (!/^(?:!!?[a-z][\w-]*|!|[&*][\w-]+)$/i.test(word) || given.includes(c) || (c === "*" && given)) sure = false;
         given += c;
@@ -186,7 +192,7 @@ function scan(lines: readonly string[]): Span[][] | null {
           start = false;
           closed = true;
         }
-        if (!/^(?:$|\s)/.test(line.slice(i + 1))) sure = false;
+        if (!/^(?:$|[ \t])/.test(line.slice(i + 1))) sure = false;
       } else if (start && (c === "'" || c === '"')) {
         given = "";
         mark(i + 1, (quote = c === "'" ? "single" : "double"));
@@ -214,7 +220,7 @@ function scan(lines: readonly string[]): Span[][] | null {
         }
       }
     }
-    for (const o of open) if (o.name >= 0) o.name = line.slice(o.name).trim() ? -1 : 0;
+    for (const o of open) if (o.name >= 0) o.name = separated(line.slice(o.name)) ? -1 : 0;
     if (fresh && !marked && !empty && (awaited === null || indent <= awaited)) sure = false; // a value of nothing
     const more = quote || open.length || block !== null;
     plain = more || start ? null : parent;
@@ -224,6 +230,9 @@ function scan(lines: readonly string[]): Span[][] | null {
   });
   return sure && !quote && !open.length ? spans : null;
 }
+
+/** Space and tab, the separation YAML takes off a name. U+00A0 and the other Unicode spaces stay in it (review r11). */
+const separated = (text: string) => text.replace(/^[ \t]+|[ \t]+$/g, "");
 
 /**
  * A plain key as the YAML 1.2 core schema reads it, so two spellings of one value compare.
@@ -268,7 +277,7 @@ export function toYaml(text: string, kind: YamlText | null, was: string): string
   if (kind === "unsure" || /[\x00-\x1f\x7f]/.test(text)) return null;
   if (kind === "single") return text.replace(/'/g, "''");
   if (kind === "double") return was.replace(ESCAPE, "").includes("\\") ? null : text.replace(/["\\]/g, "\\$&");
-  if (kind === "plain" && /:(?:\s|$)|\s#/.test(text)) return null;
-  if (kind === "flow" && /^(?:[\s'"&*!|>%@`#]|[-?:](?:\s|$))|[,[\]{}]|:(?:\s|$)|\s#/.test(text)) return null;
+  if (kind === "plain" && /:(?:[ \t]|$)|\t#| #/.test(text)) return null;
+  if (kind === "flow" && /^(?:[ \t'"&*!|>%@`#]|[-?:](?:[ \t]|$))|[,[\]{}]|:(?:[ \t]|$)|\t#| #/.test(text)) return null;
   return text;
 }
