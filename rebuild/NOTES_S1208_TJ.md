@@ -181,3 +181,7 @@ Adopting a written bookmark list still drops a batch the snapshot covers and rep
 ## Reconciliation follow-up
 
 A covered operation suppresses an earlier one only when the adopted snapshot actually contains the later effect. Window A can add X without saving it, B can receive that add and rename it, and B can then adopt a file that holds only external E: the rename never landed, so A's add stays and replays to the renamed bookmark. An operation that did land leaves its order behind after its batch is dropped. A's saved add can arrive after B has removed X and adopted E without X; that older add is rejected. An unrelated late batch still applies, and so does a re-add newer than the removal.
+
+## Reconciliation r5
+
+A landed title does not drop an earlier move of that bookmark into a group. Those effects do not supersede each other, and a placement made before the rename still finds the renamed bookmark. A remove and an add in one batch keep their places in that batch, so the add is not treated as already landed while the remove is replayed over it. Dropping a group remembers each group inside it. An older insert aimed at one of those groups stays out. A newer insert still applies.

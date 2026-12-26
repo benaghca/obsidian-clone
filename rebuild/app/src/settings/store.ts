@@ -126,11 +126,14 @@ export class SettingsStore {
    */
   private seenBatch = new Set<string>();
   /**
-   * Latest covered op whose effect an adopted snapshot actually contains, per bookmark identity.
-   * The batch itself is dropped once the snapshot has it, but a later delivery can still be older
-   * than that op. The mark rejects that delivery. An unrelated bookmark, or a newer re-add, is not.
+   * Latest covered effect an adopted snapshot actually contains, per bookmark and effect.
+   * A title does not supersede a placement. Presence and absence do supersede each other.
+   * The order is the batch time, the writer, and the op's index in that batch, so a remove and
+   * a re-add in one batch stay in that order after the batch itself is dropped. An unrelated
+   * bookmark, or a newer re-add, is not rejected. Dropping a group also floors each group inside
+   * it, under the same absence effect, so an older insert aimed there is not replayed at the root.
    */
-  private bookmarkFloor = new Map<string, { at: number; writer: string }>();
+  private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
   private early: SharedChange[] | null = null;
 
@@ -278,6 +281,7 @@ export class SettingsStore {
     this.bookmarkBatches = [];
     this.seenBatch.clear();
     this.bookmarkFloor.clear();
+    resetBookmarkOpEpoch();
     // An Obsidian vault is set up already: nothing is imported into it.
     this.fresh = !found && !obsidian;
     for (const change of this.early ?? []) this.hear(change);
@@ -598,10 +602,11 @@ export class SettingsStore {
    * just adopted. A covered rename that could not apply, because the bookmark was never on disk, stays too:
    * sharing an identity with it is not enough to drop the earlier add.
    *
-   * A live op ordered before a covered op on the same bookmark is dropped when that later effect is in the
-   * snapshot. Replaying the earlier one on top would undo it: an older add would bring back a bookmark this
-   * window had removed. The covered op's order is kept after the batch itself is dropped, so an add that
-   * arrives only then is still rejected. A newer re-add, or a batch about another bookmark, is not.
+   * A landed effect supersedes an earlier op only when replaying that op would undo it. A title and a
+   * placement do not, so a saved rename leaves a pending move into a group in place. Presence and absence
+   * do: a saved removal rejects an older add, and a re-add later in the same batch rejects the removal
+   * before it. Order inside a batch is the op's index. Dropping a group remembers each group inside it,
+   * so an older insert aimed at one of them is not played back at the root. A newer insert still applies.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -615,36 +620,53 @@ export class SettingsStore {
     if (JSON.stringify(this.bookmarkList) !== before) this.changes.emit("bookmarks.json", "items");
   }
 
-  /** True when `op` is ordered before a covered effect the snapshot was shown to contain. */
-  private bookmarkOpSuperseded(change: SharedChange, op: BookmarkOp): boolean {
-    const order = { at: change.at, writer: change.writer ?? "" };
+  /** True when replaying `op` would undo a covered effect the snapshot was shown to contain. */
+  private bookmarkOpSuperseded(change: SharedChange, op: BookmarkOp, index: number): boolean {
+    const order = this.bookmarkOrder(change, op, index);
+    const effects = effectsOf(op);
     return bookmarkOpKeys(op).some((key) => {
-      const floor = this.bookmarkFloor.get(key);
-      return !!floor && bookmarkOrderBefore(order, floor);
+      const floors = this.bookmarkFloor.get(key);
+      if (!floors) return false;
+      for (const [landed, floor] of floors) {
+        if (bookmarkOrderBefore(order, floor) && effects.some((earlier) => effectSupersedes(landed, earlier))) return true;
+      }
+      return false;
     });
   }
 
   /** `change` without ops a covered effect already supersedes, or null when nothing is left. */
   private withoutSupersededBookmarkOps(change: SharedChange): SharedChange | null {
     const all = bookmarkOps(change);
-    const ops = all.filter((op) => !this.bookmarkOpSuperseded(change, op));
+    const ops = all.filter((op, index) => !this.bookmarkOpSuperseded(change, op, index));
     if (!ops.length) return null;
     return ops.length === all.length ? change : { ...change, value: ops };
   }
 
-  /** Remember that `op` landed, so a later-heard older op on the same bookmark can be rejected. */
-  private raiseBookmarkFloor(change: SharedChange, op: BookmarkOp) {
-    const order = { at: change.at, writer: change.writer ?? "" };
-    for (const key of bookmarkOpKeys(op)) {
-      const prev = this.bookmarkFloor.get(key);
-      if (!prev || bookmarkOrderBefore(prev, order)) this.bookmarkFloor.set(key, order);
+  private bookmarkOrder(change: SharedChange, op: BookmarkOp, index: number): BookmarkOrder {
+    return { at: change.at, writer: change.writer ?? "", index: bookmarkOpIndexOf(op, index) };
+  }
+
+  /** Remember that `op` landed, so a later-heard older op of a conflicting effect can be rejected. */
+  private raiseBookmarkFloor(change: SharedChange, op: BookmarkOp, index: number) {
+    this.raiseEffectFloor(bookmarkOpKeys(op), effectsOf(op), this.bookmarkOrder(change, op, index));
+  }
+
+  private raiseEffectFloor(keys: readonly string[], effects: readonly BookmarkEffect[], order: BookmarkOrder) {
+    for (const key of keys) {
+      let floors = this.bookmarkFloor.get(key);
+      if (!floors) this.bookmarkFloor.set(key, floors = new Map());
+      for (const effect of effects) {
+        const prev = floors.get(effect);
+        if (!prev || bookmarkOrderBefore(prev, order)) floors.set(effect, order);
+      }
     }
   }
 
   /**
    * Batches still to replay after a snapshot lands. A covered op is dropped only when its effect is in
-   * the snapshot; that order is remembered. An earlier op on the same bookmark is dropped with it, and
-   * its id stays seen so a redelivery cannot apply it. An op the snapshot does not contain stays.
+   * the snapshot; that effect and its order are remembered. An earlier op is dropped only when it would
+   * undo that effect, and its id stays seen so a redelivery cannot apply it. An op the snapshot does
+   * not contain stays. A dropped group's nested groups are remembered with it.
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -659,12 +681,16 @@ export class SettingsStore {
         continue;
       }
       let cursor = memory;
-      for (const op of ops) {
+      for (let index = 0; index < ops.length; index++) {
+        const op = ops[index];
         const before = structuredClone(cursor) as unknown[];
         const after = applyBookmarkOps(structuredClone(cursor) as unknown[], [op]);
         if (bookmarkEffectContained(op, before, after, snapshot)) {
           contained.add(op);
-          this.raiseBookmarkFloor(change, op);
+          this.raiseBookmarkFloor(change, op, index);
+          // The group is gone, and so is every group it held. An older insert into one of them would
+          // otherwise land at the root, because the target is no longer there.
+          if (op.op === "drop") this.raiseEffectFloor(descendantGroupKeys(before, op), ["absence"], this.bookmarkOrder(change, op, index));
         }
         cursor = after;
       }
@@ -673,7 +699,7 @@ export class SettingsStore {
     const kept: SharedChange[] = [];
     for (const change of this.bookmarkBatches) {
       const all = bookmarkOps(change);
-      const ops = all.filter((op) => !contained.has(op) && !this.bookmarkOpSuperseded(change, op));
+      const ops = all.filter((op, index) => !contained.has(op) && !this.bookmarkOpSuperseded(change, op, index));
       if (coveredAt(change) && !ops.length) this.seenBatch.delete(`${this.bookmarkVersion(change)}@${change.at}`);
       if (ops.length) kept.push(ops.length === all.length ? change : { ...change, value: ops });
     }
@@ -848,9 +874,53 @@ const parseOr = (text: string): unknown => {
 
 const bookmarkOps = (change: SharedChange): BookmarkOp[] => (Array.isArray(change.value) ? change.value as BookmarkOp[] : []);
 
-/** The order `replayBookmarks` applies batches in. The same order decides which op supersedes another. */
-function bookmarkOrderBefore(a: { at: number; writer?: string }, b: { at: number; writer?: string }): boolean {
-  return a.at < b.at || (a.at === b.at && (a.writer ?? "").localeCompare(b.writer ?? "") < 0);
+type BookmarkEffect = "title" | "placement" | "presence" | "absence" | "path";
+type BookmarkOrder = { at: number; writer: string; index: number };
+
+/**
+ * Bumped when a vault is loaded. An op's index is remembered on the object so filtering a batch does
+ * not renumber the ops that remain; a new load must not keep that index.
+ */
+let bookmarkEpoch = 0;
+const bookmarkOpStamp = new WeakMap<BookmarkOp, { epoch: number; index: number }>();
+
+function resetBookmarkOpEpoch() {
+  bookmarkEpoch++;
+}
+
+/** The op's place in its batch the first time this load sees it. */
+function bookmarkOpIndexOf(op: BookmarkOp, index: number): number {
+  const known = bookmarkOpStamp.get(op);
+  if (known?.epoch === bookmarkEpoch) return known.index;
+  bookmarkOpStamp.set(op, { epoch: bookmarkEpoch, index });
+  return index;
+}
+
+/** The order `replayBookmarks` applies ops in: batch time, writer, then the op's place in the batch. */
+function bookmarkOrderBefore(a: BookmarkOrder, b: BookmarkOrder): boolean {
+  if (a.at !== b.at) return a.at < b.at;
+  const byWriter = a.writer.localeCompare(b.writer);
+  if (byWriter !== 0) return byWriter < 0;
+  return a.index < b.index;
+}
+
+/** What landed, and which earlier effects replaying would undo. Title and placement leave each other alone. */
+function effectsOf(op: BookmarkOp): BookmarkEffect[] {
+  if (op.op === "title") return ["title"];
+  if (op.op === "place") return ["placement"];
+  if (op.op === "add" || op.op === "insert") return ["presence"];
+  if (op.op === "remove" || op.op === "drop") return ["absence"];
+  return ["path"];
+}
+
+function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): boolean {
+  if (landed === earlier) return true;
+  if (landed === "presence") return earlier === "absence" || earlier === "path";
+  if (landed === "absence") return earlier === "presence" || earlier === "path";
+  if (landed === "path") return earlier === "presence" || earlier === "absence";
+  // A removal would delete the titled or placed bookmark. A placement would not undo a title, or the reverse.
+  if (landed === "title" || landed === "placement") return earlier === "absence";
+  return false;
 }
 
 /**
@@ -861,8 +931,54 @@ function bookmarkOpKeys(op: BookmarkOp): string[] {
   if (op.op === "add") return [pathKey(op.item.path)];
   if (op.op === "remove") return [pathKey(op.path)];
   if (op.op === "move") return [pathKey(op.from), pathKey(op.to)];
-  if (op.op === "insert") return itemKeys(op.item);
+  if (op.op === "insert") {
+    const keys = itemKeys(op.item);
+    // The group it was aimed at, so a later removal of that group can reject this insert.
+    const into = op.into ? groupRemovalKey(itemFromSig(op.into.sig)) : null;
+    if (into && !keys.includes(into)) keys.push(into);
+    return keys;
+  }
   return refKeys(op.item.sig);
+}
+
+/** Identity of a group a drop removed, shared with an insert's `into` ref. */
+function groupRemovalKey(item: Record<string, unknown> | null): string | null {
+  if (!item || item.type !== "group") return null;
+  if (typeof item.ctime !== "number" && typeof item.ctime !== "string") return null;
+  return `group:${String(item.ctime)}`;
+}
+
+/** The dropped group and every group inside it in the list from before the drop. */
+function descendantGroupKeys(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>): string[] {
+  const identity = itemFromSig(op.item.sig);
+  if (!identity) return [];
+  const keys: string[] = [];
+  const nested = (items: readonly unknown[]) => {
+    for (const raw of items) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      const key = groupRemovalKey(item);
+      if (key) keys.push(key);
+      if (Array.isArray(item.items)) nested(item.items);
+    }
+  };
+  const walk = (items: readonly unknown[]) => {
+    for (const raw of items) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const item = raw as Record<string, unknown>;
+      if (sameBookmark(item, identity)) {
+        const own = groupRemovalKey(item);
+        if (own) keys.push(own);
+        if (Array.isArray(item.items)) nested(item.items);
+        return;
+      }
+      if (Array.isArray(item.items)) walk(item.items);
+    }
+  };
+  walk(before);
+  const own = groupRemovalKey(identity);
+  if (own && !keys.includes(own)) keys.push(own);
+  return keys;
 }
 
 const pathKey = (path: string, subpath?: unknown) => `path:${path}${typeof subpath === "string" && subpath ? subpath : ""}`;

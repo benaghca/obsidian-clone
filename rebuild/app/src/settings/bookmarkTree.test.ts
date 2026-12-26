@@ -207,6 +207,16 @@ test("every move, removal and rename in lists full of alike entries: replaying i
   expect(done).toBeGreaterThan(200);
 });
 
+test("a placement made before a rename still finds that bookmark", () => {
+  const items = [file("X.md", 1), group("G", 10, [])];
+  const place: BookmarkTreeOp = { op: "place", item: refOf(items, "X.md"), into: refOf(items, "G"), before: null };
+  const titled = [file("X.md", 1, { title: "New" }), group("G", 10, []), file("E.md", 2)];
+  expect(shape(applyTreeOp(titled, place))).toEqual([{ G: ["New"] }, "E.md"]);
+  // One of two alike entries is not guessed after its signature no longer matches.
+  const twins = [file("X.md", 1, { title: "New" }), file("X.md", 1), group("G", 10, [])];
+  expect(applyTreeOp(twins, place)).toBe(twins);
+});
+
 test("a move before an entry that went, or went elsewhere: what is in the group already stays where it is", () => {
   const seen = [file("A.md"), file("B.md", 2), file("C.md", 3), group("G", 4, [])];
   const first: BookmarkTreeOp = { op: "place", item: refOf(seen, "C.md"), into: null, before: refOf(seen, "B.md") };

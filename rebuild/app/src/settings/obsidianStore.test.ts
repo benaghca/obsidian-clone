@@ -112,6 +112,16 @@ const { itemKey, HANDOFF_PREFIX } = await import("../handoffStore");
 const { bindCloseFlush, flushOpenSaves } = await import("../quitFlush");
 const { commitVaultSwitch, localSaveBus, resetVaultSwitchForTests } = await import("../vaultSwitch");
 const { Bookmarks } = await import("../bookmarks");
+const { walkBookmarks } = await import("./bookmarkTree");
+
+function bookmarkRef(items: readonly unknown[], name: string) {
+  let found: { sig: string; holds: string; whole: string; nth: number } | undefined;
+  walkBookmarks(items, (item, ref) => {
+    if (!found && (item.title === name || item.path === name)) found = ref;
+  });
+  if (!found) throw new Error(`no bookmark ${name}`);
+  return found;
+}
 
 /** The webview's storage, as a map (`fail`: every write throws, as a full or disabled storage). */
 function fakeStorage(fail = false) {
@@ -1205,6 +1215,126 @@ test("a late older add after adoption does not resurrect a removed bookmark", as
       });
       await heard();
       expect(paths()).toEqual(["E.md", "U.md", "X.md"]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a landed title does not discard a pending move into a group", async () => {
+  // A moves X into group G and has not saved it. B receives that move and renames X.
+  // The adopted snapshot has the renamed X still at the top, plus external E.
+  // The title must not drop A's placement: X keeps the new title and ends inside G.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
+  const initial = [file("X.md", 1), group];
+  const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null };
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const placeChange = { file: "bookmarks.json", key: "items", value: [place], at: 1, writer: "window-a" };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({ vault: "/vault-a", changes: [placeChange] });
+      await heard();
+      expect(settings.bookmarks).toEqual([{ ...group, items: [file("X.md", 1)] }]);
+      settings.editBookmarks([{ op: "title", item: bookmarkRef(initial, "X.md"), title: "New" }]);
+      const titled = file("X.md", 1, "New");
+      expect(settings.bookmarks).toEqual([{ ...group, items: [titled] }]);
+      const snapshot = [titled, group, file("E.md", 2)];
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(snapshot);
+      const placed = [{ ...group, items: [titled] }, file("E.md", 2)];
+      expect(settings.bookmarks).toEqual(placed);
+      channel.postMessage({ vault: "/vault-a", changes: [placeChange] });
+      await heard();
+      expect(settings.bookmarks).toEqual(placed);
+      settings.editBookmarks([{ op: "add", item: file("W.md", 5) }]);
+      expect(settings.bookmarks).toEqual([...placed, file("W.md", 5)]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a remove and re-add in one batch keep the re-added bookmark", async () => {
+  // [remove X, add X] is one batch. The adopted snapshot has the replacement X plus external E.
+  // The add is already there, and the remove is earlier in the same batch, so replaying it must not delete X.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("X.md", 1)] }, null, 2) });
+    settings.editBookmarks([
+      { op: "remove", path: "X.md" },
+      { op: "add", item: file("X.md", 4) },
+    ]);
+    expect(settings.bookmarks).toEqual([file("X.md", 4)]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("X.md", 1), file("E.md", 2)] }, null, 2));
+    await settings.flush();
+    const written = [file("E.md", 2), file("X.md", 4)];
+    expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(written);
+    expect(settings.bookmarks).toEqual(written);
+    settings.editBookmarks([{ op: "add", item: file("W.md", 5) }]);
+    expect(settings.bookmarks).toEqual([...written, file("W.md", 5)]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("removing a group rejects an older insert into it or a group inside it", async () => {
+  // B drops G, which holds H. An older insert of X into G, or of D into H, must not come back at the root.
+  // An older insert that was not aimed at those groups still applies, and so does a newer insert into G.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const groupH = { type: "group" as const, ctime: 11, title: "H", items: [] as unknown[] };
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
+  const initial = [groupG];
+  const insert = (path: string, ctime: number, into: string | null) => ({
+    op: "insert" as const,
+    item: file(path, ctime),
+    into: into ? bookmarkRef(initial, into) : null,
+  });
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const deliver = (channel: BroadcastChannel, op: ReturnType<typeof insert>, at: number, writer: string) => {
+    channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
+    return heard();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      settings.editBookmarks([{ op: "drop", item: bookmarkRef(initial, "G") }]);
+      expect(settings.bookmarks).toEqual([]);
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [...initial, file("E.md", 2)] }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([file("E.md", 2)]);
+      expect(settings.bookmarks).toEqual([file("E.md", 2)]);
+      await deliver(channel, insert("R.md", 3, null), 1, "window-a");
+      expect(settings.bookmarks).toEqual([file("E.md", 2), file("R.md", 3)]);
+      await deliver(channel, insert("X.md", 4, "G"), 2, "window-a");
+      expect(settings.bookmarks).toEqual([file("E.md", 2), file("R.md", 3)]);
+      await deliver(channel, insert("D.md", 5, "H"), 3, "window-b");
+      expect(settings.bookmarks).toEqual([file("E.md", 2), file("R.md", 3)]);
+      await deliver(channel, insert("U.md", 6, "G"), 9e15, "window-a");
+      expect(settings.bookmarks).toEqual([file("E.md", 2), file("R.md", 3), file("U.md", 6)]);
     } finally {
       channel.close();
     }

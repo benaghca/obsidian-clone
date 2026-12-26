@@ -70,11 +70,39 @@ export function walkBookmarks(items: readonly unknown[], visit: (item: Item, ref
   }
 }
 
-/** The entry `ref` names, or null when it is gone or can't be told from another. */
-function find(items: readonly unknown[], ref: BookmarkRef | null): Item | null {
+/** What makes two entries the same bookmark, whatever they are titled. For a group that is when it was made: it may have been named, filled and moved since. */
+const same = (a: Item, b: Item) =>
+  a.type === b.type && (a.type === "group" ? a.ctime != null && a.ctime === b.ctime : (["path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? "")));
+
+/** Fields of a ref's signature, as `signature` writes them. */
+function itemFromSignature(sig: string): Item | null {
+  try {
+    const fields = JSON.parse(sig) as unknown;
+    if (!Array.isArray(fields)) return null;
+    const item: Item = {};
+    for (const field of fields) if (Array.isArray(field) && typeof field[0] === "string") item[field[0]] = field[1];
+    return item;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The entry `ref` names, or null when it is gone or can't be told from another.
+ * `loose` is for a placement: a title rewrites the signature, and when the entry was the only one of its
+ * kind the bookmark is still that one. A rename keeps the strict signature, so a stale title does not
+ * replace a later one.
+ */
+function find(items: readonly unknown[], ref: BookmarkRef | null, loose = false): Item | null {
+  if (!ref) return null;
   let found: Item | null = null;
-  if (ref) walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.whole === ref.whole && own.nth === ref.nth) found = item; });
-  return found;
+  walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.whole === ref.whole && own.nth === ref.nth) found = item; });
+  if (found || !loose || ref.whole !== "") return found;
+  const identity = itemFromSignature(ref.sig);
+  if (!identity) return null;
+  const matches: Item[] = [];
+  walkBookmarks(items, (item) => { if (same(item, identity)) matches.push(item); });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** How many entries a group holds, in groups inside it too. A list Grove can't read counts as one. */
@@ -83,12 +111,8 @@ export function countBookmarks(item: Item): number {
   return inner ? inner.reduce<number>((n, it) => n + 1 + (isItem(it) ? countBookmarks(it) : 0), 0) : item.items == null ? 0 : 1;
 }
 
-/** What makes two entries the same bookmark, whatever they are titled. For a group that is when it was made: it may have been named, filled and moved since. */
-const same = (a: Item, b: Item) =>
-  a.type === b.type && (a.type === "group" ? a.ctime != null && a.ctime === b.ctime : (["path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? "")));
-
 export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
-  const item = op.op === "insert" ? null : find(items, op.item);
+  const item = op.op === "insert" ? null : find(items, op.item, op.op === "place");
   if (op.op !== "insert" && !item) return items;
   const replace = (list: unknown[], fn: (item: Item) => Item | null): unknown[] =>
     list.flatMap((raw) => {
