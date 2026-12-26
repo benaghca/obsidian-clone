@@ -1091,6 +1091,43 @@ test("adopting a written bookmark list keeps that snapshot, and a batch the snap
   }
 });
 
+test("adopting a snapshot keeps a pending add when the rename of it never landed", async () => {
+  // A adds X and has not saved it. B receives that add and renames X. The disk holds only external E,
+  // so the rename has nothing to apply to. Adopting E must not drop A's add.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const addX = { file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("X.md", 1) }], at: 1, writer: "window-a" };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [] }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({ vault: "/vault-a", changes: [addX] });
+      await heard();
+      expect(paths()).toEqual(["X.md"]);
+      settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+      expect(paths()).toEqual(["Y.md"]);
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("E.md", 2)] }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([file("E.md", 2)]);
+      expect(paths()).toEqual(["E.md", "Y.md"]);
+      // The add is already in the replay. Delivering it again must not duplicate Y or be required to restore it.
+      channel.postMessage({ vault: "/vault-a", changes: [addX] });
+      await heard();
+      expect(paths()).toEqual(["E.md", "Y.md"]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("adopting a written bookmark list does not resurrect a bookmark removed after an older remote add", async () => {
   // Window A adds X and saves it. Window B receives that add, then removes X. Obsidian adds E on its own.
   // B's write contains E and not X. Adopting that snapshot must not replay A's older add on top of the removal.
@@ -1119,6 +1156,55 @@ test("adopting a written bookmark list does not resurrect a bookmark removed aft
       await settings.flush();
       expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([file("E.md", 2)]);
       expect(paths()).toEqual(["E.md"]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a late older add after adoption does not resurrect a removed bookmark", async () => {
+  // B removes X and adopts E without X before A's saved add arrives. The removal is no longer in the
+  // replay list. The late add is still older than that removal, so X stays gone. An unrelated late
+  // batch and a genuinely newer re-add still apply.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("X.md", 1)] }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      expect(paths()).toEqual(["X.md"]);
+      settings.editBookmarks([{ op: "remove", path: "X.md" }]);
+      expect(paths()).toEqual([]);
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("X.md", 1), file("E.md", 2)] }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual([file("E.md", 2)]);
+      expect(paths()).toEqual(["E.md"]);
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("X.md", 1) }], at: 1, writer: "window-a" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["E.md"]);
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("U.md", 3) }], at: 2, writer: "window-c" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["E.md", "U.md"]);
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("X.md", 4) }], at: 9e15, writer: "window-a" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["E.md", "U.md", "X.md"]);
     } finally {
       channel.close();
     }

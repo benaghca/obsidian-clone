@@ -177,3 +177,7 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 ## Reconciliation after the main merge
 
 Adopting a written bookmark list still drops a batch the snapshot covers and replays one it does not. A live operation ordered before a covered operation on the same bookmark is not replayed on top of that snapshot, so an older add from another window cannot bring back a bookmark this window already removed. `obsidianStore.test.ts` covers window A adding X and saving it, window B receiving that add and removing X, Obsidian adding E, and B's write landing as E without X.
+
+## Reconciliation follow-up
+
+A covered operation suppresses an earlier one only when the adopted snapshot actually contains the later effect. Window A can add X without saving it, B can receive that add and rename it, and B can then adopt a file that holds only external E: the rename never landed, so A's add stays and replays to the renamed bookmark. An operation that did land leaves its order behind after its batch is dropped. A's saved add can arrive after B has removed X and adopted E without X; that older add is rejected. An unrelated late batch still applies, and so does a re-add newer than the removal.
