@@ -325,3 +325,11 @@ A callout inside a list item is protected though Grove draws it as a plain quote
 **Checks, all through `gheavy`, on the committed code:** `tsc`, `vitest` (2442 tests), `test-s1208-td.mjs` and `audit:offline` with its build pass. So do 47 of the 48 other steps, the same list as for r6. `test-r27a` (status bar) fails, as it does on 67f3a800. The rest of the `test` list was not run again, and the real app was not opened for these fixes.
 
 **Net change of the fixes:** source without tests, +11/−9 (net +2).
+
+## Review r16 fixes
+
+Add view and `writeTop` now include every block scalar row when scanning forward. A tab or U+00A0 followed by text after the indentation could otherwise split a view name or leave part of a replaced display name behind.
+
+Four tests in `src/bases/write.test.ts` compare the complete output and reopen it for both writers and both characters. All four failed on e8ef933b and passed with the fix.
+
+Through `gheavy`, `tsc --noEmit` and `npm run audit:offline` passed. Vitest passed all 2446 tests with three workers after separate failures in the editor caret and scene timing tests on two default runs. The sandbox denied the loopback listener for `test-s1208-td.mjs` (EPERM on 127.0.0.1). The approval request failed, so browser behavior remains unverified.

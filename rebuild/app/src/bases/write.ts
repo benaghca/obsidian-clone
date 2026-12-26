@@ -145,7 +145,7 @@ export function writeTop(source: string, key: "filters" | "properties", value: Y
   }
   const scalars = blockLines(lines);
   let stop = at + 1, last = stop;
-  while (stop < lines.length && (/^ +\S/.test(lines[stop]) || !lines[stop].trim() || lines[stop].trimStart().startsWith("#"))) {
+  while (stop < lines.length && (scalars.has(stop) || /^ +\S/.test(lines[stop]) || !lines[stop].trim() || lines[stop].trimStart().startsWith("#"))) {
     if (scalars.has(stop) || lines[stop].trim() && !lines[stop].trimStart().startsWith("#")) last = stop + 1;
     stop++;
   }
@@ -161,10 +161,10 @@ export function addView(source: string, name: string): string {
   if (at < 0) return insertAt(lines, documentLines(lines)[1], `views:${eol}  - type: table${eol}    name: View${eol}` + item(2), eol);
   const header = emptied(lines[at]);
   if (header !== null) return lines.slice(0,at).join("") + `${header}${eol}  - type: table${eol}    name: View${eol}` + item(2) + lines.slice(at+1).join("");
-  let end = at + 1;
-  while (end < lines.length && (/^(?: +\S|-(?:\s|$))/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
-  const indent = /^ */.exec(lines.slice(at+1,end).find(line => DASH.test(line)) ?? "  ")![0].length;
   const scalars = blockLines(lines);
+  let end = at + 1;
+  while (end < lines.length && (scalars.has(end) || /^(?: +\S|-(?:\s|$))/.test(lines[end]) || !lines[end].trim() || lines[end].trimStart().startsWith("#"))) end++;
+  const indent = /^ */.exec(lines.slice(at+1,end).find(line => DASH.test(line)) ?? "  ")![0].length;
   while (end > at + 1 && !scalars.has(end - 1) && (!lines[end-1].trim() || lines[end-1].trimStart().startsWith("#"))) end--;
   const prefix = lines.slice(0,end).join("");
   return prefix + (prefix.endsWith("\n") ? "" : eol) + item(indent) + lines.slice(end).join("");
