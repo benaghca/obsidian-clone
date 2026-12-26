@@ -58,8 +58,10 @@ export function openSettings(sections: SettingsSection[], id?: string, onClose?:
 
   function show(sectionId: string) {
     const s = listed.find((x) => x.id === sectionId) ?? listed[0];
-    if (search.value) clearSearch();
-    if (s.id === selected) return;
+    // The results of a search stand where the section was: it is drawn again, the selected one too.
+    const searched = !!search.value;
+    if (searched) clearSearch();
+    if (s.id === selected && !searched) return;
     selected = s.id;
     lastSection = s.id;
     for (const [sid, item] of navItems) {

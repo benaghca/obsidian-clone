@@ -20,7 +20,7 @@ describe("Bases expressions", () => {
     expect(expression('true || false && false')(ctx)).toBe(true);
   });
   it("rejects unsupported calls even in skipped branches and trailing syntax", () => {
-    for (const s of ['true || unknown()', 'priority.constructor()', 'file.unknown', 'if(true, 1)', 'status == "a" garbage']) expect(() => expression(s)).toThrow();
+    for (const s of ['true || unknown()', 'priority.constructor()', 'file.unknown', 'if(true)', 'status == "a" garbage']) expect(() => expression(s)).toThrow();
   });
 });
 function row(name: string, n?: number): Row {

@@ -22,7 +22,7 @@ import { createList } from "./list";
 import { columnControls, columnWidth, type ColumnSample, type ColumnWidthInput } from "./columns";
 import { cellEditor } from "./cells";
 import { baseModel, baseNoteFiles, noteKey, propertyId, propOf, viewGlyph, type Row } from "./model";
-import type { Reads, Value } from "./expression";
+import { shownItems, shownValue, type Reads, type Value } from "./expression";
 import { linkEntryOf } from "../links/linkDelta";
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { createGroupedView, runSliced, type Entry } from "./groups";
@@ -389,7 +389,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     // Opening still lets a bad list value fail the base. A fit skips that cell.
     if (list) for (const entry of selected) {
       const value = entry.context.get(key);
-      if (Array.isArray(value)) pills.push(value.map(item => String(item)));
+      if (Array.isArray(value)) pills.push(shownItems(value));
     }
     return { key, label: model!.label(key), sorted: model!.sorts.some(s => noteKey(s.property) === noteKey(key)), type: kind, pills };
   }
@@ -413,7 +413,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     if (key === "file.name") return { kind: "text", text: String(value) };
     if (kind === "date" || kind === "datetime") return { kind };
     if (typeof value === "boolean") return { kind: "checkbox" };
-    if (Array.isArray(value)) return value.length ? { kind: "list", pills: value.map(item => String(item)) } : undefined;
+    if (Array.isArray(value)) return value.length ? { kind: "list", pills: shownItems(value) } : undefined;
     return { kind: "text", text: String(value) };
   }
   function sampleFrom(kind: string, value: Property["value"]): ColumnSample | undefined {
@@ -463,7 +463,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
     let value = entry.context.get(key);
     const p = propOf(entry.row.props, key), want = index.host.typeOf(noteKey(key));
     if (p && want && fits(p, want)) value = asType(p, want);
-    const kind = type(key, value, p), td = h("td", { "data-property": key, "data-value": value === null ? "" : String(value), "data-type": kind });
+    const kind = type(key, value, p), td = h("td", { "data-property": key, "data-value": value === null ? "" : shownValue(value), "data-type": kind });
     if (!/^(file|formula)\./.test(key) && kind !== "unknown") {
       td.classList.add("property"); td.tabIndex = -1;
       td.append(cellEditor(ws, group, entry.row.file.path, key, kind, p, entry.row.readAt ?? landingCount(), schedule, error));
@@ -481,7 +481,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
       const link = h("a", { class: "internal-link", onclick: open, onauxclick: (e: MouseEvent) => { if (e.button === 1) open(e); } }, String(value));
       link.href = entry.row.file.path; td.append(link);
     } else if (kind === "date" || kind === "datetime") {
-      const text = /Z$/.test(String(value)) ? formatDate(new Date(String(value)), "YYYY-MM-DDTHH:mm:ss") : String(value);
+      const shown = shownValue(value), text = /Z$/.test(shown) ? formatDate(new Date(shown), "YYYY-MM-DDTHH:mm:ss") : shown;
       const field = propertyValue(ws.editors.viewOf(group), {key, type:kind, value:text, line:0, count:0}, () => {});
       field.querySelectorAll("input").forEach(input => {input.readOnly = true; input.tabIndex = -1;});
       td.classList.add("bases-file-date"); td.append(field);
@@ -489,7 +489,7 @@ export function createBase(ws: Workspace, o: BaseOptions) {
       const checkbox = h("input", { type: "checkbox", "aria-label": model!.label(key) });
       checkbox.checked = value; checkbox.disabled = true; td.append(checkbox);
     } else if (Array.isArray(value)) {
-      for (const item of value) td.append(h("span", { class: "property-pill is-tag" }, String(item)));
+      for (const item of shownItems(value)) td.append(h("span", { class: "property-pill is-tag" }, item));
     } else td.textContent = String(value);
     return td;
   }

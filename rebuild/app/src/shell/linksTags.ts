@@ -1,8 +1,16 @@
 // Pure helpers for the Outgoing links and Tags views (tested without the DOM).
 
 import { splitFrontmatter } from "../editor/frontmatter";
+import { isNotePath } from "../links/external";
 import { kept } from "../memo";
 import { compareNames } from "../paths";
+import type { NoteSpans } from "./noteSpans";
+
+export interface MarkdownLink {
+  from: number;
+  to: number;
+  dest: string;
+}
 
 const WIKILINK = /!?\[\[([^\]]*)\]\]/g;
 /** Obsidian tags: # then letters, digits, _ - /, not only digits, after a space or line start. */
@@ -22,7 +30,73 @@ function withoutInlineCode(line: string): string {
   return parts.join("");
 }
 
-/** The [[link]] targets in a note, in order, skipping fenced and inline code. */
+/** What may follow a [markdown](link)'s destination: a title (its own quotes escaped) or none, then the end. */
+const MD_LINK_END = /(?:\s+(?:"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'|\((?:\\[^]|[^()\\])*\)))?\s*\)/y;
+
+/** The destination written from `start`, after a link's "(", and where the link ends; null if that is no link. */
+function destinationAt(line: string, start: number): { dest: string; to: number } | null {
+  while (/\s/.test(line[start] ?? "")) start++;
+  let end = start;
+  let dest: string;
+  if (line[start] === "<") {
+    end = line.indexOf(">", start) + 1;
+    dest = line.slice(start + 1, end - 1);
+  } else {
+    for (let depth = 0; end < line.length && !/\s/.test(line[end]); end++) {
+      if (line[end] === "\\") end++;
+      else if (line[end] === "(") depth++;
+      else if (line[end] === ")" && depth-- === 0) break;
+    }
+    dest = line.slice(start, end);
+  }
+  // No ")" follows a bare destination whose "(" was never closed: that is text, not a link.
+  MD_LINK_END.lastIndex = end;
+  return end > start && dest && MD_LINK_END.test(line) ? { dest, to: MD_LINK_END.lastIndex } : null;
+}
+
+/**
+ * The [markdown](links) and images of a line, or of a paragraph's lines, whole, each with its destination as written: in <>, or bare with its
+ * parentheses in pairs or escaped. A label's brackets go in pairs or escaped too, and those in its code don't count.
+ */
+export function markdownLinks(line: string): MarkdownLink[] {
+  const out: MarkdownLink[] = [];
+  let open: { from: number; image: boolean }[] = [];
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\") i++;
+    else if (line[i] === "`" && open.length) {
+      const ticks = /^`+/.exec(line.slice(i))![0], rest = line.slice(i + ticks.length);
+      const close = new RegExp(`(?<!\`)${ticks}(?!\`)`).exec(rest);
+      i += ticks.length - 1 + (close ? close.index + ticks.length : 0);
+    } else if (line[i] === "[") {
+      const image = line[i - 1] === "!";
+      open.push({ from: image ? i - 1 : i, image });
+    } else if (line[i] === "]" && open.length) {
+      const label = open.pop()!, link = line[i + 1] === "(" ? destinationAt(line, i + 2) : null;
+      if (!link) continue;
+      out.push({ from: label.from, ...link });
+      i = link.to - 1;
+      // A link holds no other link, an image may be in one: `[![shown](a.png)](Note.md)` is both.
+      if (!label.image) open = open.filter((o) => o.image);
+    }
+  }
+  return out;
+}
+
+/** The note a [[link]] is to, "" for a place in its own note. */
+const wikiTarget = (inner: string) => inner.replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
+
+/** The targets of a note's [[links]] and its [links](to notes.md), in order, but for those in code. */
+export function outgoingTargets({ prose, links }: NoteSpans): string[] {
+  const found = links.flatMap(({ to, dest }) => (isNotePath(dest) ? [{ to, target: dest.split("#")[0].trim() }] : []));
+  let start = 0;
+  for (const line of prose.split("\n")) {
+    if (line.includes("[[")) for (const m of line.matchAll(WIKILINK)) found.push({ to: start + m.index + m[0].length, target: wikiTarget(m[1]) });
+    start += line.length + 1;
+  }
+  return found.filter(({ target }) => target).sort((a, b) => a.to - b.to).map(({ target }) => target);
+}
+
+/** The [[link]] targets in a note, in order, skipping fenced and inline code, as the backend's link index finds them. */
 export function wikilinkTargets(text: string): string[] {
   const out: string[] = [];
   const fences = new Fences();
@@ -31,7 +105,7 @@ export function wikilinkTargets(text: string): string[] {
     const line = raw.replace(/\r$/, "");
     if (fences.step(line) || !line.includes("[[")) continue;
     for (const m of withoutInlineCode(line).matchAll(WIKILINK)) {
-      const target = m[1].replace(/\\\|/g, "|").split("|")[0].split("#")[0].trim();
+      const target = wikiTarget(m[1]);
       if (target) out.push(target);
     }
   }

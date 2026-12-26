@@ -7,13 +7,17 @@
 // are only worked out while open: after a switch has painted, and 300ms
 // after typing stops. Nothing here runs on a keystroke.
 
-import { compareNames, fileName, noteName } from "../paths";
+import { bareTarget } from "../links/internal";
+import { compareNames, isNoteFile, noteName } from "../paths";
 import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h } from "./dom";
 import { icon } from "./icons";
-import { wikilinkTargets } from "./linksTags";
+import { outgoingTargets } from "./linksTags";
+import { spansInSliced } from "./noteSpans";
+import { propertyIndex } from "./propertyIndex";
 import { afterPaint, highlighted, pagedRows, section, type SideView } from "./sideView";
+import { linkAt } from "./tableLink";
 import { scanUnlinked, type UnlinkedMention } from "./unlinked";
 
 const DELAY = 300;
@@ -36,17 +40,23 @@ export function createOutgoingView(ws: Workspace): SideView {
   let shownUnlinked = "";
   let timer = 0;
 
-  function renderLinks() {
+  let linksRun = 0;
+  async function renderLinks() {
+    const mine = ++linksRun;
     const path = ws.active.path;
-    const targets = path ? wikilinkTargets(ws.view.state.doc.toString()) : [];
+    const text = path ? ws.view.state.doc.toString() : "";
+    const targets = path ? outgoingTargets(await spansInSliced(text)) : [];
+    if (mine !== linksRun || !active || ws.active.path !== path) return;
     const resolved = new Map<string, string | null>();
-    const counts = new Map<string, { path: string | null; name: string; n: number }>();
+    const counts = new Map<string, { path: string | null; name: string; target: string; n: number }>();
     for (const target of targets) {
-      const name = fileName(target);
       let dest = resolved.get(target.toLowerCase());
       if (dest === undefined) resolved.set(target.toLowerCase(), (dest = ws.resolve(target)));
+      // An unresolved link keeps its folder, so that two notes of one name stay two and a click makes the right one.
+      const bare = bareTarget(target);
+      const name = isNoteFile(bare) ? bare.slice(0, -3) : bare;
       const key = dest ?? `?${name.toLowerCase()}`;
-      const entry = counts.get(key) ?? { path: dest, name: dest ? noteName(dest) : name, n: 0 };
+      const entry = counts.get(key) ?? { path: dest, name: dest ? noteName(dest) : name, target, n: 0 };
       entry.n++;
       counts.set(key, entry);
     }
@@ -67,7 +77,7 @@ export function createOutgoingView(ws: Workspace): SideView {
             onclick: (e: MouseEvent) => {
               const where = whereFromEvent(e);
               if (c.path) void ws.open(c.path, { where });
-              else void ws.openLink(c.name, where);
+              else void ws.openLink(c.target, where);
             },
           },
           h("div", { class: "tree-item-icon" }, icon(c.path ? "file-text" : "file", 16)),
@@ -84,16 +94,20 @@ export function createOutgoingView(ws: Workspace): SideView {
   function schedule(ms: number) {
     clearTimeout(timer);
     run++;
-    if (active && unlinkedOpen) timer = window.setTimeout(renderUnlinked, ms);
+    if (active && unlinkedOpen) timer = window.setTimeout(() => void renderUnlinked(), ms);
   }
 
   // Worked out in slices of a few ms, so even a long note never blocks a frame.
   let run = 0;
-  function renderUnlinked() {
+  async function renderUnlinked() {
     const mine = ++run;
     const path = ws.active.path;
+    // Notes go by their aliases too; a name comes before the same alias of another note.
+    const aliases = path ? await propertyIndex(ws).aliases().catch(() => []) : [];
+    if (mine !== run || !active || ws.active.path !== path) return;
+    const names = [...ws.vault.includedNotes(), ...aliases.map((a) => ({ path: a.path, name: a.alias }))];
     const mentions: UnlinkedMention[] = [];
-    const scan = path ? scanUnlinked(ws.view.state.doc.toString(), ws.vault.includedNotes(), path, mentions) : null;
+    const scan = path ? scanUnlinked(ws.view.state.doc.toString(), names, path, mentions) : null;
     const step = () => {
       if (mine !== run || !active) return;
       const until = performance.now() + SLICE_MS;
@@ -111,34 +125,31 @@ export function createOutgoingView(ws: Workspace): SideView {
     if (key === shownUnlinked) return;
     shownUnlinked = key;
     unlinked.body.replaceChildren();
-    pagedRows(unlinked.body, mentions, card, PAGE);
+    pagedRows(unlinked.body, mentions, (m) => card(m, path!), PAGE);
     if (!mentions.length) unlinked.body.append(h("div", { class: "search-empty-state" }, path ? "No unlinked mentions found." : "No file is open."));
     unlinked.count.textContent = mentions.length ? mentions.length.toLocaleString() : "";
   }
 
-  /** One mention: the line with the name highlighted (click to go there), and a button that links it. */
-  function card(m: UnlinkedMention) {
+  /** One mention in the note at `source`: the line with the name highlighted (click to go there), and a button that links it. */
+  function card(m: UnlinkedMention, source: string) {
     const button = h(
       "div",
       {
         class: "unlinked-mention-link",
-        title: `Link to ${m.name}`,
+        title: `Link to ${noteName(m.path)}`,
         onclick: (e: MouseEvent) => {
           e.stopPropagation();
-          linkMention(m);
+          linkMention(m, source);
         },
       },
       icon("link", 14),
-      h("span", null, m.name),
+      h("span", null, noteName(m.path)),
     );
     return h(
       "div",
       {
         class: "search-result-file-match unlinked-mention",
-        onclick: () => {
-          const path = ws.active.path;
-          if (path) void ws.open(path, { line: m.line, ch: [m.from, m.to] });
-        },
+        onclick: () => void ws.open(source, { line: m.line, ch: [m.from, m.to] }),
       },
       h(
         "div",
@@ -149,15 +160,22 @@ export function createOutgoingView(ws: Workspace): SideView {
     );
   }
 
-  /** Turn a mention into a link (as the link settings write them) in the open note, if the line still reads the same. */
-  function linkMention(m: UnlinkedMention) {
+  /**
+   * Turn a mention into a link (as the link settings write them), if its note is still the open one and the
+   * mention still one there: the rows stay while the next ones are worked out, and by then the same line may be code.
+   */
+  function linkMention(m: UnlinkedMention, source: string) {
+    if (ws.active.path !== source) return schedule(0);
     const view = ws.view;
     const doc = view.state.doc;
-    if (m.line > doc.lines) return schedule(0);
+    const note = doc.toString();
+    const now: UnlinkedMention[] = [];
+    const scan = scanUnlinked(note, [m], source, now);
+    while (!scan.next().done);
+    if (!now.some((n) => n.line === m.line && n.from === m.from && n.to === m.to && n.text === m.text)) return schedule(0);
     const line = doc.line(m.line);
-    if (line.text !== m.text) return schedule(0);
     const text = m.text.slice(m.from, m.to);
-    const insert = ws.linkTo(m.path, ws.active.path, text);
+    const insert = linkAt(note, line.from + m.from, ws.linkTo(m.path, ws.active.path, text));
     view.dispatch({ changes: { from: line.from + m.from, to: line.from + m.to, insert }, userEvent: "input.link" });
     schedule(0);
   }
@@ -168,7 +186,7 @@ export function createOutgoingView(ws: Workspace): SideView {
       afterPaint(renderLinks);
       if (unlinkedOpen) afterPaint(() => schedule(0));
     } else if (change === "links" || change === "files") {
-      renderLinks();
+      void renderLinks();
       schedule(DELAY);
     } else if (change === "doc") schedule(DELAY);
   });

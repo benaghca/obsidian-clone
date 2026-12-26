@@ -804,7 +804,7 @@ export class Workspace {
   private caretIn(group: Group): CaretPlace | undefined {
     if (!group.active.path || !this.editors.shows(group, group.active)) return undefined;
     const main = this.editors.viewOf(group).state.selection.main;
-    return { anchor: main.anchor, head: main.head };
+    return { anchor: main.anchor, head: main.head, top: this.editors.scrollTop(group) };
   }
 
   /** Back (-1) and forward (1) walk the active pane's own history: `group`'s, also when another gets the focus on the way. */
@@ -879,11 +879,12 @@ export class Workspace {
       const len = view.state.doc.length;
       view.dispatch({
         selection: { anchor: Math.min(place.anchor, len), head: Math.min(place.head, len) },
-        scrollIntoView: true,
+        scrollIntoView: place.top === undefined,
       });
     }
     // Not when another pane got the focus on the way.
     if (group === this.activeGroup) view.focus();
+    if (place?.top !== undefined) this.editors.scrollTo(group, place.top);
   }
 
   /**

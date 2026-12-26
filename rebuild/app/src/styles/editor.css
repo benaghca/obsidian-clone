@@ -476,7 +476,7 @@
   width: 14px;
   height: 14px;
 }
-/* Over CodeMirror's own style for it, a light grey box in either theme. */
+/* As specific as this to win over CodeMirror's own light box. */
 .cm-editor .cm-line .cm-foldPlaceholder {
   margin: 0 4px;
   padding: 0 4px;
@@ -597,6 +597,11 @@ sup.cm-footnote-ref a.cm-footnote {
 }
 .cm-footnotes li {
   margin: 0.3em 0;
+}
+/* A footnote of one line has its way back at the end of that line, not under it. */
+.cm-footnote-body:has(> .cm-line:only-child),
+.cm-footnote-body > .cm-line:only-child {
+  display: inline;
 }
 .cm-footnote-back {
   margin-left: 0.35em;

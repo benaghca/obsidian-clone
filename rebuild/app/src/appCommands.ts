@@ -13,7 +13,7 @@ import type { Bookmarks } from "./bookmarks";
 import { type Command, commands } from "./commands";
 import { openFind } from "./editor/editor";
 import { writeClipboard } from "./editor/clipboard";
-import { foldAllAllowed, toggleFoldAt, unfoldEverything } from "./editor/fold";
+import { foldAllAllowed, toggleFoldAt, unfoldEverything, unfoldForNow } from "./editor/fold";
 import { openDailyNote } from "./editorHost";
 import { newBase } from "./bases/new";
 import { baseNotice } from "./bases/notice";
@@ -296,6 +296,8 @@ export function registerAppCommands(parts: AppParts) {
     const path: HTMLElement[] = [];
     for (let el = target?.parentElement; el && el !== document.body; el = el.parentElement) path.push(el);
     if (mode !== "reading") ws.setMode("reading", tab);
+    // A folded section is part of the note, and of its PDF.
+    const refold = unfoldForNow(ws.view);
     if (dark) root.classList.replace("theme-dark", "theme-light");
     document.body.classList.add("is-printing");
     target?.classList.add("print-target");
@@ -317,6 +319,7 @@ export function registerAppCommands(parts: AppParts) {
         target?.classList.remove("print-target");
         for (const el of path) el.classList.remove("print-path");
         if (dark) root.classList.replace("theme-light", "theme-dark");
+        refold();
         if (mode !== "reading") ws.setMode(mode, tab);
       }
     }));

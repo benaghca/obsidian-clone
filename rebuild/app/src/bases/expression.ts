@@ -1,7 +1,7 @@
 // Parse the entire expression before evaluation. Only explicit AST nodes,
 // whitelisted functions and Context getters are executable: no eval/JS access.
-import { arithmetic, checked, compareValues, equalValues, fileProperties, FormulaError, FormulaFile, globalFunction, isFormulaError, member, methodFunction, runtime, truthy, validateCall, valueProperties, type Context, type Runtime, type Value } from "./functions";
-export { FormulaError, FormulaFile, FormulaLink, FormulaDate, FormulaDuration, isFormulaError, displayValue } from "./functions";
+import { arithmetic, checked, compareValues, equalValues, fileProperties, FormulaError, FormulaFile, globalFunction, isFormulaError, member, methodFunction, runtime, truthy, validateCall, valueProperties, type Context, type Limits, type Runtime, type Value } from "./functions";
+export { FormulaError, FormulaFile, FormulaLink, FormulaDate, FormulaDuration, isFormulaError, displayValue, shownItems, shownValue } from "./functions";
 export type { Context, Value } from "./functions";
 export const compare = compareValues;
 export interface Expression {
@@ -171,6 +171,34 @@ class Parser {
     return node;
   }
 }
+/** The list methods whose argument is worked out for each item, with `value`, `index` and (reduce) `acc`. */
+const EACH = new Set(["filter", "map", "reduce"]);
+function each(node: Extract<Node, { type: "method" }>, c: Context, rt: Runtime): Value {
+  const list = checked(evaluate(node.base, c, rt));
+  if (list === null) return null;
+  if (!Array.isArray(list)) throw Error(`${node.name} requires a list`);
+  let acc = node.name === "reduce" ? evaluate(node.args[1], c, rt) : null;
+  const out: Value[] = [];
+  // An item's place is taken before it is kept, and given back at the end, when the whole list is counted.
+  const keep = (item: Value) => { rt.fits(1, Infinity); rt.room--; out.push(item); };
+  list.forEach((value, index) => {
+    const item: Context = {
+      get: key => key === "value" ? value : key === "index" ? index : key === "acc" && node.name === "reduce" ? acc : c.get(key),
+      hasTag: tag => c.hasTag(tag), hasLink: link => c.hasLink(link), this: c.this,
+      hasProperty: c.hasProperty && (key => c.hasProperty!(key)),
+    };
+    const result = evaluate(node.args[0], item, rt);
+    if (node.name === "reduce") {
+      // `acc + value` makes only what it adds: the engine keeps the text so far by reference.
+      if (node.args[0].type === "binary" && typeof acc === "string") rt.room += Math.min(acc.length, typeof result === "string" ? result.length : 0);
+      acc = result;
+    }
+    else if (node.name === "map") keep(result);
+    else if (truthy(result)) keep(value);
+  });
+  rt.room += out.length;
+  return node.name === "reduce" ? acc : checked(out);
+}
 function evaluate(node: Node, c: Context, rt: Runtime): Value {
   rt.step();
   switch (node.type) {
@@ -178,10 +206,10 @@ function evaluate(node: Node, c: Context, rt: Runtime): Value {
     case "read": return checked((node.scope === "row" ? c : c.this)?.get(node.key));
     case "file": { const context = node.scope === "row" ? c : c.this; return context ? new FormulaFile(context) : null; }
     case "member": return member(evaluate(node.base, c, rt), node.key);
-    case "method": return methodFunction(evaluate(node.base, c, rt), node.name, node.args.map(n => evaluate(n, c, rt)), c, rt);
+    case "method": return rt.made(EACH.has(node.name) ? each(node, c, rt) : methodFunction(evaluate(node.base, c, rt), node.name, node.args.map(n => evaluate(n, c, rt)), c, rt));
     case "call": {
-      if (node.name === "if") return evaluate(node.args[truthy(evaluate(node.args[0], c, rt)) ? 1 : 2], c, rt);
-      return globalFunction(node.name, node.args.map(n => evaluate(n, c, rt)), c, rt);
+      if (node.name === "if") { const branch = node.args[truthy(evaluate(node.args[0], c, rt)) ? 1 : 2]; return branch ? evaluate(branch, c, rt) : null; }
+      return rt.made(globalFunction(node.name, node.args.map(n => evaluate(n, c, rt)), c, rt));
     }
     case "unary": {
       const v = checked(evaluate(node.value, c, rt));
@@ -196,7 +224,7 @@ function evaluate(node: Node, c: Context, rt: Runtime): Value {
       if (node.op === "||") return truthy(a) || truthy(evaluate(node.right, c, rt));
       const b = checked(evaluate(node.right, c, rt));
       if (node.op === "==" || node.op === "!=") { const equal = equalValues(a, b, rt); return node.op === "==" ? equal : !equal; }
-      if (["+", "-", "*", "/", "%"].includes(node.op)) return arithmetic(node.op, a, b, rt);
+      if (["+", "-", "*", "/", "%"].includes(node.op)) return rt.made(arithmetic(node.op, a, b, rt));
       const order = compareValues(a, b);
       return order !== null && (node.op === ">" ? order > 0 : node.op === ">=" ? order >= 0 : node.op === "<" ? order < 0 : order <= 0);
     }
@@ -248,12 +276,12 @@ function reads(node: Node, out: Reads = { links: false, tags: false }): Reads {
 function failure(error: unknown, phase: "parse" | "evaluate"): FormulaError { return error instanceof FormulaError ? error : new FormulaError(error instanceof Error ? error.message : String(error), phase); }
 
 /** Strict compiler for editors/filter validation. Parse errors throw; evaluation errors are values. */
-export function expression(source: string): Expression {
+export function expression(source: string, limits?: Partial<Limits>): Expression {
   let node: Node;
   try { node = new Parser(tokenize(source), source.length).parse(); }
   catch (error) { throw failure(error, "parse"); }
   const read: Expression = context => {
-    try { return checked(evaluate(node, context, runtime(context.now ? () => context.now!() : Date.now))); }
+    try { return checked(evaluate(node, context, runtime(context.now ? () => context.now!() : Date.now, limits))); }
     catch (error) { return failure(error, "evaluate"); }
   };
   const keys = Object.freeze([...dependencies(node)]);

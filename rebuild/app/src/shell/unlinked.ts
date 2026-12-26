@@ -11,10 +11,13 @@
 import { splitFrontmatter } from "../editor/frontmatter";
 import type { NoteRef } from "../editor/host";
 import { kept } from "../memo";
+import { markdownLinks } from "./linksTags";
+import { spansWork } from "./noteSpans";
 
 export interface UnlinkedMention {
   /** The note mentioned. */
   path: string;
+  /** The note's name, or the alias of it that was found. */
   name: string;
   /** 1-based line, and the mention's columns in it. */
   line: number;
@@ -40,7 +43,7 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 /** What to skip on a line, each with a cheap test for whether the line can have it at all. */
 const SKIP: [RegExp, (line: string) => boolean][] = [
   [/!?\[\[[^\]\n]*\]\]/g, (l) => l.includes("[[")], // [[wikilinks]] and embeds
-  [/!?\[[^\]\n]*\]\([^)\n]*\)/g, (l) => l.includes("](")], // [markdown](links)
+  [/!?\[[^\]\n]*\]\([^)\n]*\)/g, (l) => l.includes("](")], // what looks like a [markdown](link); markdownLinks reads those with parentheses whole
   [/`[^`\n]*`/g, (l) => l.includes("`")], // inline code
   [/(?:https?:\/\/|mailto:|www\.)[^\s)>\]]+/gi, (l) => l.includes(":") || l.includes("www.")], // bare addresses
   [/(?<=^|\s)#[\p{L}\p{N}_/-]+/gu, (l) => l.includes("#")], // #tags
@@ -74,7 +77,8 @@ function indexNames(notes: NoteRef[], selfPath: string | null): Map<string, Name
 
 /**
  * Find mentions, pausing every `slice` lines so a caller can spread a long
- * note over several short tasks. Mentions are pushed to `out`.
+ * note over several short tasks. Mentions are pushed to `out`; those in what no line shows by itself (a fence in
+ * a list, a link over two lines) are taken out again at the end.
  */
 export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string | null, out: UnlinkedMention[], slice = 250): Generator<void> {
   const names = indexNames(notes, selfPath);
@@ -100,7 +104,7 @@ export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string |
     let taken: [number, number][] | null = null;
     const isTaken = (from: number, to: number) => {
       if (!taken) {
-        taken = [];
+        taken = line.includes("](") ? markdownLinks(line).map(({ from, to }) => [from, to]) : [];
         for (const [re, can] of SKIP) if (can(line)) for (const m of line.matchAll(re)) taken.push([m.index, m.index + m[0].length]);
       }
       return taken.some(([a, b]) => from < b && to > a);
@@ -141,4 +145,14 @@ export function* scanUnlinked(text: string, notes: NoteRef[], selfPath: string |
       }
     }
   }
+  if (!out.length) return;
+  const { taken } = yield* spansWork(text);
+  const prose: UnlinkedMention[] = [];
+  let n = 1, start = 0;
+  for (const m of out) {
+    for (; n < m.line; n++) start += lines[n - 1].length + 1;
+    if (!taken(start + m.from, start + m.to)) prose.push(m);
+  }
+  out.length = 0;
+  for (const m of prose) out.push(m);
 }
