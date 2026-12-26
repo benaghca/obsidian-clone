@@ -107,10 +107,29 @@ const KEY_LINE = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#\-?:,[\]{}&*!|>'"%@`][
 const ITEM_LINE = /^([ \t]*)-(?:[ \t]+(.*?))?[ \t]*$/;
 /** A number every YAML reader reads the same way and a number field writes back as written. */
 const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+/** Zeros an exponent may add to a number written out. */
+const MAX_EXPONENT = 20;
 /** Anything else YAML may read as a number (`012`, `1e3`, `.5`, `0x1F`, `+1`, `1_000`, `.inf`, `1:30`): read-only. */
 const NUMBERISH = /^[-+]?(?:(?:\.\d+|\d[\d_]*(?:\.[\d_]*)?)(?:e[-+]?\d+)?|0[xob][\da-f_]+|\.(?:inf|nan)|\d[\d_]*(?::[0-5]?\d)+(?:\.[\d_]*)?)$/i;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
+
+/**
+ * A number as a number field takes it (`1e5`, `.5`, `007`), as one every YAML reader reads the same way: `100000`, `0.5`,
+ * `7`. Null for one that has no such form (`1e300`). Obsidian writes them this way too. Every digit is kept: through a
+ * JavaScript number `9007199254740993e0` would lose its last one, and `1e-400` would be 0 (S1208 TI review r2).
+ */
+export function numberText(typed: string): string | null {
+  const text = typed.trim();
+  if (!text || NUMBER.test(text)) return text;
+  const [, sign, whole = "", part = "", exp = "0"] = /^([-+]?)(\d*)(?:\.(\d*))?(?:e([-+]?\d+))?$/i.exec(text) ?? [];
+  if (!(whole + part) || Math.abs(Number(exp)) > MAX_EXPONENT) return null;
+  const digits = whole + part, point = whole.length + Number(exp);
+  const before = digits.slice(0, Math.max(point, 0)).padEnd(point, "0").replace(/^0+(?=\d)/, "") || "0";
+  const after = (point < 0 ? "0".repeat(-point) + digits : digits.slice(point)).replace(/0+$/, "");
+  const n = before + (after && `.${after}`);
+  return sign === "-" && n !== "0" ? `-${n}` : n;
+}
 
 type Scalar = { kind: "string" | "number" | "bool" | "null" | "date" | "datetime"; text: string };
 
@@ -433,6 +452,8 @@ function edited(items: string[], from: number[]): string[] {
 }
 /** `items` without item `i`. The others are remembered as the same items, not only the same text: `[1, "1"]` shows two alike. */
 export const withoutItem = (items: readonly string[], i: number) => edited(items.toSpliced(i, 1), items.map((_, k) => k).toSpliced(i, 1));
+/** `items` with item `i` written anew, as text. The others are remembered as the same items. */
+export const withItemAt = (items: readonly string[], i: number, text: string) => edited(items.with(i, text), items.map((_, k) => (k === i ? -1 : k)));
 /** `items` with a new item, text, at the end. */
 export const withItem = (items: readonly string[], text: string) => edited([...items, text], [...items.map((_, k) => k), -1]);
 
@@ -497,6 +518,50 @@ export function renameKey(fm: Frontmatter, p: Property, key: string): Change {
 export function removeProperty(fm: Frontmatter, p: Property): Change {
   const next = p.line + p.count;
   return { from: fm.starts[p.line], to: next < fm.lines.length ? fm.starts[next] : fm.closeFrom, insert: "" };
+}
+
+/** How many blank lines follow line `end` (excluded) in `lines`. */
+function blanksAt(lines: readonly string[], end: number): number {
+  let n = 0;
+  while (end + n < lines.length && !lines[end + n].trim()) n++;
+  return n;
+}
+/** Whether the blank lines after a property are part of its value: a block of text with `|+` or `>+` keeps them. */
+const keepsBlanks = (lines: readonly string[], p: Property) => lines.slice(p.line, p.line + p.count).some((l) => /(^|[\s:-])[|>]\d?\+\d?\s*(#.*)?$/.test(l));
+/** The names a property's YAML gives a value (`&name`) and takes one from (`*name`). Text that only looks like one counts too. */
+function anchorsOf(lines: readonly string[], p: Property) {
+  const all = [...lines.slice(p.line, p.line + p.count).join("\n").matchAll(/(?:^|[\s,[{:-])([&*])([^\s,[\]{}]+)/g)];
+  const names = (mark: string) => new Set(all.filter((m) => m[1] === mark).map((m) => m[2]));
+  return { given: names("&"), used: names("*") };
+}
+
+/**
+ * Move a property to just before `before` (null: after the last one), as dragging its row does. Only its own lines move:
+ * blank lines and comments between properties stay where they are. Null when it is there already. A text when the move
+ * would change what the YAML says, and why: `*name` reads the `&name` above it, and a `|+` text ends with its blank lines.
+ */
+export function moveProperty(fm: Frontmatter, p: Property, before: Property | null): Change | string | null {
+  const props = fm.props ?? [], { lines } = fm, at = props.indexOf(p), last = props[props.length - 1];
+  if (at < 0 || before === p || before === (props[at + 1] ?? null)) return null;
+  const endOf = (q: Property) => q.line + q.count + (keepsBlanks(lines, q) ? blanksAt(lines, q.line + q.count) : 0);
+  const own = lines.slice(p.line, endOf(p));
+  const to = before ? before.line : endOf(last), up = to <= p.line;
+  const mine = anchorsOf(lines, p);
+  for (const q of props) {
+    if (q === p || (up ? q.line < to || q.line > p.line : q.line < p.line || q.line >= to)) continue;
+    const its = anchorsOf(lines, q);
+    if ([...mine.given].some((n) => its.used.has(n) || its.given.has(n)) || [...mine.used].some((n) => its.given.has(n)))
+      return `“${p.key}” and “${q.key}” share a YAML anchor, so their order can't change.`;
+  }
+  const [first, end] = up ? [to, endOf(p)] : [p.line, to];
+  const moved = up ? [...own, ...lines.slice(to, p.line)] : [...lines.slice(endOf(p), to), ...own];
+  const after = [...lines.slice(0, first), ...moved, ...lines.slice(end)];
+  for (const q of props) {
+    if (!keepsBlanks(lines, q)) continue;
+    const now = readProperties(after)?.find((r) => r.key === q.key);
+    if (!now || blanksAt(after, now.line + now.count) !== blanksAt(lines, q.line + q.count)) return `“${q.key}” keeps the blank lines after its text, so this move would change it.`;
+  }
+  return { from: fm.starts[first], to: fm.starts[end - 1] + lines[end - 1].length, insert: moved.join("\n") };
 }
 
 /**

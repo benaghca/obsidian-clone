@@ -346,6 +346,64 @@ test("a rename follows Markdown links in angle brackets, with parentheses in the
   expect([markdownDest("<My note.md#A b>"), markdownDest("Plan\\(1\\).md")]).toEqual(["My note.md#A b", "Plan(1).md"]);
 });
 
+const vaultOf = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
+
+test("a rename follows links around pictures or brackets (S1208 TI)", () => {
+  const rewrite = (text: string) => rewriteLinks(text, "Home.md", "Plan.md", "Road map.md", vaultOf("Home.md", "Plan.md"), vaultOf("Home.md", "Road map.md"), { format: "shortest", wikilinks: true });
+  expect(rewrite("[![pic](a.png)](Plan.md) [see [1] here](Plan.md#A) [![[Plan]]](Plan.md)").text).toBe("[![pic](a.png)](Road%20map.md) [see [1] here](Road%20map.md#A) [![[Road map]]](Road%20map.md)");
+  // Not links: no opening bracket, and a wikilink followed by brackets.
+  expect(rewrite("a](Plan.md) [[x]](Plan.md)").count).toBe(0);
+});
+
+test("a rename leaves fenced code in lists alone, and ends the fence with them (S1208 TI)", () => {
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
+  const code = [
+    ["- item", "    ```", "    [[Old]]", "    ```"],
+    ["- ```", "  [[Old]]", "  ```"],
+    ["1. one", "   - two", "     ~~~js", "     [[Old]]", "", "     [[Old]]", "     ~~~"],
+    ["- [ ] task", "\t```", "\t[[Old]]", "\t```"],
+    ["```", "> [[Old]]", "- [[Old]]", "```"],
+  ];
+  for (const lines of code) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
+  // A fence nobody closed ends where its list item does.
+  expect(rewrite(["- ```", "  [[Old]]", "- [[Old]]"])).toEqual(["- ```", "  [[Old]]", "- [[New]]"]);
+  // Links in ordinary list items and quotes still follow.
+  expect(rewrite(["- [[Old]]", "    - [[Old]]", "> [[Old]]", "> - [[Old]]"])).toEqual(["- [[New]]", "    - [[New]]", "> [[New]]", "> - [[New]]"]);
+});
+
+test("links to files that did not move keep opening them (S1208 TI)", () => {
+  const style = { format: "shortest" as const, wikilinks: true };
+  const run = (text: string, from: string, before: string[], old: string, now: string, format: "shortest" | "relative" = "shortest") => {
+    const files = { before: vaultOf(...before), after: vaultOf(...before.map((p) => (p === old ? now : p)).sort()), at: new Map(before.map((p) => [p, p === old ? now : p])) };
+    const moves = [{ moved: new Map([[old, { to: now, order: 0 }]]), before: files.before, after: files.after }];
+    const fromAfter = from === old ? now : from;
+    const r = rewriteLinks(text, from, moves, { ...style, format }, fromAfter, undefined, files);
+    return r;
+  };
+  // "Inbox/Draft" takes the name "Deep work": the links to Notes/Deep work say which one they mean.
+  const clash = run("[[Deep work]] [[Deep work|x]] [d](Deep%20work.md#A) [[Notes/Deep work]] [[Other]] [[Nowhere]] `[[Deep work]]`", "Daily.md",
+    ["Daily.md", "Inbox/Draft.md", "Notes/Deep work.md", "Other.md"], "Inbox/Draft.md", "Inbox/Deep work.md");
+  expect(clash).toEqual({ text: "[[Notes/Deep work]] [[Notes/Deep work|x]] [d](Notes/Deep%20work.md#A) [[Notes/Deep work]] [[Other]] [[Nowhere]] `[[Deep work]]`", count: 3 });
+  // A note that changes folder: its own relative links, notes and pictures.
+  const vault = ["Work/Plan.md", "Notes/Compost.md", "Attachments/pic.png", "Work/Q4/Budget.md"];
+  const own = "[r](../Notes/Compost.md) ![p](../Attachments/pic.png) [[Compost]] [[Q4/Budget]] [w](https://a.b/../c)";
+  expect(run(own, "Work/Plan.md", vault, "Work/Plan.md", "Work/Q4/Plan.md").text).toBe("[r](Compost.md) ![p](pic.png) [[Compost]] [[Q4/Budget]] [w](https://a.b/../c)");
+  expect(run(own, "Work/Plan.md", vault, "Work/Plan.md", "Work/Q4/Plan.md", "relative").text).toBe("[r](../../Notes/Compost.md) ![p](../../Attachments/pic.png) [[Compost]] [[Q4/Budget]] [w](https://a.b/../c)");
+  // Same depth: "../" still opens the same files, so nothing is written.
+  expect(run(own, "Work/Plan.md", vault, "Work/Plan.md", "Archive/Plan.md").count).toBe(0);
+  // Of two notes with a name at one depth, the first in the vault's order opens (review r1): "Z/Plan" moves ahead of "M/Plan".
+  expect(run("[[Plan]] [p](Plan.md#A) [[Plan#A|x]]", "Home.md", ["Home.md", "M/Plan.md", "Z/Plan.md"], "Z/Plan.md", "A/Plan.md").text).toBe("[[M/Plan]] [p](M/Plan.md#A) [[M/Plan#A|x]]");
+  // And with part of a path, which only the first file that ends in it answers.
+  expect(run("[[Sub/Plan]]", "Home.md", ["Home.md", "M/Sub/Plan.md", "Z/Sub/Plan.md"], "Z/Sub/Plan.md", "A/Sub/Plan.md").text).toBe("[[M/Sub/Plan]]");
+  // A link is written another way when the usual one opens another note (review r1): "Topic" would open the one in the vault folder.
+  const topics = ["Sub/Deep/Plan.md", "Sub/Topic.md", "Topic.md"];
+  const up = (format: "shortest" | "relative") => run("[[../Topic]] [[../Topic#A|t]] [t](../Topic.md) [t](../Topic.md#A%20b) [t](<../Topic.md#A>)", "Sub/Deep/Plan.md", topics, "Sub/Deep/Plan.md", "Sub/Plan.md", format).text;
+  expect(up("relative")).toBe("[[./Topic]] [[./Topic#A|t]] [t](./Topic.md) [t](./Topic.md#A%20b) [t](<./Topic.md#A>)");
+  expect(up("shortest")).toBe("[[Sub/Topic]] [[Sub/Topic#A|t]] [t](Sub/Topic.md) [t](Sub/Topic.md#A%20b) [t](<Sub/Topic.md#A>)");
+  // The same for a link to the file that moved.
+  expect(run("[[Old]]", "Sub/Plan.md", ["Sub/Old.md", "Sub/Plan.md", "Topic.md"], "Sub/Old.md", "Sub/Topic.md", "relative").text).toBe("[[./Topic]]");
+});
+
 test("a rename follows links and embeds in a table, whose pipe is written \\| (S1208 TH)", () => {
   const files = (...paths: string[]) => paths.map((path) => ({ path, name: path.replace(/^.*\//, "").replace(/\.md$/, "") }));
   const text = "| a | b |\n| --- | --- |\n| [[Old\\|the old]] | [[Old#Part\\|part]] ![[Old\\|x]] |\n| ![[pic.png\\|40]] | [[Older\\|no]] [[Old]] |";

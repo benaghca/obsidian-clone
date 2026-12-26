@@ -4,6 +4,7 @@
 // ("Automatically update internal links"). Free of the DOM.
 
 import { fileName, isNoteFile, parentDir } from "../paths";
+import { fromYaml, toYaml, yamlTexts } from "./yamlText";
 
 export interface NoteLike {
   name: string;
@@ -43,6 +44,9 @@ function linkPath(target: string, from: string | null, notes: NoteLike[], format
 /** A link `rewriteLinks` writes: its target as written (a Markdown one encoded, with any #fragment) and the path it is for. */
 export interface WrittenLink {
   wiki: boolean;
+  embed: boolean;
+  /** The note's YAML can't hold it where the link is, so it is not written. */
+  unwritable?: true;
   target: string;
   to: string;
 }
@@ -255,14 +259,64 @@ export function linkTargets(files: readonly { path: string; is_dir: boolean }[],
 /** In a table the "|" is written "\|" (`[[Note\|alias]]`, `![[pic.png\|300]]`): its backslash is no part of the target (S1208 TH). */
 const WIKILINK = /(!?)\[\[([^\]|#\n]*?)(#[^\]|\n]*?)?(\\?\|[^\]\n]*)?\]\]/g;
 /**
- * A Markdown link: "!", its text, then its destination, in `<angle brackets>` (group 3, spaces allowed) or not
- * (group 4, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them (index/parse.rs).
+ * A Markdown link from the end of its text: "](", then its destination, in `<angle brackets>` (group 1, spaces allowed) or
+ * not (group 2, where "Report (1).md" keeps its own parentheses). A "title" may follow. As the index reads them
+ * (index/parse.rs): the text before it may hold brackets, such as a picture that is itself a link.
  */
-const MDLINK = /(!?)\[([^\]\n]*)\]\((?:<([^<>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/g;
+const MDLINK = /\]\((?:<([^<>\n]*)>|((?:\\.|\((?:\\.|[^\\()\s])*\)|[^\\()\s])+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\s*\)/g;
 /** A path as written inside `<angle brackets>`: only what would end them, or read as an escape, is encoded. */
 const angleDest = (path: string) => path.replace(/%(?=[0-9a-f]{2})/gi, "%25").replace(/</g, "%3C").replace(/>/g, "%3E");
-/** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent. */
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+/** What the "]" at `close` ends the text of: a Markdown link, or an embed ("!["). Null: its "[" is not there, or is a wikilink's. */
+function linkText(line: string, close: number): "link" | "embed" | null {
+  for (let i = close - 1, depth = 0; i >= 0; i--) {
+    if (line[i] === "]") depth++;
+    else if (line[i] === "[" && depth-- === 0) return line[i - 1] === "[" || (line[i + 1] === "[" && line[i + 2] !== "!") ? null : line[i - 1] === "!" ? "embed" : "link";
+  }
+  return null;
+}
+/** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the list item it is in. */
+const FENCE = /^(`{3,}|~{3,})(.*)$/;
+const LIST_MARK = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
+
+/** The columns of white space `text` starts with (a tab goes to the next multiple of four), and the text after it. */
+function indentOf(text: string, column = 0): { indent: number; rest: string } {
+  let i = 0;
+  for (; text[i] === " " || text[i] === "\t"; i++) column += text[i] === "\t" ? 4 - (column % 4) : 1;
+  return { indent: column, rest: text.slice(i) };
+}
+
+/**
+ * Tells, line by line, which lines of a note are fenced code (the fences included). A fence in a list item
+ * is indented with it, and ends with it. A quote is read as text (round TH's area).
+ */
+function fenceReader(): (line: string) => boolean {
+  let fence: { marker: string; len: number; indent: number } | null = null;
+  const items: number[] = []; // where the text of each open list item starts
+  return (line) => {
+    let { indent, rest } = indentOf(line);
+    if (fence) {
+      if (!rest || indent >= fence.indent) {
+        const f = FENCE.exec(rest);
+        if (f && indent - fence.indent <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) fence = null;
+        return true;
+      }
+      fence = null; // its list item ended
+    }
+    if (!rest) return false;
+    while (items.length && indent < items[items.length - 1]) items.pop();
+    const within = () => indent - (items[items.length - 1] ?? 0) <= 3;
+    for (let m; within() && (m = LIST_MARK.exec(rest)); ) {
+      const after = indentOf(rest.slice(m[0].length), indent + m[0].length);
+      const start = indent + m[0].length + 1;
+      items.push(!after.rest || after.indent - start > 3 ? start : after.indent);
+      ({ indent, rest } = after);
+    }
+    const f = within() ? FENCE.exec(rest) : null;
+    if (!f || (f[1][0] === "`" && f[2].includes("`"))) return false;
+    fence = { marker: f[1][0], len: f[1].length, indent: items[items.length - 1] ?? 0 };
+    return true;
+  };
+}
 
 /**
  * Blank CommonMark inline code on one line (a backtick run closed by a later
@@ -315,6 +369,29 @@ export interface LinkMoves {
 }
 
 /**
+ * The vault's files before and after a move, each list in the vault's own order: of two notes a link could open, the first
+ * wins. `at` says where each file of `before` is now. With it a rewrite also keeps the links to files that did not move on
+ * those files, as Obsidian does (S1208 TI): a note that takes another note's name would take its `[[links]]`, and a note
+ * that changes folder would lose what its own `../` links open. Every link written is one that opens its file in `after`.
+ */
+export interface KeptFiles {
+  before: NoteLike[];
+  after: NoteLike[];
+  at: ReadonlyMap<string, string>;
+}
+
+const noteLists = new WeakMap<NoteLike[], NoteLike[]>();
+/** The notes among `files`, the same array for the same `files`. */
+function notesIn(files: NoteLike[]): NoteLike[] {
+  let notes = noteLists.get(files);
+  if (!notes) noteLists.set(files, (notes = files.filter((n) => isNoteFile(n.path))));
+  return notes;
+}
+/** The file a link opens: a note if there is one, else any file (Workspace.resolve). An embed shows any file (editorHost.ts). */
+export const opens = (target: string, from: string, files: NoteLike[], embed: boolean) =>
+  (embed ? null : resolveLink(target, from, notesIn(files))) ?? resolveLink(target, from, files);
+
+/**
  * Rewrite the links in `text` (the note at `from`) that point at `oldPath`
  * so they point at `newPath`, keeping each link's heading and display text.
  * `before` and `after` are the vault's notes before and after the move.
@@ -323,13 +400,17 @@ export interface LinkMoves {
  * info string) and inline code of any backtick length are left alone.
  * A trailing CR is dropped before the fence pattern, as in `tagsInText`:
  * `.` does not match CR, so a CRLF fence line would otherwise not match.
+ * A link in the note's properties is read and written as its YAML has it.
  *
  * The second form takes every move at once (a folder move): one pass over
  * the text. It writes what one pass per move, in `order`, would have written:
  * a link takes the earliest move it resolves to (in that move's group), and
  * the rewritten link is then offered to the later moves, which may move it
  * again. Each of those steps counts as a changed link, as each pass did.
- * `fromAfter` is where `from` is after the move.
+ * `fromAfter` is where `from` is after the move. With `keep`, a link only
+ * takes the move of the file it opens, a link that no move takes is rewritten
+ * too when it would open another file, or none, now, and one a move takes is
+ * written another way when that one would.
  */
 export function rewriteLinks(
   text: string,
@@ -342,15 +423,15 @@ export function rewriteLinks(
   /** Where the linking note is after the move (it may have moved with a folder). */
   fromAfter?: string,
 ): { text: string; count: number };
-export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string, written?: (link: WrittenLink) => void): { text: string; count: number };
+export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string, written?: (link: WrittenLink) => void, keep?: KeptFiles): { text: string; count: number };
 export function rewriteLinks(
   text: string,
   from: string,
-  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?] | [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?]
+  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?] | [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?]
 ): { text: string; count: number } {
   let groups: readonly LinkMoves[], style: LinkStyle, fromAfter: string;
-  let written: ((link: WrittenLink) => void) | undefined;
-  if (typeof args[0] !== "string") [groups, style, fromAfter, written] = args as [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?];
+  let written: ((link: WrittenLink) => void) | undefined, keep: KeptFiles | undefined;
+  if (typeof args[0] !== "string") [groups, style, fromAfter, written, keep] = args as [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?];
   else {
     const [oldPath, newPath, before, after, linkStyle, to] = args as [string, string, NoteLike[], NoteLike[], LinkStyle, string?];
     groups = [{ moved: new Map([[oldPath, { to: newPath, order: 0 }]]), before, after }];
@@ -358,31 +439,40 @@ export function rewriteLinks(
     fromAfter = to ?? (from === oldPath ? newPath : from);
   }
   const indexed = groups.map((g) => ({ ...g, index: indexNotes(g.before) }));
-  /** The first move after `after` (in order) that `target` resolves to: the new link path, or null. */
-  const next = (target: string, after: number): { path: string; order: number; to: string } | null => {
+  /** The first move after `after` (in order) that `target` resolves to, of the file now at `only` if given: the new link path, or null. */
+  const next = (target: string, after: number, only?: string | null): { path: string; order: number; to: string } | null => {
     let best: { to: string; order: number; after: NoteLike[] } | null = null;
     for (const g of indexed) {
       const hit = resolveIndexed(g.index, target, from);
       const m = hit === null ? undefined : g.moved.get(hit);
-      if (m && m.order > after && (!best || m.order < best.order)) best = { ...m, after: g.after };
+      if (m && m.order > after && (only === undefined || m.to === only) && (!best || m.order < best.order)) best = { ...m, after: g.after };
     }
     return best && { path: linkPath(best.to, fromAfter, best.after, style.format), order: best.order, to: best.to };
   };
+  /** Where the file that the link `was` opened before the move is now. Undefined without `keep`, null when it opened none. */
+  const fileOf = (was: string, embed: boolean) => keep && (keep.at.get(opens(was, from, keep.before, embed) ?? "") ?? null);
+  /**
+   * `to` is the file a link must open now. With a path for it when `now`, what the moves made of the link, opens another:
+   * in the style asked for if that one opens it, else its whole path, or from the note's own folder.
+   */
+  const settle = (to: string | null | undefined, now: string, embed: boolean, spell: (path: string) => string): { to: string; path?: string } | null => {
+    if (!keep || !to) return null;
+    const { after } = keep;
+    const lands = (target: string) => opens(target, fromAfter, after, embed) === to;
+    if (lands(now)) return { to };
+    const near = relativePath(parentDir(fromAfter), to);
+    const own = near.startsWith("../") ? near : `./${near}`;
+    const paths = [linkPath(to, fromAfter, isNoteFile(to) ? notesIn(after) : after, style.format), ...(style.format === "relative" ? [own, to] : [to, own])];
+    return { to, path: paths.find((path) => lands(spell(path))) ?? paths[0] };
+  };
   let count = 0;
   const lines = text.split("\n");
-  let fence: { marker: string; len: number } | null = null;
+  const fenced = fenceReader();
+  const yaml = yamlTexts(lines);
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.replace(/\r$/, "");
-    const f = FENCE.exec(line);
-    if (fence) {
-      if (f && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) fence = null;
-      continue;
-    }
-    if (f && !(f[1][0] === "`" && f[2].includes("`"))) {
-      fence = { marker: f[1][0], len: f[1].length };
-      continue;
-    }
+    if (fenced(line)) continue;
     if (!line.includes("[[") && !line.includes("](")) continue;
     // Skip inline code spans by blanking them while matching.
     const masked = maskInlineCode(line);
@@ -390,40 +480,66 @@ export function rewriteLinks(
     let last = 0;
     const edits: { at: number; end: number; text: string; steps: number }[] = [];
     for (const m of masked.matchAll(WIKILINK)) {
-      let target = line.slice(m.index! + m[1].length + 2, m.index! + m[1].length + 2 + m[2].length);
+      const start = m.index! + m[1].length + 2, end = start + m[2].length;
+      const kind = yaml(i, start);
+      let target = fromYaml(line.slice(start, end), kind);
+      const embed = m[1] === "!", file = fileOf(target, embed);
       let steps = 0;
       let dest = "";
       for (let order = -1; target.trim(); steps++) {
         if (steps && /[\]|#\n]/.test(target)) break; // the next pass would read a different link
-        const to = next(target, order);
+        const to = next(target, order, steps ? undefined : file);
         if (!to) break;
         target = stripMd(to.path);
         order = to.order;
         dest = to.to;
       }
-      if (!steps) continue;
-      written?.({ wiki: true, target, to: dest });
-      const rest = line.slice(m.index! + m[1].length + 2 + m[2].length, m.index! + m[0].length);
-      edits.push({ at: m.index!, end: m.index! + m[0].length, text: `${m[1]}[[${target}${rest}`, steps });
-    }
-    for (const m of masked.matchAll(MDLINK)) {
-      const angle = m[3] !== undefined;
-      const start = m.index! + m[1].length + m[2].length + (angle ? 4 : 3);
-      const end = start + (m[3] ?? m[4]).length;
-      let dest = line.slice(start, end);
-      let steps = 0;
-      let moved = "";
-      for (let order = -1; !/^[a-z][a-z0-9+.-]*:/i.test(dest); steps++) { // a URL is not a link
-        const hash = dest.indexOf("#");
-        const to = next(hash < 0 ? dest : dest.slice(0, hash), order);
-        if (!to) break;
-        dest = (angle ? angleDest(to.path) : encodeDest(to.path, /\\[()]/.test(dest))) + (hash < 0 ? "" : dest.slice(hash));
-        order = to.order;
-        moved = to.to;
+      const settled = settle(file, target, embed, stripMd);
+      if (settled) dest = settled.to;
+      if (settled?.path !== undefined) {
+        target = stripMd(settled.path);
+        steps ||= 1;
       }
       if (!steps) continue;
-      written?.({ wiki: false, target: dest, to: moved });
-      edits.push({ at: m.index!, end: m.index! + m[0].length, text: line.slice(m.index!, start) + dest + line.slice(end, m.index! + m[0].length), steps });
+      const text = toYaml(target, kind, line.slice(start, end));
+      written?.({ wiki: true, embed, target, to: dest, ...(text === null && { unwritable: true }) });
+      if (text !== null) edits.push({ at: start, end, text, steps });
+    }
+    for (const m of masked.matchAll(MDLINK)) {
+      const link = linkText(masked, m.index!);
+      if (!link) continue;
+      const angle = m[1] !== undefined;
+      const start = m.index! + (angle ? 3 : 2);
+      const end = start + (m[1] ?? m[2]).length;
+      const kind = yaml(i, start);
+      let dest = fromYaml(line.slice(start, end), kind);
+      if (/^[a-z][a-z0-9+.-]*:/i.test(dest)) continue; // a URL is not a link
+      let steps = 0;
+      let moved = "";
+      const spell = (path: string) => (angle ? angleDest(path) : encodeDest(path, /\\[()]/.test(dest)));
+      const point = (path: string) => {
+        const hash = dest.indexOf("#");
+        dest = spell(path) + (hash < 0 ? "" : dest.slice(hash));
+      };
+      const bare = () => dest.split("#", 1)[0];
+      const embed = link === "embed", file = fileOf(bare(), embed);
+      for (let order = -1; ; steps++) {
+        const to = next(bare(), order, steps ? undefined : file);
+        if (!to) break;
+        point(to.path);
+        moved = to.to;
+        order = to.order;
+      }
+      const settled = settle(file, bare(), embed, spell);
+      if (settled) moved = settled.to;
+      if (settled?.path !== undefined) {
+        point(settled.path);
+        steps ||= 1;
+      }
+      if (!steps) continue;
+      const text = toYaml(dest, kind, line.slice(start, end));
+      written?.({ wiki: false, embed, target: dest, to: moved, ...(text === null && { unwritable: true }) });
+      if (text !== null) edits.push({ at: start, end, text, steps });
     }
     if (!edits.length) continue;
     edits.sort((a, b) => a.at - b.at);

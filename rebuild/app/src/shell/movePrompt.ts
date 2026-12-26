@@ -20,6 +20,7 @@ export function openMovePrompt(ws: Workspace, path: string | readonly string[]) 
     placeholder: "Type a folder",
     emptyText: "No folders found.",
     enter: "to move",
+    restoreFocusOnChoose: true,
     choose: (folder) => {
       void (async () => {
         for (const item of paths) {

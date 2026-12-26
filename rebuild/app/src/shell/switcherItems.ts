@@ -6,8 +6,10 @@ import { parentDir } from "../paths";
 import { fuzzyMatch, fuzzyRank, isStrongMatch } from "./fuzzy";
 
 export interface SwitcherItem {
-  /** null for the "create a note with this name" row. */
+  /** null for the "create a note with this name" row, and for a note only linked to so far (`missing`). */
   path: string | null;
+  /** Notes link to this name and no file has it: choosing it makes the note. */
+  missing?: boolean;
   name: string;
   indices: number[];
   /** Matched letters in the folder, when the query named it ("meetings launch", "Notes/Edges"). */
@@ -48,14 +50,35 @@ function pathMatches(q: string, notes: readonly NoteRef[], seen: ReadonlySet<str
   return out.sort((a, b) => b.score - a.score);
 }
 
+/** The words of a query, each in the folder or the name at the start of a word, in any order: "budget q4" for "Q4/Budget". */
+function wordMatches(q: string, notes: readonly NoteRef[], seen: ReadonlySet<string>): SwitcherItem[] {
+  const words = [...new Set(q.toLowerCase().split(/\s+/))];
+  if (words.length < 2) return [];
+  const starts = words.map((w) => new RegExp(`(?<![\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "iu"));
+  const out: SwitcherItem[] = [];
+  for (const note of notes) {
+    if (seen.has(note.path)) continue;
+    const folder = parentDir(note.path), indices = new Set<number>(), folderIndices = new Set<number>();
+    const all = starts.every((word) => {
+      const m = word.exec(note.name) ?? word.exec(folder);
+      const into = m?.input === note.name ? indices : folderIndices;
+      for (let i = 0; m && i < m[0].length; i++) into.add(m.index + i);
+      return !!m;
+    });
+    if (all && indices.size) out.push({ path: note.path, name: note.name, indices: [...indices].sort((a, b) => a - b), folderIndices: [...folderIndices].sort((a, b) => a - b) });
+  }
+  return out.sort((a, b) => a.name.length - b.name.length);
+}
+
 /**
  * Empty query: only recent notes, never the open note. Otherwise fuzzy
  * matches, best first: names, then aliases, then folder and name together,
- * then names that match only by scattered letters. Like Obsidian, a row
- * offering to create the note appears only when nothing matches well
+ * then the query's words in any order, then `missing` notes (linked to, not
+ * made yet), then names that match only by scattered letters. Like Obsidian,
+ * a row offering to create the note appears only when nothing matches well
  * (Shift+Enter creates anyway).
  */
-export function switcherItems(query: string, notes: NoteRef[], recent: string[], activePath: string | null, aliases: readonly { path: string; alias: string }[] = []): SwitcherItem[] {
+export function switcherItems(query: string, notes: NoteRef[], recent: string[], activePath: string | null, aliases: readonly { path: string; alias: string }[] = [], missing: readonly string[] = []): SwitcherItem[] {
   const q = query.trim();
   if (!q) {
     const byPath = new Map(notes.filter(n => n.path !== activePath).map(n => [n.path, n]));
@@ -86,6 +109,10 @@ export function switcherItems(query: string, notes: NoteRef[], recent: string[],
     named.push({ path: item.path, name: item.alias, indices, alias: true });
   }
   strong.push(...named, ...pathMatches(q, notes, seen).map((m) => { seen.add(m.item.path!); return m.item; }));
+  strong.push(...wordMatches(q, notes, seen).map((item) => { seen.add(item.path!); return item; }));
+  for (const { item, indices } of fuzzyRank(q, missing, (name) => name)) {
+    if (isStrongMatch(item, indices) || exact(item)) strong.push({ path: null, name: item, indices, missing: true });
+  }
   const first = strong.filter((i) => whole.has(i.path!)), rest = strong.filter((i) => !whole.has(i.path!));
   const out = [...first, ...called, ...rest, ...weak.filter((w) => !seen.has(w.path!))].slice(0, MAX_RESULTS);
   if (!strong.length && !called.length) out.push({ path: null, name: q, indices: [] });

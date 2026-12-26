@@ -160,6 +160,9 @@ test("asks for every moved note's link sources before rename and passes that lis
   const moving = movingWorkspace();
   moving.vault.notes = Array.from({ length: 25 }, (_, i) => ({ path: `A/Note${i}.md`, name: `Note${i}` }));
   moving.vault.notes.push({ path: "Outside.md", name: "Outside" });
+  // No moved note links to one that stays, so none is read for its own links (links/update.ts `moveReach`).
+  moving.vault.links = { outgoing: { "Outside.md": ["A/Note1.md"], "A/Note1.md": ["A/Note2.md"] }, markdown: {} } as unknown as typeof moving.vault.links;
+  Object.assign(moving, { editors: { ...moving.editors, doc: () => undefined } });
   const before = moving.vault.notes;
   let release!: (value: string[]) => void;
   const sources = ["Outside.md", "A/Note1.md"];

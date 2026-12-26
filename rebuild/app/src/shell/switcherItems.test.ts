@@ -83,3 +83,24 @@ test("an alias typed whole wins over every name that only contains it, its own n
   const two = [{ name: "Weekly team syncup", path: "a.md" }, { name: "Team sync", path: "b.md" }];
   expect(switcherItems("team sync", two, [], null, [{ path: "a.md", alias: "Team sync" }]).map((i) => i.path)).toEqual(["b.md", "a.md"]);
 });
+
+test("the query's words match in any order, in the name and its folder (S1208 TI)", () => {
+  const files = [{ name: "Budget", path: "Work/Q4/Budget.md" }, { name: "Orion plan", path: "Work/Orion plan.md" }, { name: "Planet Orionid", path: "Planet Orionid.md" }];
+  expect(switcherItems("budget q4", files, [], null)).toEqual([{ path: "Work/Q4/Budget.md", name: "Budget", indices: [0, 1, 2, 3, 4, 5], folderIndices: [5, 6] }]);
+  expect(switcherItems("plan orion", files, [], null).map((i) => i.path)).toEqual(["Planet Orionid.md", "Work/Orion plan.md"]);
+  // A word that is nowhere, or only inside another word: a new note's name.
+  expect(switcherItems("budget q5", files, [], null)).toEqual([{ path: null, name: "budget q5", indices: [] }]);
+  expect(switcherItems("lan orion", files, [], null).at(-1)).toEqual({ path: null, name: "lan orion", indices: [] });
+  expect(switcherItems("c++ (new", [{ name: "New c++ (draft)", path: "x.md" }], [], null)).toHaveLength(1);
+});
+
+test("a note that is only linked to is offered after the notes there are (S1208 TI)", () => {
+  const files = [{ name: "Ideas for someday", path: "Ideas for someday.md" }];
+  const missing = ["Someday idea", "Work/Future thing"];
+  expect(switcherItems("someday", files, [], null, [], missing)).toEqual([
+    { path: "Ideas for someday.md", name: "Ideas for someday", indices: [10, 11, 12, 13, 14, 15, 16] },
+    { path: null, name: "Someday idea", indices: [0, 1, 2, 3, 4, 5, 6], missing: true },
+  ]);
+  expect(switcherItems("future", files, [], null, [], missing).map((i) => i.name)).toEqual(["Work/Future thing"]);
+  expect(switcherItems("", files, [], null, [], missing)).toEqual([]);
+});
