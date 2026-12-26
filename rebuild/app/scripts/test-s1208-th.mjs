@@ -134,6 +134,68 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   check(now.doc.slice(now.from, now.to) === 'rice', `the cell menu's Select all selects the cell's text (${JSON.stringify(now.doc.slice(now.from, now.to))})`);
   await press('Escape');
 
+  // Menu Paste saves through the note even when the original cell editor has gone away.
+  for (const kind of ['files', 'image', 'empty', 'async']) {
+    await open(`TH/Attachment ${kind}.md`, TABLE, 400);
+    await double(await point('td', 'milk'));
+    await click(await point('td', 'milk'), 'right');
+    await sleep(100);
+    await run(async (kind) => {
+      const { setMockClipboardImage, setMockOutside } = await import('/src/mock/backend.ts');
+      const exec = document.execCommand.bind(document);
+      window.__restorePaste = () => {
+        setMockClipboardImage(null);
+        setMockOutside({});
+        delete document.execCommand;
+        delete navigator.clipboard.read;
+        delete window.__releaseImage;
+        delete window.__restorePaste;
+      };
+      if (kind === 'files') setMockOutside({
+        '/home/me/First.png': 'FIRST', '/home/me/Second.png': 'SECOND',
+      });
+      if (kind === 'empty') setMockClipboardImage(new TextEncoder().encode('image/png\nempty'));
+      if (kind === 'async') navigator.clipboard.read = () => new Promise(resolve => {
+        window.__releaseImage = () => resolve([{ types: ['image/png'], getType: async () => new Blob(['async']) }]);
+      });
+      document.execCommand = (command, ...args) => {
+        if (command !== 'paste') return exec(command, ...args);
+        if (kind === 'async') return false;
+        const data = new DataTransfer();
+        if (kind === 'files') data.setData('text/uri-list', '');
+        if (kind === 'image') data.items.add(new File(['image'], 'image.png', { type: 'image/png' }));
+        document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+        return true;
+      };
+    }, kind);
+    await choose('Paste');
+    if (kind === 'async') {
+      await click(await point('td', '9'));
+      await sleep(100);
+      await run(() => window.__releaseImage?.());
+    }
+    for (let n = 0; n < 60 && await doc() === TABLE; n++) await sleep(50);
+    await run(() => window.__restorePaste());
+    const pasted = await editor();
+    const names = [...pasted.doc.matchAll(/!\[\[([^\]]+)\]\]/g)].map(m => m[1]);
+    const embeds = kind === 'files' ? '![[First.png]]<br>![[Second.png]]' : `![[${names[0]}]]`;
+    check(pasted.doc === TABLE.replace('milk', embeds) && (kind === 'files' || /^Pasted image \d{14}(?: \d+)?\.png$/.test(names[0])),
+      `menu ${kind} paste replaces only milk (${JSON.stringify(pasted.doc)})`);
+    if (kind === 'async') check(pasted.cell === '9', 'the delayed image leaves the new cell focused');
+    const bytes = await run(async names => {
+      const { api } = await import('/src/api.ts');
+      const files = await api.listFiles();
+      return Promise.all(names.map(async name => {
+        const file = files.find(f => f.path.split('/').pop() === name);
+        return file && new TextDecoder().decode(await api.readFileBytes(file.path));
+      }));
+    }, names);
+    check(JSON.stringify(bytes) === JSON.stringify(kind === 'files' ? ['FIRST', 'SECOND'] : [kind]), `menu ${kind} paste saves the original bytes`);
+    await chord('z');
+    await sleep(200);
+    check(await doc() === TABLE, `one undo restores the table after menu ${kind} paste`);
+  }
+
   // A paste whose clipboard answers late, its cell left by then: "milk" was selected, and "9" is shorter.
   await run(() => {
     window.__warned = [];

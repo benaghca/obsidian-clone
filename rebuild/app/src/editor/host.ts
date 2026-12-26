@@ -52,8 +52,11 @@ export interface EditorHost {
    * The place is held from the call on, while `files` are read and saved (heldRange.ts).
    * True when the event is consumed.
    */
-  saveAttachments?(view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames?: boolean): Promise<boolean>;
+  saveAttachments?(view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames?: boolean, format?: EmbedInsertion): Promise<boolean>;
 }
+
+/** Format embeds for their destination, with the caret relative to the insertion. */
+export type EmbedInsertion = (text: string) => { insert: string; caret: number };
 
 /** Files to save: all there, or read one at a time as each is wanted. */
 export type Incoming = Iterable<File> | AsyncIterable<File>;

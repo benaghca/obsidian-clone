@@ -9,7 +9,7 @@ import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMo
 import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
-import { autoConvertHTML, clipboard } from "./clipboard";
+import { attachmentPaste, autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
@@ -138,6 +138,12 @@ function missingCell(line: string, col: number): { insert: string; caret: number
   return { insert: before + " |", caret: before.length };
 }
 
+function cellPaste(body: string, gap: ReturnType<typeof missingCell>) {
+  const text = cellSource(body);
+  if (!gap) return { insert: text, caret: text.length };
+  return { insert: gap.insert.slice(0, gap.caret) + text + gap.insert.slice(gap.caret), caret: gap.caret + text.length };
+}
+
 /** Each column's alignment, from the delimiter row ("| :--- | :-: | --: |"). */
 export function alignments(row: string): Align[] {
   return splitRow(row).map(({ from, to }) => {
@@ -198,10 +204,10 @@ const aimedPaste = EditorState.transactionFilter.of((tr) => {
   let body: string | null = null, n = 0;
   tr.changes.iterChanges((from, to, _f, _t, insert) => { n++; if (from === lacked.at && to === from) body = insert.toString(); });
   if (!lacks || body === null || n !== 1 || !tr.isUserEvent("input.paste")) return tr;
-  const text = cellSource(body);
+  const { insert, caret } = cellPaste(body, lacks);
   return {
-    changes: { from: lacked.at, insert: lacks.insert.slice(0, lacks.caret) + text + lacks.insert.slice(lacks.caret) },
-    selection: { anchor: lacked.at + lacks.caret + text.length },
+    changes: { from: lacked.at, insert },
+    selection: { anchor: lacked.at + caret },
     userEvent: "input.paste", scrollIntoView: true, annotations: isolateHistory.of("full"),
   };
 });
@@ -486,6 +492,15 @@ export class TableWidget extends BlockWidget {
           state: EditorState.create({ doc: text, selection, extensions: [
             EditorView.editorAttributes.of({ class: "cm-table-cell" }),
             EditorView.lineWrapping,
+            attachmentPaste.of(async (files, keepNames) => {
+              // The note mirrors the cell selection. Capture any missing columns now, too.
+              const { doc, selection } = view.state;
+              const lacked = lackedCell.get(doc);
+              const gap = lacked && selection.main.empty && selection.main.head === lacked.at
+                ? missingCell(view.state.sliceDoc(lacked.from, lacked.at), lacked.cell.col) : null;
+              const host = view.state.facet(editorHost);
+              return await host?.saveAttachments?.(view, files, null, keepNames, body => cellPaste(body, gap)) ?? false;
+            }),
             clipboard, pasteConfig.of(autoConvertHTML.of(state.facet(autoConvertHTML))),
             EditorState.transactionFilter.of((tr) => {
               if (!tr.docChanged || syncing) return tr;

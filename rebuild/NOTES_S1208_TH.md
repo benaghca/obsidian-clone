@@ -295,3 +295,11 @@ Through `gheavy`, `tsc --noEmit` passed, Vitest passed 2393/2393 and `npm run au
 Merged TE, TF and RY into TH. Kept main's test list and placed the TH browser script after SX. The pane imports retain both `keepHotkeys` and `isNoteFile`.
 
 The staged diff passed `git diff --cached --check`. In the temporary clone, `gheavy` could not open the shared build lock on the read-only filesystem. TypeScript, Vitest, the offline audit and the browser suite did not start. Loopback was untested.
+
+## int1 fix
+
+Menu Paste in an editable table cell now sends attachments through the registered note view. The note holds its mirrored selection before async clipboard reads and file writes. Moving to another cell leaves the original paste target in place. The cell formats the embeds together, escaping pipes, joining lines with `<br>` and supplying any missing columns in the same undo step. Text still goes through the inner editor.
+
+Added menu cases for URI-list files, a native image, an empty event and a delayed async image released after clicking another cell. They check file bytes, exact Markdown and one undo, plus focus after the delayed response.
+
+`git diff --check` passed. The shared lock at `/run/user/1000/heavy-build.lock` was read-only, so gheavy stopped before TypeScript started. No builds or tests ran.

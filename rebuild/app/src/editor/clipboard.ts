@@ -10,7 +10,7 @@ import { EditorSelection, Facet } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { clipboardFiles, isClipboardImage, splitClipboardImage, URI_LIST } from "./attachments";
 import { frontmatterField } from "./frontmatter";
-import { editorHost } from "./host";
+import { editorHost, type Incoming } from "./host";
 import { heldRanges } from "./heldRange";
 import { htmlToMarkdown } from "./htmlToMarkdown";
 import { notice } from "../shell/notice";
@@ -225,6 +225,15 @@ export async function copySelection(view: EditorView, cut: boolean) {
   if (cut && same()) view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
 }
 
+// A nested editor shares its note's attachment storage and selection, but handles text itself.
+type SavePaste = (files: Incoming | Promise<Incoming>, keepNames?: boolean) => Promise<boolean>;
+export const attachmentPaste = Facet.define<SavePaste, SavePaste | undefined>({ combine: values => values[0] });
+
+function savePaste(view: EditorView, files: Incoming | Promise<Incoming>, keepNames = false) {
+  const save = view.state.facet(attachmentPaste);
+  return save ? save(files, keepNames) : view.state.facet(editorHost)?.saveAttachments?.(view, files, null, keepNames);
+}
+
 /** Files copied in a file manager: WebKitGTK's paste event only says that there is a list of them. */
 async function pasteCopiedFiles(view: EditorView): Promise<void> {
   // Loaded here for the same reason as `api` below.
@@ -232,14 +241,7 @@ async function pasteCopiedFiles(view: EditorView): Promise<void> {
     console.warn("Grove could not read the copied files", err);
     return [];
   });
-  await view.state.facet(editorHost)?.saveAttachments?.(view, files, null, true);
-}
-
-/** Clipboard images the paste event didn't carry, saved as attachments. */
-async function pasteImages(view: EditorView): Promise<boolean> {
-  const files = await readAsyncClipboardImages();
-  if (!files.length) return false;
-  return (await view.state.facet(editorHost)?.saveAttachments?.(view, files)) ?? false;
+  await savePaste(view, files, true);
 }
 
 /** WebKitGTK's empty paste: no file and no text, so ask `read_clipboard_image`. */
@@ -251,29 +253,36 @@ async function pasteImageFallback(view: EditorView, data: DataTransfer | null): 
     const file = await readClipboardImageFile();
     return file ? [file] : [];
   })();
-  await view.state.facet(editorHost)?.saveAttachments?.(view, files);
-}
-
-async function pasteNativeImage(view: EditorView): Promise<boolean> {
-  const file = await readClipboardImageFile();
-  if (!file || view.state.readOnly) return false;
-  return (await view.state.facet(editorHost)?.saveAttachments?.(view, [file])) ?? false;
+  await savePaste(view, files);
 }
 
 export async function paste(view: EditorView, plain: boolean) {
   if (view.state.readOnly) return;
   view.focus();
   if (!plain && document.execCommand("paste")) return;
+  const files = pasteAsync(view, plain);
+  // Hold the note selection before the first clipboard await, even if the cell closes.
+  const save = !plain && view.state.facet(attachmentPaste);
+  if (save) { await save(files); return; }
+  const images = await files;
+  if (images.length && !view.state.readOnly) await savePaste(view, images);
+}
+
+/** Apply text locally, returning only files that need the note's attachment handler. */
+async function pasteAsync(view: EditorView, plain: boolean): Promise<File[]> {
   const same = untouched(view);
   try {
-    if (!plain && await pasteImages(view)) return;
+    if (!plain) {
+      const files = await readAsyncClipboardImages();
+      if (files.length && (view.state.facet(attachmentPaste) || view.state.facet(editorHost)?.saveAttachments)) return files;
+    }
     if (!plain && navigator.clipboard.read) {
       const items = await navigator.clipboard.read().catch(() => []);
       const item = items.find(item => item.types.includes("text/html"));
       if (item) {
         const html = await (await item.getType("text/html")).text();
         const text = item.types.includes("text/plain") ? await (await item.getType("text/plain")).text() : "";
-        if (!same() || insertRich(view, html, text)) return;
+        if (!same() || insertRich(view, html, text)) return [];
       }
     }
     let text = "";
@@ -281,18 +290,17 @@ export async function paste(view: EditorView, plain: boolean) {
       text = await navigator.clipboard.readText();
     } catch (err) {
       console.warn("Grove could not read the clipboard", err);
-      if (!plain) await pasteNativeImage(view);
-      return;
     }
-    if (!same()) return;
-    if (!text) {
-      if (!plain) await pasteNativeImage(view);
-      return;
+    if (!same() && !view.state.facet(attachmentPaste)) return [];
+    if (!plain && !text) {
+      const file = await readClipboardImageFile();
+      return file ? [file] : [];
     }
-    if (plain || !insertUrl(view, text)) insertText(view, text);
+    if (text && same() && (plain || !insertUrl(view, text))) insertText(view, text);
   } catch (err) {
     console.warn("Grove could not read the clipboard", err);
   }
+  return [];
 }
 
 // Protect YAML and code in both editing modes, including a selection that
@@ -365,7 +373,7 @@ export const clipboard = [
       // saved as Obsidian saves it (S1208 TE; it pasted nothing).
       if (files.length && (text || (html && !(files.every(isClipboardImage) && onlyImage(html))))) return false;
       if (files.length) {
-        void view.state.facet(editorHost)?.saveAttachments?.(view, files);
+        void savePaste(view, files);
         return true;
       }
       // No file and no text. An image type still tries the page clipboard first;
