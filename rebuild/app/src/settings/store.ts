@@ -125,7 +125,9 @@ export class SettingsStore {
    * path, including a path a chain passed through, stays where the snapshot put it.
    * A later adoption replays by this memory before refreshing it, and does not add a file
    * that memory does not already name. An identity the list no longer holds is kept, so the
-   * next replay does not rename every file on the path.
+   * next replay does not rename every file on the path. The rename is retired only when
+   * every identity kept here is accounted for: at the new path, or taken by a removal the
+   * snapshot contains. One that is back on the old path keeps the rename.
    */
   private movedAs = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
   /**
@@ -677,8 +679,12 @@ export class SettingsStore {
    * the file on a path the chain passed is not recorded as one the later move created, and a
    * further adoption still leaves it. The same holds for one rename of a path another file
    * shares. A bookmark the move created that this list does not hold stays remembered, so the
-   * next replay does not rename whatever file is on that path. A placement floor
-   * is per bookmark, creation time included, so another file with the same path keeps a move of its own.
+   * next replay does not rename whatever file is on that path. Retiring that rename checks
+   * every bookmark it remembers, not only the ones this reconstruction moved. One that is
+   * back on the old path keeps it, including after it had disappeared. It is retired when
+   * every remembered bookmark is at the new path, or a removal the snapshot contains took
+   * it. A placement floor is per bookmark, creation time included, so another file with the
+   * same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -781,6 +787,8 @@ export class SettingsStore {
    * an identical list are left as they are, and that rename still runs there. Remembered moves are
    * replayed by identity on the way through, and the memory is refreshed from that. A file that
    * reused a path is not added to it. An identity this list does not hold is not dropped from it.
+   * Containment of a rename uses that whole memory. A reconstruction that moved only some of
+   * the bookmarks does not retire it while another remembered bookmark is still unaccounted for.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp> } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -804,14 +812,17 @@ export class SettingsStore {
       }
       memory = cursor;
     }
-    const landedOps = effectsContained(steps, snapshot);
+    // Refresh the memory before judging the snapshot, so containment sees every bookmark the
+    // move still remembers. The reconstruction's own `created` set is only who was here this time.
     const remembered = this.movedAs;
-    this.movedAs = new Map();
+    const identities = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
     for (const step of steps) {
       if (step.op.op !== "move") continue;
       const created = createdByMove(step.before, step.after, step.op);
-      this.movedAs.set(step.op, retainedMoveIdentities(remembered.get(step.op), created));
+      identities.set(step.op, retainedMoveIdentities(remembered.get(step.op), created));
     }
+    this.movedAs = identities;
+    const landedOps = effectsContained(steps, snapshot, identities);
     const contained = new Set<BookmarkOp>();
     for (const step of steps) {
       if (!step.covered || !landedOps.has(step.op)) continue;
@@ -837,7 +848,7 @@ export class SettingsStore {
         for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
       }
     }
-    return { contained, consumed: movesConsumedByCoveredRemoval(steps, landedOps, snapshot) };
+    return { contained, consumed: movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities) };
   }
 
   /**
@@ -847,7 +858,9 @@ export class SettingsStore {
    * not contain stays. A dropped group's nested groups are remembered with it. A rename that a removal
    * in the snapshot already took is dropped too, when the bookmark it renamed is gone: the file now at
    * the old path is a different one, and replaying the rename would change it. The same bookmark still
-   * at that path keeps the rename.
+   * at that path keeps the rename, and so does one of several the rename remembers when this
+   * reconstruction moved only the others. The rename is dropped once every remembered bookmark
+   * is at the new path or was taken by a removal the snapshot contains.
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -1289,9 +1302,16 @@ function itemKeys(item: Record<string, unknown>): string[] {
  * afterwards is contained when that entry, followed through later moves, is what the snapshot holds.
  * `subsequent` is those later ops already shown to be in the snapshot, in replay order.
  */
-function bookmarkEffectContained(op: BookmarkOp, before: unknown[], after: unknown[], snapshot: unknown[], subsequent: readonly BookmarkOp[] = []): boolean {
+function bookmarkEffectContained(
+  op: BookmarkOp,
+  before: unknown[],
+  after: unknown[],
+  snapshot: unknown[],
+  subsequent: readonly BookmarkOp[] = [],
+  remembered?: readonly Record<string, unknown>[],
+): boolean {
   if (stableJson(before) === stableJson(after)) return false;
-  if (op.op === "move") return movedEffectContained(op, before, after, snapshot, subsequent);
+  if (op.op === "move") return movedEffectContained(op, before, after, snapshot, subsequent, remembered);
   if (op.op === "title") return titledEffectContained(op, snapshot, subsequent);
   if (op.op === "remove") return !plainBookmarkPresent(snapshot, op.path);
   if (op.op === "add" || op.op === "insert") return introducedEffectContained(op, snapshot, subsequent);
@@ -1389,16 +1409,35 @@ function identityInList(items: readonly unknown[], item: Record<string, unknown>
  * The renamed bookmarks are on disk under the new path. The old path may hold a different
  * bookmark: creation time tells them apart, and that reuse is not this move. The same bookmark
  * still on the old path means the move did not land. A later move or title rewrites the path
- * or the name. The bookmark is the one this move created, followed through those later moves.
+ * or the name. The set is every bookmark this move remembers, not only the ones this
+ * reconstruction placed at the new path. One of them still on the old path, or missing
+ * without a removal that took it, keeps the rename. All of them at the new path retires it.
  */
-function movedEffectContained(op: Extract<BookmarkOp, { op: "move" }>, before: unknown[], after: unknown[], snapshot: unknown[], subsequent: readonly BookmarkOp[] = []): boolean {
-  const created = createdByMove(before, after, op);
-  if (!created.length || created.some((item) => sameIdentityAt(snapshot, op.from, item))) return false;
+function movedEffectContained(
+  op: Extract<BookmarkOp, { op: "move" }>,
+  before: unknown[],
+  after: unknown[],
+  snapshot: unknown[],
+  subsequent: readonly BookmarkOp[] = [],
+  remembered?: readonly Record<string, unknown>[],
+): boolean {
+  const known = remembered ?? createdByMove(before, after, op);
+  return identitiesAccountedAtDestination(known, op, snapshot, subsequent);
+}
+
+/** Every remembered bookmark is at the move's destination, followed through later contained moves. */
+function identitiesAccountedAtDestination(
+  identities: readonly Record<string, unknown>[],
+  op: Extract<BookmarkOp, { op: "move" }>,
+  snapshot: unknown[],
+  subsequent: readonly BookmarkOp[],
+): boolean {
+  if (!identities.length || identities.some((item) => sameIdentityAt(snapshot, op.from, item))) return false;
   if (!subsequent.length) {
     const got = new Set(itemsWithPath(snapshot, op.to).map((item) => stableJson(item)));
-    return created.every((item) => got.has(stableJson(item)));
+    return identities.every((item) => got.has(stableJson(item)));
   }
-  return created.every((item) => {
+  return identities.every((item) => {
     const followed = followTreePath(item, subsequent);
     const path = typeof followed.path === "string" ? followed.path : "";
     return itemsWithPath(snapshot, path).some((candidate) => treeItemMatches(candidate, followed));
@@ -1406,25 +1445,30 @@ function movedEffectContained(op: Extract<BookmarkOp, { op: "move" }>, before: u
 }
 
 /**
- * Renames a covered removal already accounts for. The bookmark they moved was inside that
- * removal, and the snapshot does not have it. Replaying them would rename a different file
- * that now uses the old path. The same bookmark still on that path is not one of these:
- * the rename has not reached it, so it still has to replay. A rename the removal did not
- * take is not one of these either.
+ * Renames a covered removal already accounts for. The bookmarks they moved were inside that
+ * removal, or already sit at the new path, and the snapshot does not still have one waiting
+ * on the old path. Replaying them would rename a different file that now uses the old path.
+ * The set is every bookmark the move remembers, including one this reconstruction did not
+ * move. One of them still on the old path keeps the rename. A bookmark the removal did not
+ * take, and that is not already at the new path, keeps it too.
  */
 function movesConsumedByCoveredRemoval(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   landed: Set<BookmarkOp>,
   snapshot: unknown[],
+  remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
 ): Set<BookmarkOp> {
   const consumed = new Set<BookmarkOp>();
   for (let index = 0; index < steps.length; index++) {
     const step = steps[index];
     const op = step.op;
     if (op.op !== "move" || landed.has(op)) continue;
-    const created = createdByMove(step.before, step.after, op);
-    if (!created.length || created.some((item) => sameIdentityAt(snapshot, op.from, item))) continue;
-    const taken = created.every((item) => {
+    const known = remembered?.get(op) ?? createdByMove(step.before, step.after, op);
+    if (!known.length || known.some((item) => sameIdentityAt(snapshot, op.from, item))) continue;
+    const subsequent = laterContainedOps(steps, index, landed);
+    const taken = known.every((item) => {
+      // Already at the destination: this identity has landed, even if another was removed.
+      if (identitiesAccountedAtDestination([item], op, snapshot, subsequent)) return true;
       if (identityInList(snapshot, item)) return false;
       let tracked: Record<string, unknown> = { ...item };
       for (let later = index + 1; later < steps.length; later++) {
@@ -1441,6 +1485,13 @@ function movesConsumedByCoveredRemoval(
     if (taken) consumed.add(step.op);
   }
   return consumed;
+}
+
+/** Ops after `index` that the snapshot contains, in replay order. */
+function laterContainedOps(steps: readonly { op: BookmarkOp }[], index: number, landed: Set<BookmarkOp>): BookmarkOp[] {
+  const ops: BookmarkOp[] = [];
+  for (let later = index + 1; later < steps.length; later++) if (landed.has(steps[later].op)) ops.push(steps[later].op);
+  return ops;
 }
 
 /** True when `drop` removed `tracked`, the dropped entry itself or a descendant, nested groups included. */
@@ -1547,23 +1598,38 @@ function placedEffectContained(op: Extract<BookmarkOp, { op: "place" }>, snapsho
 /**
  * Ops the snapshot contains. A place is judged with every later contained op, so an insert, an add
  * or a title after it does not hide the place. An op that did not change the list the window held
- * is not one of them.
+ * is not one of them, except a remembered rename whose bookmarks are all already at the new path:
+ * this reconstruction had none of them left to move, and the rename is still done.
  */
 function effectsContained(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   snapshot: unknown[],
+  moveIdentities?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
 ): Set<BookmarkOp> {
   const changed = steps.filter((step) => stableJson(step.before) !== stableJson(step.after));
   const contained = new Set<BookmarkOp>();
   const later: BookmarkOp[] = [];
   for (let i = changed.length - 1; i >= 0; i--) {
     const step = changed[i];
+    const remembered = step.op.op === "move" ? moveIdentities?.get(step.op) : undefined;
     const landed = step.op.op === "place"
       ? placedEffectContained(step.op, snapshot, later)
-      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later);
+      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later, remembered);
     if (!landed) continue;
     contained.add(step.op);
     later.unshift(step.op);
+  }
+  // Judged after the ops that changed the list, last move first, so an earlier rename can follow
+  // a later one that also moved nothing this time. These moves are not added to `later`: they did
+  // not change the list a place or an insert is judged against.
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.op.op !== "move" || contained.has(step.op)) continue;
+    if (stableJson(step.before) !== stableJson(step.after)) continue;
+    const known = moveIdentities?.get(step.op);
+    if (!known?.length) continue;
+    const subsequent = laterContainedOps(steps, i, contained);
+    if (movedEffectContained(step.op, step.before, step.after, snapshot, subsequent, known)) contained.add(step.op);
   }
   return contained;
 }

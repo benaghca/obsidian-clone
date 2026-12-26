@@ -217,3 +217,7 @@ A placement keeps its floor when the path a later sibling was renamed away from 
 ## Reconciliation r13
 
 A second adoption of a chain that still replays reconstructs each move by the identities it already remembered, then refreshes that memory from the reconstruction. The file on a path the chain passed is not recorded as one the later move created, so a further adoption still leaves it. That holds for a nested chain and for a longer one at the root, and for one rename of a path another file shares. An identity the list being reconstructed does not hold is kept, so a snapshot that dropped the bookmark does not make the next replay rename whatever file is on that path. When the same bookmark comes back, the chain renames it and leaves the other file.
+
+## Reconciliation r14
+
+A rename shared by two bookmarks is retired only when every bookmark it remembers is accounted for. A reconstruction that moved only one of them no longer treats that as the whole rename: the other one, back on the old path after it had disappeared, is still renamed, including through a chain and inside a group. A different file on that path is left where it is. The rename is retired when every remembered bookmark is at the new path, even if this reconstruction had none of them left to move, and when a drop the snapshot contains took them. One that then comes back on the old path stays there.
