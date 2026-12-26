@@ -29,7 +29,7 @@ import { countsField } from "./editor/counts";
 import { gateEffects, gateOf } from "./editor/embeds";
 import { commitPropertyDraft } from "./editor/properties";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
-import { merge3, mergeTyped } from "./editor/merge3";
+import { merge3, mergeLate, mergeTyped } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
@@ -168,9 +168,13 @@ export class NoteEditors {
   /**
    * Disk text taken while an equal overlap may still be an independent insertion from another window.
    * The disk parent has moved, so the late message no longer matches it; `base` is the parent it was made from.
+   * `local` is the note before `merge3` applied that disk text. The late message is merged against it,
+   * so a remote-only insertion already in the editor is not inserted again.
    */
-  private pendingPeer = new Map<string, { base: string; diskText: string }>();
+  private pendingPeer = new Map<string, { base: string; diskText: string; local: string }>();
   private seen = new Set<string>();
+  /** Ambiguity copies still being written, by operation id. A failure leaves the id unseen so a redelivery can retry. */
+  private copyingPeer = new Set<string>();
   // absorb() serializes reads per path, so only one can be waiting for its message.
   private awaitingVersion = new Map<string, (text: string) => void>();
   /** Tell the other windows of a version; false when there are none. */
@@ -598,17 +602,26 @@ export class NoteEditors {
     if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
   }
 
-  /** The other window's text cannot be merged. Keep it beside the note instead of dropping it. */
+  /**
+   * The other window's text cannot be merged. Keep it beside the note instead of dropping it.
+   * The operation stays unseen, and the pending parent stays, until the copy exists: a failed
+   * copy must be retryable when the same message is delivered again. Matches the disk-conflict
+   * path, which does not adopt the outside text when `keepCopy` throws.
+   */
   private flagAmbiguousPeer(path: string, text: string, id: string) {
-    this.rememberSeen(id);
-    this.pendingPeer.delete(path);
+    if (this.copyingPeer.has(id)) return;
+    this.copyingPeer.add(id);
     void this.keepCopy(path, text).then((copy) => {
+      this.copyingPeer.delete(id);
+      this.rememberSeen(id);
+      this.pendingPeer.delete(path);
       this.events.copied?.(copy);
       this.tellSaveNotice(() => notice([
         `${fileName(path)} also changed in another window, and the two edits could not be combined.`,
         `Your text was kept. The other window's version is in ${fileName(copy)}.`,
       ], 12000));
     }).catch((err) => {
+      this.copyingPeer.delete(id);
       console.error(`Could not keep the other window's version of ${path}`, err);
     });
   }
@@ -620,13 +633,15 @@ export class NoteEditors {
     const origin = this.origin(path), sent = this.sent.get(path);
     const concurrent = sent && sent.at(-1)?.text === origin ? sent.find((v) => v.base === base) : undefined;
     const pending = this.pendingPeer.get(path);
-    // The watcher already took this save. Merge against the parent it was typed from, not the adopted disk text.
+    // The watcher already took this save. Merge against the note from before that merge, not the
+    // adopted text: remote-only insertions are already in it, and only an equal insertion is not.
     const late = !concurrent && origin !== base && pending?.base === base && pending.diskText === text;
     if (origin !== base && !concurrent && !late) return;
     const anchor = late && pending ? pending.base : base;
     const local = doc.toString();
     const before = concurrent?.peerFirst ?? (!concurrent || at < concurrent.at || at === concurrent.at && id < concurrent.id);
-    const changes = local === anchor ? ChangeSet.of(minimalChanges(anchor, text, () => this.places(path)), anchor.length)
+    const changes = late && pending ? mergeLate(pending.base, pending.local, local, text, before)
+      : local === anchor ? ChangeSet.of(minimalChanges(anchor, text, () => this.places(path)), anchor.length)
       : mergeTyped(anchor, local, text, before);
     if (!changes) {
       if (late) this.flagAmbiguousPeer(path, text, id);
@@ -930,13 +945,15 @@ export class NoteEditors {
     // A save landed meanwhile with a merge of its own: that merge already took this version.
     if (!doc || (known !== undefined && known !== base)) return;
     // Typing during the copy's write is in `doc` too: merge against the text as it is now.
-    const settled = merge3(base, doc.toString(), text);
+    const localBefore = doc.toString();
+    const settled = merge3(base, localBefore, text);
     // No conflict means the shared lines already read the same, which is also how two independent
-    // insertions of the same characters look. Remember the old parent so a late message can separate them.
-    // A real conflict still keeps a copy above; an outside edit with no peer message is unchanged.
+    // insertions of the same characters look. Remember the old parent and the note before this
+    // merge, so a late message can put back only the equal insertion. A real conflict still keeps
+    // a copy above; an outside edit with no peer message is unchanged.
     // The map is only there for that later message. Touching it must not fail the merge or skip the save.
     if (this.pendingPeer) {
-      if (this.tell && settled.overlaps && settled.conflicts === 0) this.pendingPeer.set(path, { base, diskText: text });
+      if (this.tell && settled.overlaps && settled.conflicts === 0) this.pendingPeer.set(path, { base, diskText: text, local: localBefore });
       else this.pendingPeer.delete(path);
     }
     this.nowOnDisk(path, text);

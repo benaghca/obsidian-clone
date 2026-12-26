@@ -190,13 +190,65 @@ test("a live bookmark batch cannot hide an earlier pending batch from the same w
     expect(c.store.bookmarks).toEqual([x, y]);
     await a.store.flush();
     const z = { ...x, path: "z.md" };
+    // A different writer can share X's timestamp when the clock does not move. Z is a later edit.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
     c.store.editBookmarks([{ op: "add", item: z }]);
+    clock.mockRestore();
     await c.store.flush();
     a.store.leaveWindows();
     c.store.leaveWindows();
     const restart = new SettingsStore();
     await restart.load();
     expect(restart.bookmarks).toEqual([x, y, z]);
+  } finally {
+    if (prior) vi.stubGlobal("BroadcastChannel", prior);
+  }
+});
+
+test("a bookmark save does not let a live batch hide an earlier one still on its way", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => void storage.set(key, value),
+  });
+  const channels: FakeChannel[] = [];
+  let queued: { from: FakeChannel; data: unknown }[] = [];
+  class FakeChannel {
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    constructor(readonly name: string) { channels.push(this); }
+    postMessage(data: unknown) { queued.push({ from: this, data }); }
+    close() { const at = channels.indexOf(this); if (at >= 0) channels.splice(at, 1); }
+  }
+  // `hold` keeps a message for a later deliver. Replies posted while delivering wait until this batch is done.
+  const deliver = (hold?: (data: unknown) => boolean) => {
+    const batch = queued.splice(0);
+    const later: typeof batch = [];
+    for (const item of batch) {
+      if (hold?.(item.data)) { later.push(item); continue; }
+      for (const channel of [...channels]) if (channel !== item.from && channel.name === item.from.name) channel.onmessage?.({ data: item.data });
+    }
+    queued = later.concat(queued);
+  };
+  const drain = () => { for (let i = 0; i < 5 && queued.length; i++) deliver(); };
+  const prior = globalThis.BroadcastChannel;
+  vi.stubGlobal("BroadcastChannel", FakeChannel);
+  try {
+    const a = start(), c = start();
+    drain();
+    await Promise.all([a.loaded, c.loaded]);
+    drain();
+    const x = { type: "file" as const, path: "x.md", ctime: 1 };
+    const y = { ...x, path: "y.md" };
+    a.store.editBookmarks([{ op: "add", item: x }]);
+    a.store.editBookmarks([{ op: "add", item: y }]);
+    deliver((data) => JSON.stringify(data).includes("x.md") && !JSON.stringify(data).includes("y.md"));
+    expect(c.store.bookmarks).toEqual([y]);
+    const z = { ...x, path: "z.md" };
+    c.store.editBookmarks([{ op: "add", item: z }]);
+    await c.store.flush();
+    deliver();
+    expect(c.store.bookmarks).toEqual(expect.arrayContaining([x, y, z]));
+    expect(c.store.bookmarks).toHaveLength(3);
   } finally {
     if (prior) vi.stubGlobal("BroadcastChannel", prior);
   }

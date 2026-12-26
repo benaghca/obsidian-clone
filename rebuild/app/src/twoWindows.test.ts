@@ -16,10 +16,16 @@ async function openWindow() {
   const api = { readNote: vi.fn(), writeNote: vi.fn(), createNote: vi.fn() };
   vi.doMock("./api", () => ({ isTauri: false, api }));
   const { NoteEditors: Editors } = await import("./noteEditors");
+  const { keepConflictCopy } = await import("./vaultWrite");
   const win = {
     /** A save of this window waits for it before the disk sees it. */
     slow: null as Promise<void> | null,
-    notes: new Editors({} as never, { shown() {}, loaded() {}, changed() {}, saved() {}, copied() {} }),
+    /** When set, an ambiguity copy uses this instead of writing a file. */
+    keep: null as ((path: string, text: string) => Promise<string>) | null,
+    notes: new Editors({} as never, {
+      shown() {}, loaded() {}, changed() {}, saved() {}, copied() {},
+      keepCopy: (path: string, text: string): Promise<string> => (win.keep ?? keepConflictCopy)(path, text),
+    }),
     text: () => win.notes.doc(PATH)!.toString(),
     type: (insert: string, at = win.text().length) => win.notes.change(PATH, { changes: { from: at, insert }, userEvent: "input.type" }),
     state: () => (win.notes as unknown as { states: Map<string, EditorState> }).states.get(PATH)!,
@@ -211,6 +217,66 @@ test("a peer message after the watcher times out keeps an independent insertion"
   expect([a.text(), b.text(), disk.get(PATH)]).toEqual([text, text, text]);
   expect(copies()).toEqual([]);
   expect([a.notes.hasUnsaved(), b.notes.hasUnsaved()]).toEqual([false, false]);
+});
+
+test("a late peer message does not repeat a remote-only insertion", async () => {
+  const base = "alpha\ngap\nomega";
+  disk.set(PATH, base);
+  const a = await openWindow(), b = await openWindow();
+  lag = 1500; // the watcher gives up at about 1005 ms; this message is still on its way
+  const gapAt = base.indexOf("gap");
+  a.notes.change(PATH, { changes: { from: gapAt, insert: "NEW\n" }, userEvent: "input.type" });
+  a.type("0");
+  a.leave();
+  b.type("0", base.length);
+  // Another line, faster than the 300 ms autosave, so no branch is shared before the watcher stops waiting.
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(200);
+    b.type("x", "alpha".length);
+  }
+  await vi.advanceTimersByTimeAsync(5000);
+  const text = "alphaxxxxxx\nNEW\ngap\nomega00";
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual([text, text, text]);
+  expect(text.split("NEW").length - 1).toBe(1);
+  expect(copies()).toEqual([]);
+  expect([a.notes.hasUnsaved(), b.notes.hasUnsaved()]).toEqual([false, false]);
+});
+
+test("a failed ambiguity copy stays retryable when the same peer message is delivered again", async () => {
+  const base = "a\nb";
+  disk.set(PATH, base);
+  const a = await openWindow(), b = await openWindow();
+  let version!: NoteVersion;
+  // Held here so the test can redeliver it after the copy fails. The disk watcher still runs.
+  a.notes.tell = (next) => { version = next; return true; };
+  // A joins the lines. B only replaces the first line, then keeps typing on a new one.
+  a.notes.change(PATH, { changes: { from: 0, to: 2, insert: "b" }, userEvent: "input.type" });
+  a.leave();
+  b.notes.change(PATH, { changes: { from: 0, to: 1, insert: "b" }, userEvent: "input.type" });
+  b.type("\n");
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(200);
+    b.type("x");
+  }
+  const held = b.text();
+  let calls = 0;
+  b.keep = async (_path, text) => {
+    calls += 1;
+    expect(text).toBe("bb");
+    if (calls === 1) throw new Error("full");
+    return "A (conflicted copy).md";
+  };
+  b.notes.hear(version);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(calls).toBe(1);
+  expect(b.text()).toBe(held);
+  b.notes.hear(version);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(calls).toBe(2);
+  expect(b.text()).toBe(held);
+  b.notes.hear(version);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(calls).toBe(2);
 });
 
 test("two local sends retain the parent of a concurrent reply", async () => {

@@ -88,6 +88,31 @@ export function mergeTyped(base: string, local: string, remote: string, remoteFi
 }
 
 /**
+ * A peer message that arrives after `merge3` already folded `remote` into `localBefore`.
+ * `current` is that merged note plus whatever was typed since. `merge3` has applied every
+ * remote-only hunk once and kept a single copy of an equal insertion. Applying `mergeTyped`
+ * to `current` would insert the remote-only text again, because a pure insertion (`from === to`)
+ * is not treated as already present. Reconcile against `localBefore`, then replay the typing
+ * that happened after the merge. Null when those two edits cannot be separated.
+ */
+export function mergeLate(base: string, localBefore: string, current: string, remote: string, remoteFirst = true): ChangeSet | null {
+  const typed = mergeTyped(base, localBefore, remote, remoteFirst);
+  if (!typed) return null;
+  const before = Text.of(localBefore.split("\n"));
+  const peerText = typed.apply(before).toString();
+  const mergedText = merge3(base, localBefore, remote).changes.apply(before).toString();
+  // Nothing merge3 collapsed: the note already has the peer text that can be separated.
+  if (peerText === mergedText) return ChangeSet.empty(current.length);
+  if (current === mergedText) return ChangeSet.of(minimalChanges(current, peerText), current.length);
+  // Typing since the timeout is later than the insertion merge3 collapsed.
+  const subsequent = ChangeSet.of(minimalChanges(mergedText, current), mergedText.length);
+  const restored = ChangeSet.of(minimalChanges(mergedText, peerText), mergedText.length);
+  const mergedDoc = Text.of(mergedText.split("\n"));
+  const finalText = subsequent.map(restored).apply(restored.apply(mergedDoc)).toString();
+  return ChangeSet.of(minimalChanges(current, finalText), current.length);
+}
+
+/**
  * Path without its extension for the copy that keeps an outside version:
  * "Notes/Compost (conflicted copy 2026-12-08 0915)". No colons: Obsidian and other systems refuse them.
  */

@@ -110,7 +110,8 @@ export class SettingsStore {
   private newest = new Map<string, number>();
   /**
    * Highest `at` a committed snapshot is known to contain, per version key.
-   * A live batch does not advance this: a later batch does not prove the earlier ones arrived.
+   * A live batch does not advance this, and a later save must not copy a live-only
+   * `newest` in either: hearing Y does not prove X arrived.
    */
   private covered = new Map<string, number>();
   /** Bookmark list from the last load. Batches since then replay onto it in sender order. */
@@ -538,7 +539,7 @@ export class SettingsStore {
 
   /** One attempt at an .obsidian file: its whole lane, oldest edit first, or kept for later. */
   private async writeObsidian(file: Target, shared: SharedFile, source: string): Promise<void> {
-    const committed = shared === "bookmarks.json" ? [...this.newest].filter(([key]) => key.startsWith("bookmarks.json/")) : [];
+    const committed = shared === "bookmarks.json" ? this.versionsToRecord("bookmarks.json") : [];
     const result = await commitObsidianLane(source, shared);
     if (result === "queued") {
       // This page can't write that vault now; the edits wait in the durable record for it.
@@ -642,7 +643,7 @@ export class SettingsStore {
       return;
     }
     const gen = this.generation.get(file) ?? 0;
-    const committed = [...this.newest].filter(([key]) => key.startsWith(`${file}/`));
+    const committed = this.versionsToRecord(file);
     const text = this.snapshot(file)!;
     try {
       const status = await writeVaultConfig(file, text, source);
@@ -662,6 +663,24 @@ export class SettingsStore {
     }
     this.recordVersions(source, committed);
     this.settled(file, gen);
+  }
+
+  /**
+   * Versions a successful write may record as covered. For bookmarks that is this window's own
+   * writer only. Another window's live batch is in `newest` as soon as it is heard, but the
+   * snapshot does not prove the earlier batches from that writer arrived. Recording Y's `at`
+   * would make a late X look already covered.
+   */
+  private versionsToRecord(file: string): [string, number][] {
+    const prefix = `${file}/`;
+    const own = file === "bookmarks.json" && this.bookmarkWriter ? `bookmarks.json/${this.bookmarkWriter}` : null;
+    const out: [string, number][] = [];
+    for (const [key, at] of this.newest) {
+      if (!key.startsWith(prefix)) continue;
+      if (own && key !== own) continue;
+      out.push([key, at]);
+    }
+    return out;
   }
 
   private recordVersions(source: string, committed: [string, number][]) {

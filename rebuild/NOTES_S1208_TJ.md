@@ -160,3 +160,8 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 
 - **#3** Clearing the equal-overlap note no longer throws when that map was never built. An ordinary reload that kept local typing still keeps the disk text as a copy and schedules the save. A live peer channel still remembers an equal overlap and merges the late message.
 - **#7** A plain URL inserted by the page is remembered at the position it ends. The native file of that same drop is embedded there, after the URL.
+
+## Review r5 fixes
+
+- **#3** A late peer message is merged against the note from before `merge3`, then typing done after the timeout is replayed. A remote-only insertion `merge3` already applied is left as the one copy. An equal insertion `merge3` collapsed is put back (`omega00`). A failed ambiguity copy stays unseen, with the pending parent kept, until `keepCopy` succeeds, so a redelivery can retry.
+- **#6** Saving bookmarks records this window's own writer as covered. A live batch from another window stays out of `covered`, so a save after Y and before X does not drop X.
