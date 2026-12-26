@@ -1049,6 +1049,48 @@ test("a vault without .obsidian keeps everything in .grove, and no .obsidian fil
   expect(settings.bookmarks).toEqual([{ type: "file", ctime: 1, path: "A.md" }]);
 });
 
+test("adopting a written bookmark list keeps that snapshot, and a batch the snapshot does not cover", async () => {
+  // BroadcastChannel delivery is a real task; the file's fake clock would hold it.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("A.md", 1)] }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      // Heard from another window, never staged here, so this save's snapshot does not contain it.
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("Y.md", 2) }], at: 1, writer: "other-window" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["A.md", "Y.md"]);
+      settings.editBookmarks([{ op: "add", item: file("Z.md", 3) }]);
+      // Obsidian changed the file after it was read. The write merges this window's add onto that.
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("A.md", 1), file("E.md", 4)] }, null, 2));
+      await settings.flush();
+      expect(paths()).toEqual(["A.md", "E.md", "Z.md", "Y.md"]);
+      settings.editBookmarks([{ op: "add", item: file("W.md", 5) }]);
+      expect(paths()).toEqual(["A.md", "E.md", "Z.md", "Y.md", "W.md"]);
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("V.md", 6) }], at: 9e15, writer: "remote-window" }],
+      });
+      await heard();
+      expect(paths()).toEqual(["A.md", "E.md", "Z.md", "Y.md", "W.md", "V.md"]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

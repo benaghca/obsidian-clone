@@ -165,3 +165,7 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 
 - **#3** A late peer message is merged against the note from before `merge3`, then typing done after the timeout is replayed. A remote-only insertion `merge3` already applied is left as the one copy. An equal insertion `merge3` collapsed is put back (`omega00`). A failed ambiguity copy stays unseen, with the pending parent kept, until `keepCopy` succeeds, so a redelivery can retry.
 - **#6** Saving bookmarks records this window's own writer as covered. A live batch from another window stays out of `covered`, so a save after Y and before X does not drop X.
+
+## Bookmark replay after adopt
+
+`adoptBookmarks` now makes the written list the replay base. Batches that snapshot is known to cover are dropped. A batch it does not cover is replayed onto it, so the next local or remote bookmark edit does not rebuild from the list read at load and drop what Obsidian or another window had put in the file. The TG bookmark fixtures plant the same snapshot into the replay base when they replace the list directly. Coverage is `obsidianStore.test.ts`, "adopting a written bookmark list keeps that snapshot, and a batch the snapshot does not cover".

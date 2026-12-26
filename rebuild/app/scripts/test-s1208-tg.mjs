@@ -141,10 +141,14 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
 
   await part('3b. groups that hold more than they show, or nothing Grove can read', async () => {
     const raw = () => run(() => window.settings.bookmarks);
-    // As if bookmarks.json had been read with these.
+    // As if bookmarks.json had been read with these. The replay base has to match, or the next edit rebuilds the list from load.
     const reset = (items) => run((items) => {
       const { settings } = window;
-      settings.bookmarkList = items; settings.changed('bookmarks.json', 'items');
+      settings.bookmarkList = items;
+      settings.bookmarkBase = structuredClone(items);
+      settings.bookmarkBatches = [];
+      settings.seenBatch.clear();
+      settings.changed('bookmarks.json', 'items');
       grove.run('bookmarks:open');
     }, items);
     const full = { type: 'group', ctime: 11, title: 'Full', items: [{ type: 'file', ctime: 12, path: 'TG/Two.md' }, { type: 'plugin-thing', ctime: 13, data: 1 }] };
@@ -167,9 +171,14 @@ await withBrowser(async ({ send, on, run, press, chord, move, click }) => {
     check(JSON.stringify(await raw()) === JSON.stringify([hidden]), 'and Cancel keeps it as it was');
     await remove('Hidden');
     await run(() => {
-      // Another window adds to it while the question is up.
-      window.settings.bookmarkList = window.settings.bookmarks.map((g) => ({ ...g, items: [...g.items, { type: 'file', ctime: 18, path: 'TG/One.md' }] }));
-      window.settings.changed('bookmarks.json', 'items');
+      // Another window adds to it while the question is up. The replay base moves with the list, or Remove rebuilds the group from before this.
+      const { settings } = window;
+      const items = settings.bookmarks.map((g) => ({ ...g, items: [...g.items, { type: 'file', ctime: 18, path: 'TG/One.md' }] }));
+      settings.bookmarkList = items;
+      settings.bookmarkBase = structuredClone(items);
+      settings.bookmarkBatches = [];
+      settings.seenBatch.clear();
+      settings.changed('bookmarks.json', 'items');
     });
     await clickText('.mod-confirm button', 'Remove'); await sleep(250);
     check((await raw())[0]?.items.length === 3 && await run(() => /was not removed/.test(document.querySelector('.notice-container')?.textContent ?? '')), `what came in meanwhile is not removed unasked, and a notice says so (${JSON.stringify(await raw())})`);

@@ -563,15 +563,35 @@ export class SettingsStore {
     this.retryLater(file);
   }
 
+  /** `${file}/${writer}`, or `${file}/${key}` when a bookmark batch has no sender. */
+  private bookmarkVersion(change: SharedChange): string {
+    return `${change.file}/${change.writer ?? change.key}`;
+  }
+
   /**
    * The bookmarks as they were written: with what another window or Obsidian changed meanwhile, and without an
    * edit that could not be made on that (bookmarkTree.ts), which would else look done until the next start.
+   *
+   * That snapshot becomes the replay base. A batch the snapshot is known to cover is dropped. A batch it does
+   * not cover stays and is replayed onto it, so the next local or remote edit does not rebuild from the list
+   * read at load and throw away what was just adopted.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
-    if (!Array.isArray(items) || JSON.stringify(items) === JSON.stringify(this.bookmarkList)) return;
-    this.bookmarkList = items;
-    this.changes.emit("bookmarks.json", "items");
+    if (!Array.isArray(items)) return;
+    const before = JSON.stringify(this.bookmarkList);
+    // The list on screen is already this snapshot, so the batches still rebuild it. Replaying them onto it would apply them twice.
+    if (before === JSON.stringify(items)) return;
+    const uncovered: SharedChange[] = [];
+    for (const change of this.bookmarkBatches) {
+      const version = this.bookmarkVersion(change);
+      if (change.at <= (this.covered.get(version) ?? 0)) this.seenBatch.delete(`${version}@${change.at}`);
+      else uncovered.push(change);
+    }
+    this.bookmarkBatches = uncovered;
+    this.bookmarkBase = structuredClone(items) as unknown[];
+    this.replayBookmarks();
+    if (JSON.stringify(this.bookmarkList) !== before) this.changes.emit("bookmarks.json", "items");
   }
 
   /**
