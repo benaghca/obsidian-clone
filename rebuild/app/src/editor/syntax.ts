@@ -16,6 +16,7 @@ export const hashtag = HighlightTag.define();
 const BRACKET_OPEN = 91; // [
 const BRACKET_CLOSE = 93; // ]
 const PIPE = 124; // |
+const BACKSLASH = 92;
 const HASH = 35; // #
 const BANG = 33; // !
 const NEWLINE = 10;
@@ -44,7 +45,8 @@ export const WikiLink: MarkdownConfig = {
           if (ch === PIPE && pipe < 0) pipe = i;
           if (ch === BRACKET_CLOSE) {
             if (cx.char(i + 1) !== BRACKET_CLOSE) return -1;
-            const targetEnd = pipe < 0 ? i : pipe;
+            // In a table the pipe is written "\|", so that it ends no cell: its backslash is not the note's name.
+            const targetEnd = pipe < 0 ? i : pipe > pos + 2 && cx.char(pipe - 1) === BACKSLASH ? pipe - 1 : pipe;
             if (targetEnd === pos + 2) return -1;
             const children = [cx.elt("WikiLinkMark", pos, pos + 2), cx.elt("WikiLinkTarget", pos + 2, targetEnd)];
             if (pipe >= 0) {
@@ -191,5 +193,33 @@ export const TableEnd: MarkdownConfig = {
   ],
 };
 
+/**
+ * A task with any one character in its box (`- [-]`, `- [/]`, `- [?]`), as in Obsidian: lezer's own takes only
+ * space, x and X. Named as lezer's, so it stands in for it (S1208 TD).
+ */
+const AnyTask: MarkdownConfig = {
+  parseBlock: [
+    {
+      name: "TaskList",
+      leaf: (cx, leaf) =>
+        /^\[[^\]\n]\][ \t]/.test(leaf.content) && cx.parentType().name === "ListItem"
+          ? {
+              nextLine: () => false,
+              finish(cx, leaf) {
+                cx.addLeafElement(leaf, cx.elt("Task", leaf.start, leaf.start + leaf.content.length, [
+                  cx.elt("TaskMarker", leaf.start, leaf.start + 3),
+                  ...cx.parser.parseInline(leaf.content.slice(3), leaf.start + 3),
+                ]));
+                return true;
+              },
+            }
+          : null,
+    },
+  ],
+};
+
+/** A link label as CommonMark matches it: case and runs of white space do not count, nor a quote's marks where it goes on to the next line. */
+export const linkLabel = (text: string) => text.replace(/\n[ \t]*(?:>[ \t]?)*/g, " ").trim().toLowerCase().replace(/\s+/g, " ");
+
 /** Markdown with every extension above: the notes' language, in the editor and in rendered embeds. */
-export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd], addKeymap: false, pasteURLAsLink: false });
+export const markdownSyntax = markdown({ base: markdownLanguage, extensions: [WikiLink, Tag, Highlight, Comment, MarkerStyles, FootnoteSyntax, MathSyntax, TableEnd, AnyTask], addKeymap: false, pasteURLAsLink: false });

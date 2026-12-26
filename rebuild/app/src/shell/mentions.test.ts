@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { hitColumns } from "./sideView";
-import { linkSpans, mentionSpans, snippetParts } from "./mentions";
+import { linkSpans, mentionSpans, nameSpans, snippetParts } from "./mentions";
 
 const isWelcome = (t: string) => t.toLowerCase() === "welcome";
 const cut = (text: string, spans: { from: number; to: number }[]) => spans.map((s) => text.slice(s.from, s.to));
@@ -13,6 +13,28 @@ test("linked mentions: only links to this note, with heading or alias", () => {
 test("unlinked mentions: whole words, any case, outside links", () => {
   const line = "Welcome back. The welcome note, [[Welcome]], [Welcome](x.md) and Welcomed or unwelcome.";
   expect(cut(line, mentionSpans(line, "Welcome"))).toEqual(["Welcome", "welcome"]);
+});
+
+test("a Markdown link whose destination has parentheses is a link to its end (S1208 TD)", () => {
+  for (const dest of ["Plan_(draft)-Quokka.md", "Plan_\\(draft\\)-Quokka.md", "<Plan (draft) Quokka.md>", 'Plan_(draft).md "A (small) Quokka"']) {
+    const line = `Quokka: [plan](${dest}) and quokka`;
+    const found = mentionSpans(line, "Quokka");
+    expect([cut(line, found), found[1].from]).toEqual([["Quokka", "quokka"], line.length - 6]);
+  }
+  for (const label of ["plan [v2]", "a [b [c]] d", "one \\] two [v2]", "code `]` [v2]", "Quokka [v2]"]) {
+    const line = `[${label}](Plan_(draft)-Quokka.md) and Quokka`;
+    expect(mentionSpans(line, "Quokka")).toEqual([{ from: line.length - 6, to: line.length }]);
+  }
+  for (const title of [String.raw`"A \"draft\""`, String.raw`'A \'Quokka\' draft'`, String.raw`(A \) Quokka)`]) {
+    const line = `[plan [v2]](Plan_(draft)-Quokka.md ${title}) and Quokka`;
+    expect(mentionSpans(line, "Quokka")).toEqual([{ from: line.length - 6, to: line.length }]);
+  }
+  expect(mentionSpans("[what is not one](my Quokka notes)", "Quokka")).toEqual([]);
+});
+
+test("a table's link to this note, its pipe escaped, is a linked mention (S1208 TD)", () => {
+  const line = "| [[Welcome\\|hi]] | [[Other\\|Welcome]] |";
+  expect(cut(line, linkSpans(line, isWelcome))).toEqual(["[[Welcome\\|hi]]"]);
 });
 
 test("tags are not mentions", () => {
@@ -178,4 +200,9 @@ test("a long span starting inside the first excerpt is cut too, and never inside
   expect(parts.filter((p) => p.hit).map((p) => p.range)).toEqual(spans);
   expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text)).toBe(false);
   expect(parts.at(-1)?.text).toBe("…");
+});
+
+test("a note's aliases are its names too: in order, and of two that overlap the longer (S1208 TD)", () => {
+  const line = "AI is machine learning, and machine too; not [[AI]].";
+  expect(cut(line, nameSpans(line, ["machine", "AI", "machine learning"]))).toEqual(["AI", "machine learning", "machine"]);
 });

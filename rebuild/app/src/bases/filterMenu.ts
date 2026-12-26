@@ -66,7 +66,8 @@ export function filterMenu(host: Host, at: HTMLElement) {
           const inputError=(_text:string,e:unknown)=>{input.setCustomValidity(e instanceof Error?e.message:String(e));input.reportValidity();};
           if(!parsed || advanced.has(id)) {
             input=h("input",{type:"text","aria-label":"Filter expression",value:child});row.append(input);
-            const commit=()=>{if(input.value!==child)save(input.value);};
+            // The field shows no line breaks, which the filter may have: only a change to what it shows is saved.
+            const shown=input.value, commit=()=>{if(input.value!==shown)save(input.value);};
             input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=child;});input.addEventListener("blur",commit);
           } else {
             const type=host.type(parsed.property), numeric=type==="number", bool=type==="checkbox";
@@ -81,8 +82,8 @@ export function filterMenu(host: Host, at: HTMLElement) {
             let display=parsed.value;
             if(display.startsWith('"'))display=JSON.parse(display);else if(display.startsWith("'"))display=display.slice(1,-1).replace(/\\(['\\])/g,"$1");
             input=h("input",{type:numeric?"number":"text","aria-label":"Filter value",value:display,placeholder:"Empty"});
-            const commit=()=>{if(input.value===display || draftId && !input.value)return;try{const text=filterExpression({...parsed,value:literal(input.value,type)});if(text!==child)save(text);}catch(e){inputError(input.value,e);}};
-            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",()=>{if(input.value!==display)commit();});
+            const shown=input.value, commit=()=>{if(input.value===shown || draftId && !input.value)return;try{const text=filterExpression({...parsed,value:literal(input.value,type)});if(text!==child)save(text);}catch(e){inputError(input.value,e);}};
+            input.addEventListener("keydown",e=>{if(composing(e))return;if(e.key==="Enter"){e.preventDefault();commit();}else if(e.key==="Escape")input.value=display;});input.addEventListener("blur",commit);
             row.append(property,operator);
             if(!["isEmpty","notEmpty"].includes(parsed.operator))row.append(input);
             if(parsed.property==="file" && parsed.operator==="hasTag" && display){const clear=button("Clear value","x",()=>{input.value="";input.focus();});clear.className="bases-filter-icon";row.append(clear);}

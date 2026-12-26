@@ -54,6 +54,8 @@
   min-width: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
+  /* CodeMirror keeps the text in place itself; WebKit doing so too sent a wheel's glide back to its start. */
+  overflow-anchor: none;
   padding: 0 32px;
   user-select: text;
 }

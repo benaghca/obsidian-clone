@@ -150,8 +150,29 @@ body {
     overflow: visible !important;
   }
   .is-printing .print-path > :not(.print-path, .print-target),
-  .is-printing .print-target .properties {
+  .is-printing .print-target :is(.properties, .cm-fold-indicator, .copy-code-button) {
     display: none !important;
+  }
+  /* A heading stays with the text under it. WebKit knows no break-after: avoid, but keeps a box whole:
+     the heading's holds room for the next lines, given back below it. */
+  .is-printing.print-webkitgtk .print-target .cm-h {
+    break-inside: avoid;
+  }
+  .is-printing.print-webkitgtk .print-target .cm-h::after {
+    content: "";
+    display: block;
+    height: 80px;
+    margin-bottom: -80px;
+  }
+  /* Its height on screen (livePreview.ts, holdHeight) is not the height it has on paper. */
+  .is-printing .print-target .cm-editor {
+    min-height: 0 !important;
+  }
+  /* CodeMirror draws as much of the note as this box is tall. It counts the headings' 80 px as height the box does not
+     have, and left out the end of a note with many: the border, laid over what is above, makes the box tall enough. */
+  .is-printing .print-target .cm-content {
+    border-top: 1000000px solid transparent !important;
+    margin-top: -1000000px !important;
   }
   /* The editor's scroll-past-end space (50vh) is not part of the note: printed, it made a blank last page (S1208 SP). */
   .is-printing .print-target .cm-content {

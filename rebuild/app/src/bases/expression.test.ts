@@ -51,7 +51,7 @@ describe("properties and host this context", () => {
 });
 
 describe("errors and short circuiting", () => {
-  it.each(["unknown()", "true || unknown()", "if(false, unknown(), 1)", "a.constructor()", "file.unknown", "title.__proto__", "note['x'][0]", "file['constructor']", "window.location", "eval('1')", "(()=>1)()", "1;2", "a = 1", "1 === 1", "if(true, 1)", "1 2", "", "'unclosed", '"bad\\q"', "'\\uZZZZ'", "'line\nbreak'"])("rejects %s during parsing", source => {
+  it.each(["unknown()", "true || unknown()", "if(false, unknown(), 1)", "a.constructor()", "file.unknown", "title.__proto__", "note['x'][0]", "file['constructor']", "window.location", "eval('1')", "(()=>1)()", "1;2", "a = 1", "1 === 1", "if(true)", "1 2", "", "'unclosed", '"bad\\q"', "'\\uZZZZ'", "'line\nbreak'"])("rejects %s during parsing", source => {
     expect(() => expression(source)).toThrow(FormulaError);
     const f = compileFormula(source);
     expect(f.error).toBeInstanceOf(FormulaError);
