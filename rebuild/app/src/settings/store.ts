@@ -108,6 +108,17 @@ export class SettingsStore {
   private told: SharedChange[] = [];
   /** When each setting changed last, here or in another window, by file and key. */
   private newest = new Map<string, number>();
+  /**
+   * Highest `at` a committed snapshot is known to contain, per version key.
+   * A live batch does not advance this: a later batch does not prove the earlier ones arrived.
+   */
+  private covered = new Map<string, number>();
+  /** Bookmark list from the last load. Batches since then replay onto it in sender order. */
+  private bookmarkBase: unknown[] = [];
+  /** Bookmark batches ahead of that snapshot, including ones that arrived out of order. */
+  private bookmarkBatches: SharedChange[] = [];
+  /** `${version}@${at}` for every batch in `bookmarkBatches`. */
+  private seenBatch = new Set<string>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
   private early: SharedChange[] | null = null;
 
@@ -177,10 +188,14 @@ export class SettingsStore {
     const vault = pageVault() || backendRoot();
     // Snapshot committed versions BEFORE reads. A commit during a slow read still needs its broadcast.
     this.newest.clear();
+    this.covered.clear();
     if (this.windows) {
       try {
         const versions = JSON.parse(localStorage.getItem(`grove-settings-versions:${vault}`) ?? "{}");
-        for (const [key, at] of Object.entries(versions)) if (typeof at === "number") this.newest.set(key, at);
+        for (const [key, at] of Object.entries(versions)) if (typeof at === "number") {
+          this.newest.set(key, at);
+          this.covered.set(key, at);
+        }
       } catch { /* Storage unavailable: live messages still work. */ }
     }
     // Each file's own bookmarks as read from disk, kept apart: which one counts depends on
@@ -246,6 +261,10 @@ export class SettingsStore {
     if (obsidian) void this.showKeptCopies();
     const onDisk = (obsidian ? obsidianBookmarks : groveBookmarks) as { items?: unknown } | null;
     this.diskBookmarks = Array.isArray(onDisk?.items) ? onDisk.items : [];
+    // Replay starts from this snapshot. Batches heard while the files were read are not part of it.
+    this.bookmarkBase = structuredClone(this.bookmarkList) as unknown[];
+    this.bookmarkBatches = [];
+    this.seenBatch.clear();
     // An Obsidian vault is set up already: nothing is imported into it.
     this.fresh = !found && !obsidian;
     for (const change of this.early ?? []) this.hear(change);
@@ -324,6 +343,7 @@ export class SettingsStore {
     const at = Math.max(Date.now(), (this.newest.get(version) ?? 0) + 1);
     const change: SharedChange = { file, key, value: structuredClone(value), at, writer };
     this.newest.set(version, at);
+    if (file === "bookmarks.json") this.hearBookmark(change, version);
     if (!this.windows) return;
     this.told = this.lately().filter((old) => file === "bookmarks.json" || old.file !== file || old.key !== key);
     this.told.push(change);
@@ -336,15 +356,38 @@ export class SettingsStore {
     return this.told.filter(({ file, at }) => Date.now() - at < LATELY || waiting(file) || waiting(this.targetOf(file)));
   }
 
-  /** Take another window's change. False when this one has a newer value. */
-  private hear({ file, key, value, at, writer }: SharedChange): boolean {
+  /** One bookmark batch. False when this snapshot already contains it, or this batch was applied. */
+  private noteBookmark(change: SharedChange, version: string): boolean {
+    const id = `${version}@${change.at}`;
+    if (this.seenBatch.has(id)) return false;
+    this.seenBatch.add(id);
+    this.bookmarkBatches.push(change);
+    return true;
+  }
+
+  /** Missing batches go on in the sender's order, even when a later one was already applied. */
+  private replayBookmarks() {
+    const batches = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
+    let list = structuredClone(this.bookmarkBase) as unknown[];
+    for (const batch of batches) list = applyBookmarkOps(list, batch.value as BookmarkOp[]);
+    this.bookmarkList = list;
+  }
+
+  private hearBookmark(change: SharedChange, version: string): boolean {
+    if (change.at <= (this.covered.get(version) ?? 0)) return false;
+    if (!this.noteBookmark(change, version)) return false;
+    this.newest.set(version, Math.max(this.newest.get(version) ?? 0, change.at));
+    this.replayBookmarks();
+    return true;
+  }
+
+  /** Take another window's change. False when this one has a newer value, or the batch was already applied. */
+  private hear(change: SharedChange): boolean {
+    const { file, key, value, at, writer } = change;
     const version = `${file}/${writer ?? key}`;
+    if (file === "bookmarks.json") return this.hearBookmark(change, version);
     if (at <= (this.newest.get(version) ?? 0)) return false;
     this.newest.set(version, at);
-    if (file === "bookmarks.json") {
-      this.bookmarkList = applyBookmarkOps(this.bookmarkList, value as BookmarkOp[]);
-      return true;
-    }
     this.told = this.told.filter((old) => old.file !== file || old.key !== key);
     if (file === "hotkeys.json") this.hotkeyMap = withEntry(this.hotkeyMap, key, (value as StoredHotkey[] | undefined) ?? null);
     else if (file === "types.json") this.typeMap = withEntry(this.typeMap, key, (value as string | undefined) ?? null);
@@ -626,7 +669,11 @@ export class SettingsStore {
       try {
         const key = `grove-settings-versions:${source}`;
         const versions = JSON.parse(localStorage.getItem(key) ?? "{}");
-        for (const [name, at] of committed) versions[name] = Math.max(versions[name] ?? 0, at);
+        for (const [name, at] of committed) {
+          const next = Math.max(versions[name] ?? 0, at);
+          versions[name] = next;
+          this.covered.set(name, Math.max(this.covered.get(name) ?? 0, next));
+        }
         localStorage.setItem(key, JSON.stringify(versions));
       } catch { /* The vault was saved even if webview storage is unavailable. */ }
     }

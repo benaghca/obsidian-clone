@@ -148,6 +148,60 @@ test("a closed writer's bookmark removal survives startup replay and an unrelate
   expect(restart.bookmarks).toEqual([item]);
 });
 
+test("a live bookmark batch cannot hide an earlier pending batch from the same writer", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => void storage.set(key, value),
+  });
+  const channels: FakeChannel[] = [];
+  let queued: { from: FakeChannel; data: unknown }[] = [];
+  class FakeChannel {
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    constructor(readonly name: string) { channels.push(this); }
+    postMessage(data: unknown) { queued.push({ from: this, data }); }
+    close() { const at = channels.indexOf(this); if (at >= 0) channels.splice(at, 1); }
+  }
+  // Deliver everything already queued. A reply posted while delivering waits until the current batch is done,
+  // so a live batch sent before the replay request is handled is heard first.
+  const deliver = () => {
+    const batch = queued.splice(0);
+    for (const { from, data } of batch) {
+      for (const channel of [...channels]) if (channel !== from && channel.name === from.name) channel.onmessage?.({ data });
+    }
+  };
+  const prior = globalThis.BroadcastChannel;
+  vi.stubGlobal("BroadcastChannel", FakeChannel);
+  try {
+    const a = start();
+    deliver();
+    await a.loaded;
+    const x = { type: "file" as const, path: "x.md", ctime: 1 };
+    const y = { ...x, path: "y.md" };
+    a.store.editBookmarks([{ op: "add", item: x }]);
+    deliver(); // X was broadcast before C existed
+    const release = hold();
+    const c = start(); // asks for recent changes; the read waits, so both messages queue
+    a.store.editBookmarks([{ op: "add", item: y }]); // Y goes out before A answers
+    deliver(); // C hears Y, and A answers with [X, Y]
+    deliver(); // C hears that replay while it is still loading
+    release();
+    await c.loaded;
+    expect(c.store.bookmarks).toEqual([x, y]);
+    await a.store.flush();
+    const z = { ...x, path: "z.md" };
+    c.store.editBookmarks([{ op: "add", item: z }]);
+    await c.store.flush();
+    a.store.leaveWindows();
+    c.store.leaveWindows();
+    const restart = new SettingsStore();
+    await restart.load();
+    expect(restart.bookmarks).toEqual([x, y, z]);
+  } finally {
+    if (prior) vi.stubGlobal("BroadcastChannel", prior);
+  }
+});
+
 test("independent pending bookmark batches can have the same timestamp", async () => {
   const a = start(), b = start();
   await Promise.all([a.loaded, b.loaded]);

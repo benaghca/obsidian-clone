@@ -147,3 +147,16 @@ These changes follow 9abf73a1. The earlier run counts above predate this revisio
 - The API and mock comments now describe the opaque native paste action ID.
 
 **Verification (#9)** The sandbox stopped the serial gheavy invocation at the read-only lock /run/user/1000/heavy-build.lock before the loopback-only namespace or any command started. The requested environment set Cargo and npm offline and CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tj. TypeScript, Vitest, offline Rust tests, the TJ browser fixture, the offline audit and npm test did not run. The npm chain never started. No baseline comparison or desktop run was verified for r3. Two rapid native pastes on a stalled webview, desktop retry and slow-image behavior remain unchecked. Earlier counts do not establish r3 results. The static git diff --check passed.
+
+## Review r4 fixes
+
+- **#3** An equal overlap with no conflict is remembered with the parent it was typed from when the disk watcher gives up. A later message from that parent is merged with `mergeTyped`, so the second identical insertion is kept and then saved. If that merge cannot be done, the other window's text is kept as a copy instead of being dropped. An outside edit that is not one of Grove's own messages still uses the ordinary disk merge. The new case in `twoWindows.test.ts` uses a 5 ms watcher, a 1500 ms channel, and typing on another line through 1200 ms.
+- **#6** Committed bookmark coverage stays the snapshot high-water. Each live batch has its own id, so hearing Y does not skip X. Batches received out of order are replayed onto the loaded list in sender order. The new case delivers Y, then the replay `[X, Y]`, while the reader is still loading, then saves an unrelated bookmark and reads it back after a restart.
+- **#7** A note drop whose page half is only a plain `https` URL goes through the same pairing as a file drop. Prose and a drag that started in Grove still take the ordinary path. The unit tests cover both orders against a native PDF plus URL, and two board drops at one point with a dragover between them.
+
+**Verification.** Not run in this revision. `git diff --check` is the static check. The tender runs the gheavy gate.
+
+## Review r4 follow-up
+
+- **#3** Clearing the equal-overlap note no longer throws when that map was never built. An ordinary reload that kept local typing still keeps the disk text as a copy and schedules the save. A live peer channel still remembers an equal overlap and merges the late message.
+- **#7** A plain URL inserted by the page is remembered at the position it ends. The native file of that same drop is embedded there, after the URL.

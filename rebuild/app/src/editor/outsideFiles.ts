@@ -65,9 +65,19 @@ type Delivery = "page" | "window";
 // A new dragover starts another gesture, even at the same point. Also
 // distinguish positions when the platform delivers no drag events.
 let gesture = 0;
-globalThis.document?.addEventListener?.("dragover", () => { gesture++; }, true);
+const countedGesture = new WeakSet<Event>();
+function nextGesture(event?: Event) {
+  if (event) {
+    if (countedGesture.has(event)) return;
+    countedGesture.add(event);
+  }
+  gesture++;
+}
+globalThis.document?.addEventListener?.("dragover", (event) => { nextGesture(event); }, true);
 const recent = new WeakMap<DropTaker | EditorView, {
   from: Delivery; keys: string[]; at: number; x: number; y: number; gesture: number;
+  /** End of link text this half inserted, so a later file half of the same drop follows it. */
+  pos?: number;
 }>();
 
 function takeComponents<T>(target: DropTaker | EditorView, from: Delivery, files: T[], name: (file: T) => string, links: string[],
@@ -86,20 +96,23 @@ function takeComponents<T>(target: DropTaker | EditorView, from: Delivery, files
   };
   const pages = links.filter(take);
   const attachments = files.filter((file) => take(`file:${safeName(name(file))}`));
+  const placed = { from, keys, at, x, y, gesture, pos: undefined as number | undefined };
   if (paired) recent.delete(target);
-  else recent.set(target, { from, keys, at, x, y, gesture });
+  else recent.set(target, placed);
   if (!pages.length && !attachments.length) return;
   if ("ready" in target) {
     if (pages.length) target.links?.(pages, x, y);
     if (attachments.length) target.files(incoming(attachments), x, links.length && target.links ? y + 160 : y);
     return;
   }
-  let pos = target.posAtCoords({ x, y }, false);
+  // The page can insert a plain URL before the native half names the file. That file follows the URL.
+  let pos = paired && previous && !pages.length && previous.pos !== undefined ? previous.pos : target.posAtCoords({ x, y }, false);
   target.focus();
   if (pages.length) {
     const insert = pages.join("\n");
     target.dispatch({ changes: { from: pos, insert }, selection: { anchor: pos + insert.length }, userEvent: "input.drop", scrollIntoView: true });
     pos += insert.length;
+    placed.pos = pos;
   }
   if (attachments.length) void target.state.facet(editorHost)?.saveAttachments?.(target, incoming(attachments), pos, true);
 }
@@ -110,7 +123,9 @@ export function dropInNote(view: EditorView, data: DataTransfer, x: number, y: n
   if (own) return false;
   const files = [...data.files], links = noteLinks(data.getData(URI_LIST).split(/\r?\n/));
   const text = data.getData("text/plain").trim();
-  if (!links.length && files.length && /^https?:\/\/\S+$/i.test(text)) links.push(text);
+  // The page may have only the address (Wayland gives it as text/plain) while the file arrives natively.
+  // Ordinary prose has no scheme, and a drag that started here (`own`) already returned.
+  if (!links.length && /^https?:\/\/\S+$/i.test(text)) links.push(text);
   if (!files.length && !links.length) return false;
   if (!view.state.readOnly) takeComponents(view, "page", files, (file) => file.name, links, (batch) => batch, x, y);
   return true;
@@ -127,6 +142,7 @@ export function takeDrops(el: HTMLElement, taker: DropTaker): () => void {
   const events = new AbortController();
   // A note being edited inside `el` (a card's text) has its own handler, and comes first (clipboard.ts).
   el.addEventListener("dragover", (event) => {
+    nextGesture(event);
     const types = event.dataTransfer?.types;
     if (own || event.defaultPrevented || !types || ![...types].some((type) => type === "Files" || type === URI_LIST || type === "text/plain" && taker.text)) return;
     event.preventDefault();

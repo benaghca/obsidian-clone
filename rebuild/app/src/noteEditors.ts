@@ -165,6 +165,11 @@ export class NoteEditors {
   private told = new Map<string, string[]>();
   // Keep consecutive local branches even after a fast save. A concurrent blur can still be in transit.
   private sent = new Map<string, (NoteVersion & { peerFirst?: boolean })[]>();
+  /**
+   * Disk text taken while an equal overlap may still be an independent insertion from another window.
+   * The disk parent has moved, so the late message no longer matches it; `base` is the parent it was made from.
+   */
+  private pendingPeer = new Map<string, { base: string; diskText: string }>();
   private seen = new Set<string>();
   // absorb() serializes reads per path, so only one can be waiting for its message.
   private awaitingVersion = new Map<string, (text: string) => void>();
@@ -588,20 +593,57 @@ export class NoteEditors {
     for (const path of this.pending(() => true)) this.share(path);
   }
 
+  private rememberSeen(id: string) {
+    this.seen.add(id);
+    if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
+  }
+
+  /** The other window's text cannot be merged. Keep it beside the note instead of dropping it. */
+  private flagAmbiguousPeer(path: string, text: string, id: string) {
+    this.rememberSeen(id);
+    this.pendingPeer.delete(path);
+    void this.keepCopy(path, text).then((copy) => {
+      this.events.copied?.(copy);
+      this.tellSaveNotice(() => notice([
+        `${fileName(path)} also changed in another window, and the two edits could not be combined.`,
+        `Your text was kept. The other window's version is in ${fileName(copy)}.`,
+      ], 12000));
+    }).catch((err) => {
+      console.error(`Could not keep the other window's version of ${path}`, err);
+    });
+  }
+
   /** Concurrent blurs have the same parent. Order their insertions identically at both ends. */
   hear({ path, base, text, id, at }: NoteVersion) {
     const doc = this.doc(path);
     if (!doc || !pageOwnsDisk() || editsFrozen() || this.seen.has(id)) return;
     const origin = this.origin(path), sent = this.sent.get(path);
     const concurrent = sent && sent.at(-1)?.text === origin ? sent.find((v) => v.base === base) : undefined;
-    if (origin !== base && !concurrent) return;
+    const pending = this.pendingPeer.get(path);
+    // The watcher already took this save. Merge against the parent it was typed from, not the adopted disk text.
+    const late = !concurrent && origin !== base && pending?.base === base && pending.diskText === text;
+    if (origin !== base && !concurrent && !late) return;
+    const anchor = late && pending ? pending.base : base;
     const local = doc.toString();
     const before = concurrent?.peerFirst ?? (!concurrent || at < concurrent.at || at === concurrent.at && id < concurrent.id);
-    const changes = local === base ? ChangeSet.of(minimalChanges(base, text, () => this.places(path)), base.length)
-      : mergeTyped(base, local, text, before);
-    if (!changes) return;
-    this.seen.add(id);
-    if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
+    const changes = local === anchor ? ChangeSet.of(minimalChanges(anchor, text, () => this.places(path)), anchor.length)
+      : mergeTyped(anchor, local, text, before);
+    if (!changes) {
+      if (late) this.flagAmbiguousPeer(path, text, id);
+      return;
+    }
+    this.rememberSeen(id);
+    if (late) {
+      this.sent.delete(path);
+      this.pendingPeer.delete(path);
+      if (!changes.empty) {
+        this.applyOutside(path, changes);
+        // The disk text had only one of two equal insertions. The restored one still has to be saved.
+        this.noteEdited(path);
+      }
+      this.awaitingVersion.get(path)?.(text);
+      return;
+    }
     this.sent.delete(path);
     const versions = [...(this.told.get(path) ?? []), text];
     if (concurrent) {
@@ -871,7 +913,11 @@ export class NoteEditors {
       const timer = setTimeout(done, TOLD_MS);
       this.awaitingVersion.set(path, (received) => { if (received === text) done(); });
     });
-    if (ours()) return this.nowOnDisk(path, text);
+    if (ours()) {
+      // A told version is already this window's text. Clearing the peer note must not skip taking the disk text.
+      this.pendingPeer?.delete(path);
+      return this.nowOnDisk(path, text);
+    }
     if (!this.doc(path) || this.disk.get(path) !== undefined && this.disk.get(path) !== base) return;
     if (conflicts()) {
       const copy = await this.keepCopy(path, text);
@@ -884,9 +930,17 @@ export class NoteEditors {
     // A save landed meanwhile with a merge of its own: that merge already took this version.
     if (!doc || (known !== undefined && known !== base)) return;
     // Typing during the copy's write is in `doc` too: merge against the text as it is now.
-    const { changes } = merge3(base, doc.toString(), text);
+    const settled = merge3(base, doc.toString(), text);
+    // No conflict means the shared lines already read the same, which is also how two independent
+    // insertions of the same characters look. Remember the old parent so a late message can separate them.
+    // A real conflict still keeps a copy above; an outside edit with no peer message is unchanged.
+    // The map is only there for that later message. Touching it must not fail the merge or skip the save.
+    if (this.pendingPeer) {
+      if (this.tell && settled.overlaps && settled.conflicts === 0) this.pendingPeer.set(path, { base, diskText: text });
+      else this.pendingPeer.delete(path);
+    }
     this.nowOnDisk(path, text);
-    if (!changes.empty) this.applyOutside(path, changes);
+    if (!settled.changes.empty) this.applyOutside(path, settled.changes);
     // The merged text is not on disk yet. A reload (no save pending) must still write it.
     if (this.doc(path)!.toString() !== text && !this.unsaved(path)) this.scheduleSave(path);
   }
@@ -962,6 +1016,7 @@ export class NoteEditors {
     this.rekey(this.disk, under, swap);
     this.rekey(this.sent, under, swap);
     this.rekey(this.told, under, swap);
+    this.rekey(this.pendingPeer, under, swap);
     this.rekey(this.owners, under, swap);
     this.rekey(this.saveTimers, under, swap);
     this.rekey(this.retryTimers, under, swap);
@@ -995,6 +1050,7 @@ export class NoteEditors {
     for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
     for (const p of [...this.sent.keys()].filter(under)) this.sent.delete(p);
     for (const p of [...this.told.keys()].filter(under)) this.told.delete(p);
+    for (const p of [...this.pendingPeer.keys()].filter(under)) this.pendingPeer.delete(p);
     this.dropSaves(under);
   }
 

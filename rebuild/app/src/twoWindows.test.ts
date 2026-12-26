@@ -191,6 +191,28 @@ test("a faster watcher cannot collapse equal insertions beside a different edit"
   expect(copies()).toEqual([]);
 });
 
+test("a peer message after the watcher times out keeps an independent insertion", async () => {
+  const base = "top\ngap\nkeep\ngap\ntotal 1";
+  disk.set(PATH, base);
+  const a = await openWindow(), b = await openWindow();
+  lag = 1500; // the watcher gives up at about 1005 ms; this message is still on its way
+  const zeroAt = base.length, keepAt = base.indexOf("keep") + "keep".length;
+  a.notes.change(PATH, { changes: { from: 0, to: 3, insert: "TOP" }, userEvent: "input.type" });
+  a.type("0", zeroAt);
+  a.leave();
+  b.type("0", zeroAt);
+  // Separate line, faster than the 300 ms autosave, so no branch is shared before the watcher stops waiting.
+  for (let i = 0; i < 6; i++) {
+    await vi.advanceTimersByTimeAsync(200);
+    b.type("x", keepAt);
+  }
+  await vi.advanceTimersByTimeAsync(5000);
+  const text = "TOP\ngap\nkeepxxxxxx\ngap\ntotal 100";
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual([text, text, text]);
+  expect(copies()).toEqual([]);
+  expect([a.notes.hasUnsaved(), b.notes.hasUnsaved()]).toEqual([false, false]);
+});
+
 test("two local sends retain the parent of a concurrent reply", async () => {
   const a = await openWindow(), b = await openWindow();
   lag = 40;
