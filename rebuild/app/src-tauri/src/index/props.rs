@@ -148,6 +148,11 @@ fn source_line(text: &str, start: usize) -> SourceLine<'_> {
         eol,
     }
 }
+/// An indented rule can belong to a YAML block scalar.
+pub(super) fn is_closing_fence(line: &str) -> bool {
+    line.trim_end_matches(is_space) == "---"
+}
+
 /// None is ordinary body text; Err is present but unsafe/unclosed frontmatter.
 pub(crate) fn frontmatter(text: &str) -> Result<Option<Frontmatter<'_>>, &'static str> {
     let open = source_line(text, if text.starts_with('\u{feff}') { 3 } else { 0 });
@@ -161,7 +166,7 @@ pub(crate) fn frontmatter(text: &str) -> Result<Option<Frontmatter<'_>>, &'stati
             break;
         }
         let line = source_line(text, at);
-        if trim(line.text) == "---" {
+        if is_closing_fence(line.text) {
             let raw: Vec<_> = lines
                 .iter()
                 .map(|l: &SourceLine<'_>| l.text.to_string())

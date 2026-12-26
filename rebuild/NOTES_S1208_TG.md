@@ -497,3 +497,10 @@ App source without tests, against 399d9aae: +64 −58 over 2 files.
 - With an indented opener, both readers keep the paragraph in Markdown. The jump goes to the ID on line 2 and the embed includes the paragraph from line 1.
 - All four new tests failed against 8d3ab833 in the focused Vitest run through gheavy.
 - Through gheavy after the fix, `tsc --noEmit`, Vitest (2,554 tests across 160 files) and `npm run audit:offline` passed. The TG browser script ran through gheavy but stopped before any checks because the sandbox denied listening on 127.0.0.1 (EPERM). Approval requests for a loopback run failed.
+
+# Integration review int7 fixes
+
+- Kanban property edits now require a column-one closing `---`. The Rust index and both parses in the native writer share `props::frontmatter`. The TypeScript index, note reader, property writer and template merge share the same fence check. Rust tag indexing follows the same closing rule.
+- Both writers also verify the original closing line and line ending after editing. Native raw frontmatter and the mock backend now skip indented rules. Property indexing and edits still tolerate leading whitespace on the opener. A closer may have trailing spaces only. The two old spaced-fence inputs now expect no properties or refusal with unchanged text. Separate positive cases cover trailing spaces.
+- A shared index case checks the full unknown scalar and the status below it. Two shared property-edit cases compare the entire note after inserting or updating status below a literal containing an indented rule. Both preserve the literal, blank line and body.
+- Verification was blocked before execution. The sandbox denied write access to gheavy’s shared lock and escalation requests failed. Neither the baseline failures on 16a007cf nor the fixed TypeScript, Vitest, Rust and offline audit runs were verified. The browser script did not run, so loopback access was not checked this round.

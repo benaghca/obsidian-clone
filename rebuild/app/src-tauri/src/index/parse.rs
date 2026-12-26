@@ -47,7 +47,7 @@ fn frontmatter_close<'a>(mut lines: impl Iterator<Item = &'a str>, limit: usize)
     if lines.next()?.trim() != "---" {
         return None;
     }
-    Some(1 + lines.take(limit).position(|l| l.trim() == "---")?)
+    Some(1 + lines.take(limit).position(|l| super::props::is_closing_fence(l))?)
 }
 
 pub(super) fn parse_note(content: &str) -> Note {

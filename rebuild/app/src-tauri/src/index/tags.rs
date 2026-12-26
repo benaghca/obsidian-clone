@@ -100,7 +100,7 @@ fn frontmatter_close(lines: &[&str]) -> Option<usize> {
         return None;
     }
     let mut after = lines.iter().take(MAX_FRONTMATTER_LINES + 1).skip(1);
-    after.position(|l| js_trim(l) == "---").map(|i| i + 1)
+    after.position(|l| super::props::is_closing_fence(l)).map(|i| i + 1)
 }
 
 /// The values of each `tags:` (or legacy `tag:`) key, in any case: a YAML list (`- a`), an

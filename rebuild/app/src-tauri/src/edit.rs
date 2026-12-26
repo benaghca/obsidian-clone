@@ -390,6 +390,12 @@ pub fn edit_property(text: &str, edit: &PropertyEdit) -> Prepared {
     if updated.len() > MAX_BYTES
         || actual_lines != after
         || other(fm.as_ref(), &edit.key) != other(parsed.as_ref(), &edit.key)
+        // Existing frontmatter must retain the exact closing line as well as the body.
+        || fm.as_ref().is_some_and(|old| {
+            parsed.as_ref().is_none_or(|new| {
+                old.close.text != new.close.text || old.close.eol != new.close.eol
+            })
+        })
         || body(text, fm.as_ref()) != body(&updated, parsed.as_ref())
         || actual
             .zip(intended.as_ref())

@@ -41,6 +41,11 @@ export interface Frontmatter {
 /** Frontmatter longer than this many lines is left alone, as linksTags does. */
 const MAX_LINES = 2000;
 
+/** An indented rule can be part of a YAML block scalar. */
+export function isFrontmatterFence(line: string): boolean {
+  return line.trimEnd() === "---";
+}
+
 /**
  * The frontmatter's lines (and the 0-based line of its closing `---`): a
  * first line of `---`, up to the next `---`. Only those lines are read,
@@ -52,8 +57,8 @@ export function splitFrontmatter(text: string | Iterable<string>, mode: "index" 
   let n = 0;
   for (const raw of typeof text === "string" ? linesOf(text) : text) {
     const line = raw.replace(/\r$/, "");
-    // The index mirrors Rust. In a note, an indented rule can belong to a YAML literal.
-    const delimiter = (mode === "note" ? line.trimEnd() : line.trim()) === "---";
+    // Only the index opener accepts leading whitespace and a BOM, as in Rust.
+    const delimiter = n === 0 && mode === "index" ? line.trim() === "---" : isFrontmatterFence(line);
     if (n === 0 && !delimiter) return null;
     if (n > 0 && delimiter) return { lines: out, close: n };
     if (n > 0) out.push(line);

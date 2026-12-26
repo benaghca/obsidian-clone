@@ -1538,11 +1538,21 @@
       "note": "... does not close, so the later --- does. The ... line is then not a key, and the block is source. Same result as no frontmatter, for a different reason."
     },
     {
-      "name": "fences with surrounding spaces",
+      "name": "indented rule without a column-one close",
       "input": [
         "--- ",
         "title: Hello",
         " ---"
+      ],
+      "expected": null,
+      "note": "The closing fence must start in column one. Trailing spaces are allowed."
+    },
+    {
+      "name": "column-one close with trailing spaces",
+      "input": [
+        "--- ",
+        "title: Hello",
+        "--- "
       ],
       "expected": [
         {
@@ -1551,7 +1561,32 @@
           "value": "Hello"
         }
       ],
-      "note": "Both fences match after trim. A trailing space on the opener and a leading space on the closer still close."
+      "note": "The closing fence must start in column one. Trailing spaces are allowed."
+    },
+    {
+      "name": "status below literal with indented rule",
+      "input": [
+        "---",
+        "description: |",
+        "  Intro",
+        "  ---",
+        "  See ^abc",
+        "status: todo",
+        "---",
+        "body"
+      ],
+      "expected": [
+        {
+          "key": "description",
+          "type": "unknown",
+          "value": "|\n  Intro\n  ---\n  See ^abc"
+        },
+        {
+          "key": "status",
+          "type": "text",
+          "value": "todo"
+        }
+      ]
     },
     {
       "name": "four dashes do not close",

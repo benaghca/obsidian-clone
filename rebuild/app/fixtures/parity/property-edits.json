@@ -4,6 +4,42 @@
   "rust": "src-tauri/src/edit.rs",
   "cases": [
     {
+      "name": "insert status below literal with indented rule",
+      "input": "---\ndescription: |\n  Intro\n  ---\n  See ^abc\n\n---\nReal block. ^AbC\n",
+      "edit": {
+        "key": "status",
+        "expect": null,
+        "to": {
+          "type": "text",
+          "value": "Done"
+        }
+      },
+      "expected": {
+        "status": "done",
+        "before": null,
+        "after": "status: Done",
+        "text": "---\ndescription: |\n  Intro\n  ---\n  See ^abc\n\nstatus: Done\n---\nReal block. ^AbC\n"
+      }
+    },
+    {
+      "name": "update status below literal with indented rule",
+      "input": "---\ndescription: |\n  Intro\n  ---\n  See ^abc\n\nstatus: todo\n---\nReal block. ^AbC\n",
+      "edit": {
+        "key": "status",
+        "expect": "status: todo",
+        "to": {
+          "type": "text",
+          "value": "Done"
+        }
+      },
+      "expected": {
+        "status": "done",
+        "before": "status: todo",
+        "after": "status: Done",
+        "text": "---\ndescription: |\n  Intro\n  ---\n  See ^abc\n\nstatus: Done\n---\nReal block. ^AbC\n"
+      }
+    },
+    {
       "name": "plain text",
       "input": "---\nstatus: todo\n---\nbody\n",
       "edit": {
@@ -1056,8 +1092,25 @@
       }
     },
     {
-      "name": "fence with spaces",
+      "name": "indented rule without a column-one close",
       "input": " --- \nother: 1\n --- \nbody",
+      "edit": {
+        "key": "status",
+        "expect": null,
+        "to": {
+          "type": "text",
+          "value": "doing"
+        }
+      },
+      "expected": {
+        "status": "refused",
+        "reason": "Frontmatter is not safely editable",
+        "text": " --- \nother: 1\n --- \nbody"
+      }
+    },
+    {
+      "name": "column-one close with trailing spaces",
+      "input": " --- \nother: 1\n--- \nbody",
       "edit": {
         "key": "status",
         "expect": null,
@@ -1070,7 +1123,7 @@
         "status": "done",
         "before": null,
         "after": "status: doing",
-        "text": " --- \nother: 1\nstatus: doing\n --- \nbody"
+        "text": " --- \nother: 1\nstatus: doing\n--- \nbody"
       }
     },
     {

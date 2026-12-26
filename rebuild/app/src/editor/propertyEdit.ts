@@ -1,5 +1,5 @@
 // K2 reference: compare-and-swap one property's lines, never a whole stale note.
-import { fits, formatProperty, readProperties, typedItems, yamlString, type Change, type Property, type PropertyType } from "./frontmatter";
+import { fits, formatProperty, isFrontmatterFence, readProperties, typedItems, yamlString, type Change, type Property, type PropertyType } from "./frontmatter";
 import type { NoteProperties } from "../api";
 
 export interface PropertyEdit {
@@ -28,7 +28,7 @@ function blockOf(text: string): Block | null | false {
   const lines: Line[] = [];
   for (let at = open.end, n = 1; open.eol && at <= text.length && n <= 2000; n++) {
     const line = lineAt(text, at);
-    if (line.text.trim() === "---") {
+    if (isFrontmatterFence(line.text)) {
       const props = readProperties(lines.map(l => l.text));
       return props ? { open, close: line, lines, props } : false;
     }
@@ -108,6 +108,7 @@ export function editProperty(text: string, edit: PropertyEdit): PropertyEditResu
   else { const at = text.startsWith("\uFEFF") ? 1 : 0; change = { from: at, to: at, insert: `---${eol}${formatted}${eol}---${eol}` }; }
   const result = text.slice(0, change.from) + change.insert + text.slice(change.to), parsed = blockOf(result);
   if (parsed === false) return refused("Edit validation failed");
+  if (block && (!parsed || block.close.text !== parsed.close.text || block.close.eol !== parsed.close.eol)) return refused("Edit validation failed");
   const actual = parsed?.props.find(q => sameKey(q.key, edit.key));
   const actualLines = parsed && actual ? sourceOf(parsed, actual) : null;
   const other = (b: Block | null) => b?.props.filter(q => !sameKey(q.key, edit.key)).map(q => [q.key, sourceOf(b, q)]) ?? [];
