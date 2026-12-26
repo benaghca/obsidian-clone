@@ -221,3 +221,7 @@ A second adoption of a chain that still replays reconstructs each move by the id
 ## Reconciliation r14
 
 A rename shared by two bookmarks is retired only when every bookmark it remembers is accounted for. A reconstruction that moved only one of them no longer treats that as the whole rename: the other one, back on the old path after it had disappeared, is still renamed, including through a chain and inside a group. A different file on that path is left where it is. The rename is retired when every remembered bookmark is at the new path, even if this reconstruction had none of them left to move, and when a drop the snapshot contains took them. One that then comes back on the old path stays there.
+
+## Reconciliation r15
+
+A shared rename chain is retired from the last rename back. When one bookmark has reached the end and a covered drop took the other, the earlier renames follow that consumed rename and are retired with it, including a longer chain and a bookmark nested in the dropped group. A later file that puts the survivor back on the original path leaves it there. A survivor still on the original path, or still short of a later rename the snapshot has not contained, keeps the chain, and a further file is renamed through.

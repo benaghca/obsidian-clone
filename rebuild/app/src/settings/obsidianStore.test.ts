@@ -3137,6 +3137,224 @@ test("a shared rename a covered drop took is retired for every bookmark it remem
   }
 });
 
+test("a shared rename chain a covered drop took stays retired when the survivor returns", async () => {
+  // A is at the root and B is inside G. Both are X.md and differ in ctime. Rename X to W and
+  // W to Z, drop G, and the flush matches. A later file has A already at Z, G gone, and a
+  // different file at W. The whole chain is consumed: the second rename because A reached Z
+  // and the drop took B, and the first because that consumed rename carried A there. A coming
+  // back at X stays, and so does the file at W. The first rename used to remain and move A to W.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const other = file("W.md", 9);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const retired = await adopt([file("Z.md", 1), other, y], file("V.md", 6));
+    expect(onDisk()).toEqual(retired);
+    expect(settings.bookmarks).toEqual(retired);
+    const back = await adopt([a, other, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+    const again = await adopt([a, other, y, file("V.md", 6), file("U.md", 7)], file("S.md", 4));
+    expect(onDisk()).toEqual(again);
+    expect(settings.bookmarks).toEqual(again);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a longer shared rename chain a covered drop took stays retired when the survivor returns", async () => {
+  // The same root bookmark and covered group, renamed X to W, W to Q and Q to Z. Adopting A
+  // already at Z consumes every rename in the chain. A later file puts A back at X, with
+  // different files on W and on Q. None of them move.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const atW = file("W.md", 9);
+  const atQ = file("Q.md", 8);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Q.md" }]);
+    settings.editBookmarks([{ op: "move", from: "Q.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const retired = await adopt([file("Z.md", 1), atW, atQ, y], file("V.md", 6));
+    expect(onDisk()).toEqual(retired);
+    expect(settings.bookmarks).toEqual(retired);
+    const back = await adopt([a, atW, atQ, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a nested shared rename chain a covered drop took stays retired when the survivor returns", async () => {
+  // B sits in H, and H sits in G. A is at the root. Both share X.md. The chain renames them
+  // to W and then to Z, then G is dropped, and the flush matches. A at Z retires the chain,
+  // including through the nested drop. A coming back at X stays beside a different file at W.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const other = file("W.md", 9);
+  const groupH = { type: "group" as const, ctime: 11, title: "H", items: [b] };
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, groupG, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const retired = await adopt([file("Z.md", 1), other, y], file("V.md", 6));
+    expect(onDisk()).toEqual(retired);
+    expect(settings.bookmarks).toEqual(retired);
+    const back = await adopt([a, other, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a shared rename chain a covered drop did not finish still renames the survivor", async () => {
+  // The same chain and drop. The later file has A back at X and a different file at W, with G
+  // gone. The drop took B, but A has not landed, so the chain renames A through to Z and leaves
+  // the file at W. A further file with A still at X renames it again: the chain was not retired.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const other = file("W.md", 9);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const planted = await adopt([a, other, y], file("V.md", 6));
+    expect(onDisk()).toEqual(planted);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), other, y, file("V.md", 6)]);
+    const again = await adopt([a, other, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(again);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), other, y, file("V.md", 6), file("U.md", 7)]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a shared rename chain stays while the survivor is still short of a later rename", async () => {
+  // The same chain and drop. The later file has A at W, the first rename's destination, and G
+  // gone. The second rename has not landed, so the first stays too. Replaying carries A on to Z.
+  // A file that then puts A back at X is carried through the whole chain. Retiring the first
+  // rename early used to leave A at X.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const midway = await adopt([file("W.md", 1), y], file("V.md", 6));
+    expect(onDisk()).toEqual(midway);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), y, file("V.md", 6)]);
+    const back = await adopt([a, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), y, file("V.md", 6), file("U.md", 7)]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

@@ -683,8 +683,11 @@ export class SettingsStore {
    * every bookmark it remembers, not only the ones this reconstruction moved. One that is
    * back on the old path keeps it, including after it had disappeared. It is retired when
    * every remembered bookmark is at the new path, or a removal the snapshot contains took
-   * it. A placement floor is per bookmark, creation time included, so another file with the
-   * same path keeps a move of its own.
+   * it. A chain walks those renames from the last one back. A later rename this snapshot
+   * consumed still counts, so the earlier one is retired once every bookmark it remembers
+   * reached that later destination or was taken by the drop. A survivor the later rename
+   * has not contained keeps the earlier one. A placement floor is per bookmark, creation
+   * time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -789,6 +792,8 @@ export class SettingsStore {
    * reused a path is not added to it. An identity this list does not hold is not dropped from it.
    * Containment of a rename uses that whole memory. A reconstruction that moved only some of
    * the bookmarks does not retire it while another remembered bookmark is still unaccounted for.
+   * A chain is judged from its last rename back, so an earlier rename follows one a covered
+   * drop already consumed. A survivor that later rename has not contained keeps the earlier one.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp> } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -860,7 +865,9 @@ export class SettingsStore {
    * the old path is a different one, and replaying the rename would change it. The same bookmark still
    * at that path keeps the rename, and so does one of several the rename remembers when this
    * reconstruction moved only the others. The rename is dropped once every remembered bookmark
-   * is at the new path or was taken by a removal the snapshot contains.
+   * is at the new path or was taken by a removal the snapshot contains. An earlier rename in
+   * a chain is dropped the same way once a later consumed rename carried every survivor to
+   * its destination, or the drop took them. One that later rename has not contained stays.
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -1412,6 +1419,9 @@ function identityInList(items: readonly unknown[], item: Record<string, unknown>
  * or the name. The set is every bookmark this move remembers, not only the ones this
  * reconstruction placed at the new path. One of them still on the old path, or missing
  * without a removal that took it, keeps the rename. All of them at the new path retires it.
+ * A chain that a covered drop split, one bookmark at the end and another taken by the drop,
+ * is not contained here: the taken bookmark is not at the new path. Consumption retires that
+ * chain from the last rename back.
  */
 function movedEffectContained(
   op: Extract<BookmarkOp, { op: "move" }>,
@@ -1425,7 +1435,7 @@ function movedEffectContained(
   return identitiesAccountedAtDestination(known, op, snapshot, subsequent);
 }
 
-/** Every remembered bookmark is at the move's destination, followed through later contained moves. */
+/** Every remembered bookmark is at the move's destination, followed through later resolved moves. */
 function identitiesAccountedAtDestination(
   identities: readonly Record<string, unknown>[],
   op: Extract<BookmarkOp, { op: "move" }>,
@@ -1451,6 +1461,11 @@ function identitiesAccountedAtDestination(
  * The set is every bookmark the move remembers, including one this reconstruction did not
  * move. One of them still on the old path keeps the rename. A bookmark the removal did not
  * take, and that is not already at the new path, keeps it too.
+ *
+ * Judged from the last rename back. A later rename this pass already consumed is followed,
+ * so an earlier one in the chain is consumed once every bookmark it remembers reached that
+ * later destination or was taken by the drop. A survivor a later rename has not contained,
+ * still short of that rename, keeps the earlier one.
  */
 function movesConsumedByCoveredRemoval(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
@@ -1459,16 +1474,21 @@ function movesConsumedByCoveredRemoval(
   remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
 ): Set<BookmarkOp> {
   const consumed = new Set<BookmarkOp>();
-  for (let index = 0; index < steps.length; index++) {
+  for (let index = steps.length - 1; index >= 0; index--) {
     const step = steps[index];
     const op = step.op;
     if (op.op !== "move" || landed.has(op)) continue;
     const known = remembered?.get(op) ?? createdByMove(step.before, step.after, op);
     if (!known.length || known.some((item) => sameIdentityAt(snapshot, op.from, item))) continue;
-    const subsequent = laterContainedOps(steps, index, landed);
+    const subsequent = laterContainedOps(steps, index, landed, consumed);
     const taken = known.every((item) => {
-      // Already at the destination: this identity has landed, even if another was removed.
-      if (identitiesAccountedAtDestination([item], op, snapshot, subsequent)) return true;
+      // At the destination, followed through later renames this pass already resolved.
+      // One of those that is still open would move this survivor again, so this rename stays.
+      if (identitiesAccountedAtDestination([item], op, snapshot, subsequent)) {
+        const followed = followTreePath(item, subsequent);
+        const path = typeof followed.path === "string" ? followed.path : "";
+        return !unresolvedMoveRenames(steps, index, path, item, landed, consumed, remembered);
+      }
       if (identityInList(snapshot, item)) return false;
       let tracked: Record<string, unknown> = { ...item };
       for (let later = index + 1; later < steps.length; later++) {
@@ -1487,11 +1507,54 @@ function movesConsumedByCoveredRemoval(
   return consumed;
 }
 
-/** Ops after `index` that the snapshot contains, in replay order. */
-function laterContainedOps(steps: readonly { op: BookmarkOp }[], index: number, landed: Set<BookmarkOp>): BookmarkOp[] {
+/**
+ * Ops after `index` that are already resolved, in replay order. `consumed` holds renames
+ * resolved later in a last-to-first walk, so an earlier rename can follow them.
+ */
+function laterContainedOps(
+  steps: readonly { op: BookmarkOp }[],
+  index: number,
+  landed: Set<BookmarkOp>,
+  consumed?: Set<BookmarkOp>,
+): BookmarkOp[] {
   const ops: BookmarkOp[] = [];
-  for (let later = index + 1; later < steps.length; later++) if (landed.has(steps[later].op)) ops.push(steps[later].op);
+  for (let later = index + 1; later < steps.length; later++) {
+    const op = steps[later].op;
+    if (landed.has(op) || consumed?.has(op)) ops.push(op);
+  }
   return ops;
+}
+
+/**
+ * A later rename that has not landed or been consumed still moves `item` from `path`.
+ * The earlier rename stays: that survivor is not contained yet. Creation time tells it
+ * from a different bookmark that reused the path.
+ */
+function unresolvedMoveRenames(
+  steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
+  index: number,
+  path: string,
+  item: Record<string, unknown>,
+  landed: Set<BookmarkOp>,
+  consumed: Set<BookmarkOp>,
+  remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+): boolean {
+  for (let later = index + 1; later < steps.length; later++) {
+    const next = steps[later];
+    if (next.op.op !== "move" || landed.has(next.op) || consumed.has(next.op)) continue;
+    if (next.op.from !== path) continue;
+    const known = remembered?.get(next.op) ?? createdByMove(next.before, next.after, next.op);
+    if (known.some((other) => sameCreatedBookmark(other, item))) return true;
+  }
+  return false;
+}
+
+/** The same moved bookmark across a chain: type, creation time and heading. The path each rename recorded differs. */
+function sameCreatedBookmark(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a.type !== b.type) return false;
+  if ((a.subpath ?? "") !== (b.subpath ?? "")) return false;
+  if (a.ctime == null || b.ctime == null) return a.ctime == null && b.ctime == null;
+  return a.ctime === b.ctime;
 }
 
 /** True when `drop` removed `tracked`, the dropped entry itself or a descendant, nested groups included. */
