@@ -3,10 +3,12 @@
 // `window.print()` named the file output.pdf in the process's current folder.
 import { afterEach, expect, test, vi } from "vitest";
 
-const { invoke, print } = vi.hoisted(() => {
+const { invoke, print, classes } = vi.hoisted(() => {
+  const classes = new Set<string>();
+  const body = { classList: { add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name) } };
   const print = vi.fn();
-  Object.assign(globalThis, { window: { __TAURI_INTERNALS__: {}, print }, document: { title: "Meeting notes - Vault - Grove" } });
-  return { invoke: vi.fn(), print };
+  Object.assign(globalThis, { window: { __TAURI_INTERNALS__: {}, print }, document: { body, title: "Meeting notes - Vault - Grove" } });
+  return { invoke: vi.fn(), print, classes };
 });
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -19,16 +21,23 @@ afterEach(() => {
 });
 
 test("the desktop app prints through print_pdf with the note's name, not window.print()", async () => {
-  invoke.mockResolvedValue(true);
+  invoke.mockImplementation(async () => {
+    expect(classes.has("print-webkitgtk")).toBe(true);
+    return true;
+  });
   await api.printPdf("Meeting notes");
   expect(invoke).toHaveBeenCalledWith("print_pdf", { name: "Meeting notes" });
   expect(print).not.toHaveBeenCalled();
+  expect(classes.has("print-webkitgtk")).toBe(false);
 });
 
 test("where print_pdf is not available (Windows), window.print() runs with the note's name as the title", async () => {
   invoke.mockResolvedValue(false);
   let title = "";
-  print.mockImplementation(() => (title = document.title));
+  print.mockImplementation(() => {
+    expect(classes.has("print-webkitgtk")).toBe(false);
+    title = document.title;
+  });
   await api.printPdf("Meeting notes");
   expect(print).toHaveBeenCalledOnce();
   expect(title).toBe("Meeting notes");
@@ -39,4 +48,5 @@ test("a failed print_pdf rejects and does not print again", async () => {
   invoke.mockRejectedValue("Error printing");
   await expect(api.printPdf("Meeting notes")).rejects.toBe("Error printing");
   expect(print).not.toHaveBeenCalled();
+  expect(classes.has("print-webkitgtk")).toBe(false);
 });

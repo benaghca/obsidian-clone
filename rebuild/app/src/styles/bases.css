@@ -149,6 +149,8 @@
 .bases-config-header button { display: flex; border: 0; padding: 2px; background: transparent; color: var(--text-muted); cursor: pointer; }
 .bases-config label { display: flex; flex-direction: column; gap: 6px; }
 .bases-config input, .bases-config select { width: 100%; height: 28px; padding: 4px 6px; font: inherit; color: var(--text-normal); border: 1px solid var(--background-modifier-border); border-radius: 4px; background: var(--background-primary); }
+/* WebKit pads a native select inside as well: with ours too, its text was cut in half. */
+.bases-config select { padding-block: 0; }
 
 /* A base drawn in a note (bases/embed.ts): the tab's view, at a capped height
    that scrolls inside. A ```base block is a direct child of .cm-content, so

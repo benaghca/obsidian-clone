@@ -13,7 +13,7 @@
 // or ![[X.base]] / ![[X.base#View]]) is drawn by the app (bases/embed.ts),
 // with `this` as the note it is in.
 
-import { EditorSelection, type EditorState, MapMode, StateEffect, StateField, type Text, type Transaction } from "@codemirror/state";
+import { EditorSelection, type EditorState, MapMode, StateEffect, StateField, Text, type Transaction } from "@codemirror/state";
 import { type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import { DocInput, syntaxTree } from "@codemirror/language";
 import { type ChangedRange, NodeType, type SyntaxNodeRef, Tree, TreeBuffer, TreeFragment } from "@lezer/common";
@@ -24,9 +24,10 @@ import { dragPointer, h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { fileName, noteName } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
+import { pdfAt, pdfPlace } from "../pdfPlace";
 import { frontmatterField, splitFrontmatter } from "./frontmatter";
 import { type BaseEmbed, editorHost, type EmbedHost } from "./host";
-import { codeFenceMask, headingLabel, headingTarget } from "./headings";
+import { findBlock, findHeading, isBlockTarget, looseBlock, type NoteHeading, noteHeadings } from "./headings";
 import { zoomImage } from "./imageZoom";
 import { DrawnWidget, editAt, editButton, isLinkEvent, onDestroy, readingMode, release, render, sourceSpan, widgetAction } from "./render";
 import { calloutHeader, calloutParts } from "./calloutText";
@@ -62,61 +63,42 @@ export interface NotePart {
 
 /**
  * The part of a note an embed's #subpath shows: a heading's section (to the
- * next heading of its level or above), or for "^id" that block. An inline id
- * is the paragraph ending in " ^id", without the id. A standalone id is the
- * block above it; blank lines in between are skipped, and a code fence is
- * the whole fence. Ids inside a code fence are not ids. A standalone id on
- * the first line is an empty block at line 0. Null if there is no such
- * heading or block.
+ * next heading of its level or above), or for "^id" that block without the
+ * id (`findBlock`). Null if there is no such heading or block. `text` is the
+ * note's without its properties.
  */
 export function embedSection(text: string, sub: string): NotePart | null {
-  const lines = text.split("\n");
-  if (sub.startsWith("^")) {
-    const mark = ` ^${sub.slice(1)}`;
-    const fenced = codeFenceMask(lines);
-    let at = -1;
-    for (let i = 0; i < lines.length; i++) {
-      if (fenced.inside[i]) continue;
-      if (lines[i].trimEnd().endsWith(mark) || lines[i].trim() === sub) { at = i; break; }
-    }
-    if (at < 0) return null;
-    const inPara = (i: number) => !fenced.inside[i] && !!lines[i].trim() && !/^#{1,6}\s/.test(lines[i]);
-    let a = at;
-    let b = at;
-    if (lines[at].trim() === sub) {
-      b--;
-      while (b >= 0 && !lines[b].trim()) b--;
-      // Line 1 has no block above it, but the id is still there.
-      if (b < 0) return at === 0 ? { text: "", line: 0 } : null;
-      a = b;
-      if (fenced.inside[a]) a = fenced.start[a];
-      else while (a > 0 && inPara(a - 1)) a--;
-    } else {
-      while (a > 0 && inPara(a - 1)) a--;
-      while (b + 1 < lines.length && inPara(b + 1)) b++;
-      lines[at] = lines[at].trimEnd().slice(0, -mark.length);
-    }
-    return { text: lines.slice(a, b + 1).join("\n"), line: a };
-  }
-  const want = headingTarget(sub.split("#").pop()!).toLowerCase();
-  let start = -1;
-  let level = 0;
-  let fence = false;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*(```|~~~)/.test(lines[i])) fence = !fence;
-    const m = fence ? null : /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(lines[i]);
-    if (!m) continue;
-    if (start < 0 && headingTarget(headingLabel(lines[i])).toLowerCase() === want) {
-      start = i;
-      level = m[1].length;
-    } else if (start >= 0 && m[1].length <= level) return { text: lines.slice(start, i).join("\n").trimEnd(), line: start };
-  }
-  return start < 0 ? null : { text: lines.slice(start).join("\n").trimEnd(), line: start };
+  const lines = text.split("\n"), doc = Text.of(lines), headings = headingsOf(text, doc);
+  const heading = () => headingPart(lines, doc, headings, sub);
+  const block = () => blockPart(lines, headings, looseBlock(sub));
+  return isBlockTarget(sub) ? block() ?? heading() : heading() ?? block();
+}
+
+let parsedLast: { text: string; headings: NoteHeading[] } | null = null;
+/** A note's headings, kept for the next embed of it: a board can show many parts of one note. */
+function headingsOf(text: string, doc: Text): NoteHeading[] {
+  if (parsedLast?.text !== text) parsedLast = { text, headings: noteHeadings(markdownSyntax.language.parser.parse(text), doc) };
+  return parsedLast!.headings;
+}
+
+function headingPart(lines: string[], doc: Text, headings: NoteHeading[], sub: string): NotePart | null {
+  const heading = findHeading(headings, sub);
+  if (!heading) return null;
+  const end = headings.find((h) => h.from > heading.from && h.level <= heading.level)?.from;
+  const line = doc.lineAt(heading.from).number - 1;
+  return { text: lines.slice(line, end === undefined ? undefined : doc.lineAt(end).number - 1).join("\n").trimEnd(), line };
+}
+
+function blockPart(lines: string[], headings: NoteHeading[], id: string | undefined): NotePart | null {
+  const block = id ? findBlock(lines, headings, id) : null;
+  if (!block) return null;
+  if (!block.alone) lines[block.at] = lines[block.at].trimEnd().slice(0, -id!.length - 1);
+  return { text: lines.slice(block.first, block.last + 1).join("\n"), line: block.first };
 }
 
 /** What an embed of a note shows (#subpath: its section), without the frontmatter. */
 export function embedPart(text: string, sub: string): NotePart | null {
-  const fm = splitFrontmatter(text);
+  const fm = splitFrontmatter(text, "note");
   const skip = fm ? fm.close + 1 : 0;
   const body = { text: fm ? text.split("\n").slice(skip).join("\n") : text, line: 0 };
   const part = sub ? embedSection(body.text, sub) : body;
@@ -813,7 +795,10 @@ export class PdfWidget extends DrawnWidget {
     const frame = createPdfFrame(fileName(path));
     // A |width is the most it takes: never wider than the note (see blocks.css).
     if (size.width) frame.style.maxWidth = `${size.width}px`;
-    if (size.height) frame.style.height = `${size.height}px`;
+    // "#page=2&height=300" after the name: the page it opens at, and its height, as in Obsidian.
+    const place = pdfPlace(this.src);
+    const height = size.height ?? place.height;
+    if (height) frame.style.height = `${height}px`;
     const actions = editButton();
     const dom = h("span", { class: "internal-embed block-embed pdf-embed" }, actions);
     actions.addEventListener("mousedown", (e) => {
@@ -841,7 +826,8 @@ export class PdfWidget extends DrawnWidget {
         (url) => {
           if (held !== mine) return;
           dom.replaceChildren(frame, actions);
-          showPdf(frame, url);
+          // Page 1 without one: the viewer would go to where the file was last left, in its tab or another embed.
+          showPdf(frame, pdfAt(url, place.page ?? 1));
           dom.classList.add("is-loaded");
         },
         (err) => held === mine && fail(mediaFailText(err, "pdf")),

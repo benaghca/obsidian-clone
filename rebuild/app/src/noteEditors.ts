@@ -15,7 +15,7 @@
 import { history, historyField, isolateHistory, redo, undo } from "@codemirror/commands";
 import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { syntaxTree } from "@codemirror/language";
+import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
 import { retryDelay } from "./fileSave";
@@ -31,6 +31,7 @@ import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { merge3 } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
+import { moveFolds, rememberFolds, withFolds } from "./editor/foldMemory";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
 import { commitPropertyDraft, leaveDate } from "./editor/properties";
 import { historyAfter } from "./editor/reloadHistory";
@@ -281,7 +282,7 @@ export class NoteEditors {
     this.events.shown(group, path);
     if (path && pane.scroller) {
       const top = memoryOf(tab, path)?.scrollTop;
-      if (top !== null) pane.scroller.scrollTop = top ?? this.scrollTops.get(path) ?? 0;
+      if (top !== null) this.scrollTo(group, top ?? this.scrollTops.get(path) ?? 0);
     }
     return true;
   }
@@ -466,6 +467,18 @@ export class NoteEditors {
     for (const pane of this.panes.values()) if (pane.path) this.applyConfig(pane.view);
   }
 
+  /** How far a group's note is scrolled, and back there. */
+  scrollTop(group: Group): number | undefined {
+    return this.pane(group).scroller?.scrollTop;
+  }
+  scrollTo(group: Group, top: number) {
+    const { scroller, view } = this.pane(group);
+    if (!scroller) return;
+    scroller.scrollTop = top;
+    // A note just swapped in is not measured yet, and its first layout can clamp the scroll: again once it is, before it is drawn.
+    view.requestMeasure({ read: () => scroller.scrollTop, write: (at) => { if (at < top) scroller.scrollTop = top; } });
+  }
+
   /** The start of the first line in view in a group's editor, or null at the very top. */
   topLine(group: Group): number | null {
     const { scroller, view } = this.pane(group);
@@ -487,8 +500,11 @@ export class NoteEditors {
   private dispatch(trs: readonly Transaction[], view: EditorView) {
     // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
     if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
+    const folds = foldedRanges(view.state);
     view.update(trs);
     if (trs.some((tr) => tr.selection || tr.docChanged)) this.events.selected?.(view);
+    // Folded or unfolded: remembered now. Folds an edit moved are remembered with the note's save.
+    if (foldedRanges(view.state) !== folds && !trs.some((tr) => tr.docChanged)) this.keepFolds(this.paneOfView.get(view)?.path, view.state);
     // A PDF embed held or shown in one pane is held or shown in every pane of the note.
     const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
     if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;
@@ -505,6 +521,10 @@ export class NoteEditors {
       if (!tr.isUserEvent("external")) this.noteEdited(path);
     }
     this.events.changed();
+  }
+
+  private keepFolds(path: string | null | undefined, state = path ? (this.owners.get(path)?.state ?? this.states.get(path)) : undefined) {
+    if (path && state) rememberFolds(pageVault(), path, state);
   }
 
   /** Copy a change to every other pane showing the note. */
@@ -571,7 +591,7 @@ export class NoteEditors {
       const installed = this.states.get(path);
       if (installed) return installed;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
-      const created = createNoteState({ doc, host: this.host, extensions: this.mirrorKeys });
+      const created = withFolds(pageVault(), path, createNoteState({ doc, host: this.host, extensions: this.mirrorKeys }));
       const raced = this.states.get(path);
       if (raced) return raced;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
@@ -764,6 +784,7 @@ export class NoteEditors {
     });
     // Undo and redo steps that overlap or touch the outside edit cannot be mapped across it safely.
     this.keepHistory(path, sync);
+    this.keepFolds(path);
     this.events.saved(path); // Refresh cached previews after canonical text has reloaded.
   }
 
@@ -892,6 +913,7 @@ export class NoteEditors {
       this.slots.set(slot.path, slot);
     }
     for (const pane of this.panes.values()) if (pane.path) pane.path = swap(pane.path);
+    moveFolds(pageVault(), (path) => (under(path) ? swap(path) : path));
   }
 
   private rekey<T>(map: Map<string, T>, under: (path: string) => boolean, swap: (path: string) => string) {
@@ -909,6 +931,7 @@ export class NoteEditors {
     for (const p of [...this.scrollTops.keys()].filter(under)) this.scrollTops.delete(p);
     for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
     this.dropSaves(under);
+    moveFolds(pageVault(), (path) => (under(path) ? null : path));
   }
 
   private dropSaves(under: (path: string) => boolean) {
@@ -1163,6 +1186,7 @@ export class NoteEditors {
     slot.expectPending = false;
     this.dirty.delete(landed);
     this.retryAttempt.delete(landed);
+    this.keepFolds(landed);
     this.events.saved(landed);
     this.tellSaveNotice(() => this.saveNotices.landed(landed));
     return true;

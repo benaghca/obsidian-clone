@@ -16,7 +16,7 @@ import { fileName, parentDir } from "../paths";
 import { sourceVault } from "../vaultRoot";
 import { submitBytes } from "../vaultWrite";
 import type { Workspace } from "../workspace";
-import type { Value } from "./expression";
+import { shownItems, shownValue, type Value } from "./expression";
 import { baseNotice } from "./notice";
 import { propOf } from "./model";
 
@@ -27,7 +27,7 @@ const LIST_TYPES = new Set<PropertyType>(["list", "tags", "aliases"]);
 /** A list item as its pill reads: `[[Note|Alias]]` shows Alias, `[[Note]]` shows Note. */
 const pillText = (item: string) => { const link = /^\[\[([^\]|#]+)[^\]|]*(?:\|([^\]]*))?\]\]$/.exec(item); return link ? link[2] ?? link[1] : item; };
 /** A date the view reformats (file.mtime/ctime, UTC values), else as written. */
-const dateText = (value: Value) => /Z$/.test(String(value)) ? formatDate(new Date(String(value)), "YYYY-MM-DDTHH:mm:ss") : String(value);
+const dateText = (value: Value) => { const text = shownValue(value); return /Z$/.test(text) ? formatDate(new Date(text), "YYYY-MM-DDTHH:mm:ss") : text; };
 
 /**
  * The text a table cell (view.ts `cell`) or a card value shows for `value`,
@@ -47,7 +47,7 @@ export function shownText(key: string, value: Value, prop: Property | undefined,
   if (value === null || value === undefined || value === "") return "";
   if (kind === "date" || kind === "datetime") return dateText(value);
   if (typeof value === "boolean") return value ? "true" : "false";
-  if (Array.isArray(value)) return value.map(item => String(item ?? "")).join(", ");
+  if (Array.isArray(value)) return shownItems(value.map(item => item ?? "")).join(", ");
   return String(value);
 }
 

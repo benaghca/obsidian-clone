@@ -19,6 +19,10 @@
 // a heading or list among them shows as text; and a `$$` line directly under
 // text starts a new paragraph. That keeps edits in step with a fresh parse.
 // `\[` opens a multi-line block only when it is alone on its line.
+//
+// A block may stand under a list item, indented as its text is, as in
+// Obsidian (S1208 TG): it ends where the item does. One that starts on the
+// bullet's own line, and one in a quote, stay text.
 
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Text } from "@codemirror/state";
@@ -39,6 +43,16 @@ const INLINE_PAREN = /^\\\(((?:\\.|[^\\\n])+?)\\\)/;
 type Input = { length: number; read(from: number, to: number): string };
 
 const FENCE = /^\s*(?:```|~~~)/;
+/** The width of a line's leading blanks, tabs to the next multiple of four, as the parser counts them. */
+function indentOf(line: string): number {
+  let col = 0;
+  for (const ch of line) {
+    if (ch === " ") col++;
+    else if (ch === "\t") col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
 /** Most lines a block may span. */
 const BLOCK_LINES = 2000;
 
@@ -62,9 +76,10 @@ type Close =
  * unclosed `$$` cannot pair with a `$$` further down the note and swallow what lies between.
  * Without a closer the result says how far the search read, so the parser can take those lines as
  * one paragraph: an edit anywhere in them then reparses them (Lezer reuses only untouched nodes).
- * Null when the opening line is inline math or text on its own ("$$a$$ and more").
+ * Null when the opening line is inline math or text on its own ("$$a$$ and more"). `indent`: under a
+ * list item, where its text starts; a line further left has left the item.
  */
-function findClose(input: Input, from: number, open: number, token: string): Close | null {
+function findClose(input: Input, from: number, open: number, token: string, indent: number): Close | null {
   let pos = from + open;
   let last = pos;
   for (let n = 0; n < BLOCK_LINES && pos <= input.length; n++) {
@@ -90,7 +105,7 @@ function findClose(input: Input, from: number, open: number, token: string): Clo
       // `\[TODO] tidy up` is an escaped bracket in prose, not a block: a multi-line `\[` has it alone on its line.
       if (token === "\\]" && trimmed.trim() !== "") return null;
     } else {
-      if (trimmed.trim() === "" || FENCE.test(trimmed) || (trimmed.trimStart().startsWith("%%") && !trimmed.trimStart().slice(2).includes("%%"))) break;
+      if (trimmed.trim() === "" || indentOf(line) < indent || FENCE.test(trimmed) || (trimmed.trimStart().startsWith("%%") && !trimmed.trimStart().slice(2).includes("%%"))) break;
       if (closes(trimmed, token)) return { closed: true, to: pos + trimmed.length };
     }
     last = end;
@@ -100,6 +115,13 @@ function findClose(input: Input, from: number, open: number, token: string): Clo
 }
 
 const opensBlock = (line: Line) => line.text.startsWith("$$", line.pos) || line.text.startsWith("\\[", line.pos);
+
+/** Whether a block may open on this line: at the top level, or on a line of its own under a list item (all its contexts are lists). */
+function mayOpen(cx: BlockContext, line: Line): boolean {
+  if (cx.depth <= 1 || !line.baseIndent) return cx.depth <= 1;
+  for (let d = 1; d < cx.depth; d++) if (!/^(?:BulletList|OrderedList|ListItem)$/.test(cx.parentType(d).name)) return false;
+  return !line.text.slice(0, line.pos).trim();
+}
 
 /** The parse context's input, which the typings keep private. */
 const inputOf = (cx: BlockContext) => (cx as unknown as { input: Input }).input;
@@ -135,13 +157,12 @@ export const MathSyntax: MarkdownConfig = {
       name: "MathBlock",
       before: "FencedCode",
       parse(cx: BlockContext, line: Line) {
-        // Top level only: a formula in a list or a quote stays text that Live Preview does not draw.
-        if (cx.depth > 1 || !opensBlock(line)) return false;
+        if (!opensBlock(line) || !mayOpen(cx, line)) return false;
         const open = 2;
         const token = line.text.startsWith("$$", line.pos) ? "$$" : "\\]";
         const from = cx.lineStart + line.pos;
         const input = inputOf(cx);
-        const close = findClose(input, from, open, token);
+        const close = findClose(input, from, open, token, line.baseIndent);
         if (!close) return false;
         // Take in the lines up to the one where the search ended.
         while (cx.lineStart + line.text.length < close.to) {
@@ -161,10 +182,10 @@ export const MathSyntax: MarkdownConfig = {
       // A `$$` line right under a line of text starts a block there, as a fence does, whether or
       // not it closes: the paragraph above then never depends on lines further down.
       endLeaf(cx: BlockContext, line: Line) {
-        // Inside a list the line only ends the item when it is not indented under it.
-        if (!opensBlock(line) || (cx.depth > 1 && line.baseIndent > 0)) return false;
+        // One not indented under a list's item ends the item.
+        if (!opensBlock(line) || (line.baseIndent > 0 && !mayOpen(cx, line))) return false;
         const token = line.text.startsWith("$$", line.pos) ? "$$" : "\\]";
-        return findClose(inputOf(cx), cx.lineStart + line.pos, 2, token) !== null;
+        return findClose(inputOf(cx), cx.lineStart + line.pos, 2, token, line.baseIndent) !== null;
       },
     },
   ],

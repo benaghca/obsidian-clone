@@ -4,7 +4,7 @@
 import { acceptCompletion, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from "@codemirror/commands";
 import { getSearchQuery, openSearchPanel, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
-import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type Text } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type StateCommand, type Text, type Transaction } from "@codemirror/state";
 import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, ViewPlugin } from "@codemirror/view";
 import { h } from "../shell/dom";
 import { icon } from "../shell/icons";
@@ -262,7 +262,29 @@ interface NoteStateOptions {
  * Its Enter keeps a nonbreaking space next to the caret (S1208 SE r4): it would delete it with the blanks there.
  */
 const quiet = new Set(["Alt-ArrowUp", "Alt-ArrowDown", "Mod-Enter"]);
-const enter = keepingOddSpaces(insertNewlineAndIndent);
+const enter = keepingOddSpaces((target) => newlineAsIndented(target));
+
+/**
+ * CodeMirror's Enter writes the line's indent again in the unit set for Tab. With tabs (the default) that put a tab
+ * under a line of code indented with four spaces, which Python refuses to read. Under a line indented with spaces
+ * the new one is too, whatever Tab writes (S1208 TG).
+ */
+export const newlineAsIndented: StateCommand = ({ state, dispatch }) => {
+  const spaced = (at: number) => /^ +(?=[^ \t]|$)/.test(state.doc.lineAt(at).text);
+  if (!state.selection.ranges.some((range) => spaced(range.from))) return insertNewlineAndIndent({ state, dispatch });
+  if (state.readOnly) return false;
+  const edits = state.changeByRange((range) => {
+    const made: Transaction[] = [];
+    insertNewlineAndIndent({ state: state.update({ selection: EditorSelection.single(range.anchor, range.head) }).state, dispatch: (tr) => void made.push(tr) });
+    const change = { from: range.from, to: range.to, insert: "" };
+    made[0].changes.iterChanges((from, to, _fromB, _toB, text) => Object.assign(change, { from, to, insert: text.toString() }));
+    const written = (text: string) => (spaced(range.from) ? text.replace(/\t/g, " ".repeat(state.tabSize)) : text);
+    const caret = change.from + written(change.insert.slice(0, made[0].newSelection.main.head - change.from)).length;
+    return { changes: { ...change, insert: written(change.insert) }, range: EditorSelection.cursor(caret) };
+  });
+  dispatch(state.update(edits, { scrollIntoView: true, userEvent: "input" }));
+  return true;
+};
 export const noteKeymap: readonly KeyBinding[] = [
   { key: "Mod-Enter", run: () => true },
   { key: "Alt-ArrowUp", run: () => true },

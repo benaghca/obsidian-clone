@@ -76,6 +76,35 @@ test("embed targets and their sections", () => {
   expect(embedSection("```\n# not a heading\n```\n# Real\nyes", "not a heading")).toBeNull();
 });
 
+test("an embed shows the section a link jumps to", () => {
+  const hash = "## C# notes\nsharp", plain = "## C notes\nplain", under = "C notes\n---\nunderlined";
+  expect(embedSection(`${hash}\n${plain}`, "C notes")).toEqual({ text: plain, line: 2 });
+  expect(embedSection(`${hash}\n${plain}`, "C# notes")).toEqual({ text: hash, line: 0 });
+  expect(embedSection(`${plain}\n${hash}`, "C notes")).toEqual({ text: plain, line: 0 });
+  expect(embedSection(`${plain}\n${hash}`, "C# notes")).toEqual({ text: hash, line: 2 });
+  expect(embedSection(`${hash}\n\n${under}\n### Deeper\n# Next`, "C notes")).toEqual({ text: `${under}\n### Deeper`, line: 3 });
+  expect(embedSection(hash, "C notes")).toEqual({ text: hash, line: 0 });
+  const caret = "Intro.\n\n^start pattern\n---\nbody\n\nText ^abc\n\nMore ^my_id";
+  expect(embedSection(caret, "^start pattern")).toEqual({ text: caret.slice(8), line: 2 });
+  expect(embedSection(caret, "^abc")?.text).toBe("Text");
+  expect(embedSection(caret, "^my_id")?.text).toBe("More");
+  expect(embedSection(caret, "^nope at all")).toBeNull();
+});
+
+test("an embedded block is not looked for in a heading's text", () => {
+  expect(embedSection("^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^abc\n", "^abc")).toEqual({ text: "Real block.", line: 7 });
+  expect(embedSection("## ^abc\n\nReal block.\n\n^abc\n", "^abc")).toEqual({ text: "Real block.", line: 2 });
+  expect(embedSection("^abc\nmore\n---\n\nReal block. ^abc", "^abc")).toEqual({ text: "Real block.", line: 4 });
+  expect(embedSection("## Title ^abc\n\nLater. ^abc", "^abc")?.text).toBe("## Title");
+  expect(embedSection("Title\n^abc\n---\n", "^abc")?.text).toBe("Title");
+  // In another case, its own spelling taken off with it.
+  expect(embedSection("^abc\n---\n\nHERE\n\n## abc\n\nReal block. ^AbC\n", "^abc")).toEqual({ text: "Real block.", line: 7 });
+  expect(embedSection("^abc\n---\n\nHERE\n\nReal block.\n\n^AbC\n", "^abc")).toEqual({ text: "Real block.", line: 5 });
+  expect(["^ABC", "^abc", "^Abc", "^aBC"].map((id) => embedSection("One. ^ABC\n\nTwo. ^abc\n\nThree.\n\n^Abc\n", id)?.text)).toEqual(["One.", "Two.", "Three.", "One."]);
+  // No block has it: the heading that reads so.
+  expect(embedSection("^abc\n---\nbody\n", "^abc")).toEqual({ text: "^abc\n---\nbody", line: 0 });
+});
+
 test("a standalone block id on line 1 resolves, and blank lines attach to the block above", () => {
   expect(embedSection("^abc\n\npara\n", "^abc")).toEqual({ text: "", line: 0 });
   expect(embedPart("---\ntags: [a]\n---\n^abc\n", "^abc")).toEqual({ text: "", line: 3 });

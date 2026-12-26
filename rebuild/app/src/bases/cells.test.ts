@@ -1779,6 +1779,7 @@ test("a legacy blob's note moved while its replay is out, that write then failin
 });
 
 // S1208 RY review r35: a write of two edits lands, and the older one's record can't be confirmed gone.
+// A success also carries `text` (the file as written) so the settings store can adopt bookmarks. These checks match ok and wrote.
 const onDisk = (files: Map<string, string>) => JSON.parse(files.get("obsidian/app.json")!) as unknown;
 /** Tab size 2, then 8, both stored. Returns the older one's key. */
 function twoSizes(): string {
@@ -1794,7 +1795,7 @@ for (const failing of ["read", "removal"] as const) for (const recovery of ["sam
     // The older record is read twice to merge; the third read is the acknowledgment's.
     if (failing === "read") fault.readAt = { key: older, skip: 2 };
     else fault.removeAt = older;
-    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
     expect(fault.readAt.key).toBe("");
     expect(fault.removeAt).toBe("");
     expect(onDisk(files)).toEqual({ tabSize: 8 });
@@ -1823,7 +1824,7 @@ test("an older .obsidian edit stored and a newer one held only in memory, writte
   const [older] = configKeys();
   readOnly = true;
   expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
-  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
   expect(onDisk(files)).toEqual({ tabSize: 8 });
   expect(configKeys()).toEqual([older]);
   expect(obsidianDurable(A)).toBe(false);
@@ -1851,7 +1852,7 @@ test("written .obsidian edits whose records haven't gone, then another program c
   files.set("obsidian/app.json", JSON.stringify({ tabSize: 4 }));
   fault.removes = true;
   stageObsidianEdits(A, "app.json", { values: new Map([["vimMode", true]]), bookmarks: [] });
-  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
   expect(onDisk(files)).toEqual({ tabSize: 4, vimMode: true });
   fault.removes = false;
   expect(await flushHandoff()).toBe(true);
@@ -1865,7 +1866,7 @@ test("a .obsidian edit stored but not read back, then written: its record goes t
   fault.readBack = 1;
   expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
   expect(configKeys()).toHaveLength(1);
-  expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+  expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
   expect(configKeys()).toEqual([]);
   files.set("obsidian/app.json", JSON.stringify({ tabSize: 4 }));
   const next = await restart("ack unconfirmed");
@@ -1904,7 +1905,7 @@ for (const how of ["denied", "nothing"] as const) for (const recovery of ["same"
       fault.nothing = how === "nothing";
       fault.denied = 0;
     }) as never);
-    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
     expect(fault.denied).toBe(-1);
     expect(onDisk(files)).toEqual({ tabSize: 8 });
     expect(both).toContain(older);
@@ -1961,7 +1962,7 @@ for (const how of ["throws", "gives nothing"] as const) {
     fault.unavailable = true;
     fault.nothing = how === "gives nothing";
     expect(stageObsidianEdits(A, "app.json", tabSize(8))).toBe(false);
-    expect(await commitObsidianLane(A, "app.json")).toEqual({ ok: true, wrote: true });
+    expect(await commitObsidianLane(A, "app.json")).toMatchObject({ ok: true, wrote: true });
     expect(onDisk(files)).toEqual({ tabSize: 8 });
     expect(obsidianPending(A)).toBe(false);
   });

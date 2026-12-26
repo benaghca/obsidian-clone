@@ -38,6 +38,7 @@ import { footnoteDecorations, footnotesField } from "./footnoteView";
 import { tableSource } from "./tables";
 import { MathWidget } from "./math";
 import { mathTex } from "./mathSyntax";
+import { linkLabel } from "./syntax";
 import { DrawnWidget, embedChain, paintWith, readingMode, rhythm, tickLine } from "./render";
 import { isWebPage, webEmbedMode, WebEmbedWidget } from "./webEmbed";
 
@@ -123,12 +124,25 @@ class CodeFlairWidget extends WidgetType {
     return o.lang === this.lang && o.code === this.code && o.reading === this.reading;
   }
   toDOM() {
-    const copy = (e: Event) => {
-      e.preventDefault();
-      writeClipboard(this.code);
+    const el = this.reading
+      ? h("button", { class: "copy-code-button", "aria-label": "Copy" }, icon("copy"))
+      : h("span", { class: "code-block-flair", "aria-label": "Copy" }, codeLabel(this.lang));
+    let timer = 0;
+    // A tick (or "Copied") for a second, once it has worked.
+    const copy = async () => {
+      if (!(await writeClipboard(this.code))) return;
+      el.replaceChildren(this.reading ? icon("check") : "Copied");
+      el.setAttribute("aria-label", "Copied");
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        el.replaceChildren(this.reading ? icon("copy") : codeLabel(this.lang));
+        el.setAttribute("aria-label", "Copy");
+      }, 1000);
     };
-    if (this.reading) return h("button", { class: "copy-code-button", "aria-label": "Copy", onmousedown: copy }, icon("copy"));
-    return h("span", { class: "code-block-flair", "aria-label": "Copy", onmousedown: copy }, codeLabel(this.lang));
+    // The press keeps the caret; the click is the browser's own, so Space and Enter work on the button too.
+    el.addEventListener("mousedown", (e) => e.preventDefault());
+    el.addEventListener("click", () => void copy());
+    return el;
   }
 }
 
@@ -193,8 +207,6 @@ interface Look {
   own?: boolean;
 }
 
-/** A link label as CommonMark matches it: case and runs of white space do not count. */
-const linkLabel = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
 const definitionsOf = new WeakMap<Tree, Set<string>>();
 const CONTAINERS = new Set(["Document", "Blockquote", "BulletList", "OrderedList", "ListItem"]);
 /**
@@ -468,7 +480,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     hide(node.from, textFrom);
     const unresolved = !!href && reading && isNotePath(href) && missing(href);
     mark(`cm-link cm-rendered-link${unresolved ? " is-unresolved" : ""}`, textFrom, textTo, href);
-    hide(textTo, node.to);
+    // Its address may be on the next line, and only what is on one line can be hidden here.
+    for (let at = textTo; at < node.to; at = doc.lineAt(at).to + 1) hide(at, Math.min(doc.lineAt(at).to, node.to));
     // Only links that leave the vault get the external-link arrow (Obsidian's links to notes and headings have none).
     if (href && /^[a-z][a-z0-9+.-]*:/i.test(href.trim())) decos.push(externalIcon.range(node.to));
   }
@@ -480,7 +493,8 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
   function decorateImage(node: SyntaxNode) {
     const url = node.getChild("URL");
     const marks = node.getChildren("LinkMark");
-    if (!url || marks.length < 2) return;
+    // One over two lines stays as written: a drawn image can't take the place of a line break here.
+    if (!url || marks.length < 2 || node.to > doc.lineAt(node.from).to) return;
     const raw = doc.sliceString(url.from, url.to), href = markdownDest(raw);
     const alt = doc.sliceString(marks[0].to, marks[1].from);
     if (isRemoteUrl(href)) {
@@ -620,12 +634,13 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const first = doc.lineAt(node.from);
     const last = doc.lineAt(node.to);
     const info = node.getChild("CodeInfo");
-    const text = node.getChild("CodeText");
+    // In a quote or a list each line's code is its own CodeText (between the "> " or the indents).
+    const code = node.getChildren("CodeText").map((t) => doc.sliceString(t.from, t.to)).join("");
     const lang = info ? doc.sliceString(info.from, info.to) : "";
     hide(first.from, first.to);
     if (last.number > first.number && /^\s*(```|~~~)/.test(last.text)) hide(last.from, last.to);
     if (lang || reading) {
-      const widget = new CodeFlairWidget(lang, text ? doc.sliceString(text.from, text.to) : "", reading);
+      const widget = new CodeFlairWidget(lang, code, reading);
       decos.push(Decoration.widget({ widget, side: 1 }).range(first.to));
     }
   }
@@ -676,6 +691,21 @@ function strongTextStart(state: EditorState, pos: number, revealed: readonly { f
 }
 
 /**
+ * What the editor draws: its visible ranges, and the lines the selection's two ends are on, which CodeMirror keeps
+ * in the page when they are scrolled away. Those need their look too: a caret's `# Heading` without it shrank to
+ * a plain line above the view, and correcting the scroll for that cut a wheel's glide short (S1208 TD).
+ */
+function drawnRanges(view: EditorView): { from: number; to: number }[] {
+  const ranges = view.visibleRanges.map(({ from, to }) => ({ from, to }));
+  const { anchor, head } = view.state.selection.main;
+  for (const pos of [anchor, head]) {
+    const { from, to } = view.state.doc.lineAt(pos);
+    if (!ranges.some((r) => r.from <= to && r.to >= from)) ranges.push({ from, to });
+  }
+  return ranges.sort((a, b) => a.from - b.from);
+}
+
+/**
  * Live Preview's decorations. While the mouse button is down the markup
  * shown stays as it was at the press, as in Obsidian: a click or a drag
  * doesn't reveal `**` or `[[ ]]` under the pointer and move the text away
@@ -695,7 +725,7 @@ export class LivePreview {
   }
   build() {
     const { view } = this;
-    return Decoration.set(decorate(view.state, view.visibleRanges, { sel: this.revealed, reading: view.state.facet(readingMode), view, own: true }), true);
+    return Decoration.set(decorate(view.state, drawnRanges(view), { sel: this.revealed, reading: view.state.facet(readingMode), view, own: true }), true);
   }
   update(u: ViewUpdate) {
     const held = this.held !== null;
@@ -746,6 +776,56 @@ const livePreviewPlugin = ViewPlugin.fromClass(LivePreview, {
       this.press(e);
     },
   },
+});
+
+/**
+ * Keeps a note too long to be drawn whole as tall as CodeMirror knows it to be. CodeMirror locks the height only
+ * while it writes the DOM; WebKit then lays newly drawn lines out through a shorter height, and clamped the scroll
+ * to that: the first wheel through a note was thrown back mid-glide, and Back lost the place. While lines are
+ * drawn that are not measured yet the page gets no shorter; once they are, in the same frame, it is their height.
+ */
+const holdHeight = ViewPlugin.define((view) => {
+  let partial = false;
+  const set = (least: number) => void (view.dom.style.minHeight = `${Math.max(least, view.contentHeight / view.scaleY)}px`);
+  const settle = { read: () => {}, write: () => set(0) };
+  const hold = () => {
+    partial ||= view.viewport.from > 0 || view.viewport.to < view.state.doc.length;
+    if (!partial) return;
+    set(view.dom.offsetHeight);
+    view.requestMeasure(settle);
+  };
+  return {
+    update: (update) => void ((update.viewportChanged || update.heightChanged) && hold()),
+    destroy: () => void (view.dom.style.minHeight = ""),
+  };
+});
+
+/**
+ * A code block's copy button (Reading view) shows while the pointer is anywhere over the block, whose lines are
+ * siblings. Listens itself: CodeMirror hands plugins no events from inside a widget (a callout's code).
+ */
+const codeHover = ViewPlugin.define((view) => {
+  let shown: Element | null = null;
+  const show = (button: Element | null) => {
+    if (button === shown) return;
+    shown?.classList.remove("is-shown");
+    button?.classList.add("is-shown");
+    shown = button;
+  };
+  const over = (e: MouseEvent) => {
+    let line = (e.target as Element).closest(".cm-codeblock");
+    while (line && !line.classList.contains("cm-codeblock-begin")) line = line.previousElementSibling;
+    show(line?.querySelector(".copy-code-button") ?? null);
+  };
+  const leave = () => show(null);
+  view.contentDOM.addEventListener("mouseover", over, { passive: true });
+  view.contentDOM.addEventListener("mouseleave", leave);
+  return {
+    destroy() {
+      view.contentDOM.removeEventListener("mouseover", over);
+      view.contentDOM.removeEventListener("mouseleave", leave);
+    },
+  };
 });
 
 /**
@@ -912,4 +992,4 @@ const caretEmbeds = [
   ViewPlugin.define(() => ({ docViewUpdate: markCaretEmbeds })),
 ];
 
-export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];
+export const livePreview = [editingEmbed, footnotesField, readingGaps, livePreviewPlugin, holdHeight, codeHover, caretEmbeds, EditorView.mouseSelectionStyle.of(wordClick), linkClicks, leaveEmbed];

@@ -47,7 +47,7 @@ fn frontmatter_close<'a>(mut lines: impl Iterator<Item = &'a str>, limit: usize)
     if lines.next()?.trim() != "---" {
         return None;
     }
-    Some(1 + lines.take(limit).position(|l| l.trim() == "---")?)
+    Some(1 + lines.take(limit).position(|l| super::props::is_closing_fence(l))?)
 }
 
 pub(super) fn parse_note(content: &str) -> Note {
@@ -327,8 +327,9 @@ fn parse_aliases(content: &str) -> Vec<String> {
     let mut aliases = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let rest = key_rest(trimmed, "aliases").or_else(|| key_rest(trimmed, "alias"));
+        // Only column-one keys count. Indented text may belong to a YAML literal.
+        let line = lines[i];
+        let rest = key_rest(line, "aliases").or_else(|| key_rest(line, "alias"));
         let Some(rest) = rest else {
             i += 1;
             continue;

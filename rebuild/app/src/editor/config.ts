@@ -303,13 +303,14 @@ const smartLists = Prec.high(
   ]),
 );
 
-// The third backtick of a code fence (S1208 TE). CodeMirror pairs it unless the line starts a
-// paragraph, so right under a line of text "```" became "````", and Enter took the stray one along
-// into the code.
+// The third backtick of a code fence is one backtick (S1208 TE, TG). CodeMirror pairs it unless the line starts
+// a paragraph, so right under a line of text or in a list "```" became "````": Enter took the stray one along
+// into the code, the fence was not closed, and the rest of the note became code.
 const fenceTick = EditorView.inputHandler.of((view, from, to, text) => {
-  if (text !== "`" || from !== to || view.state.readOnly || view.state.selection.ranges.length > 1) return false;
-  if (view.state.sliceDoc(Math.max(0, from - 2), from) !== "``" || view.state.sliceDoc(from, from + 1) === "`") return false;
-  view.dispatch({ changes: { from, insert: text }, selection: { anchor: from + 1 }, userEvent: "input.type", scrollIntoView: true });
+  const { state } = view, { main, ranges } = state.selection;
+  if (text !== "`" || state.readOnly || from !== main.from || to !== main.to) return false;
+  if (!ranges.every((r) => r.empty && state.sliceDoc(Math.max(0, r.head - 2), r.head) === "``" && state.sliceDoc(r.head, r.head + 1) !== "`")) return false;
+  view.dispatch(state.replaceSelection(text), { userEvent: "input.type", scrollIntoView: true });
   return true;
 });
 

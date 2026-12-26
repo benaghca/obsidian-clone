@@ -41,19 +41,26 @@ export interface Frontmatter {
 /** Frontmatter longer than this many lines is left alone, as linksTags does. */
 const MAX_LINES = 2000;
 
+/** An indented rule can be part of a YAML block scalar. */
+export function isFrontmatterFence(line: string): boolean {
+  return line.trimEnd() === "---";
+}
+
 /**
  * The frontmatter's lines (and the 0-based line of its closing `---`): a
  * first line of `---`, up to the next `---`. Only those lines are read,
  * never a long note's body. A YAML `...` end line doesn't close it, as in
  * Obsidian (such a note has no frontmatter, so nothing in it is rewritten).
  */
-export function splitFrontmatter(text: string | Iterable<string>): { lines: string[]; close: number } | null {
+export function splitFrontmatter(text: string | Iterable<string>, mode: "index" | "note" = "index"): { lines: string[]; close: number } | null {
   const out: string[] = [];
   let n = 0;
   for (const raw of typeof text === "string" ? linesOf(text) : text) {
     const line = raw.replace(/\r$/, "");
-    if (n === 0 && line.trim() !== "---") return null;
-    if (n > 0 && line.trim() === "---") return { lines: out, close: n };
+    // Only the index opener accepts leading whitespace and a BOM, as in Rust.
+    const delimiter = n === 0 && mode === "index" ? line.trim() === "---" : isFrontmatterFence(line);
+    if (n === 0 && !delimiter) return null;
+    if (n > 0 && delimiter) return { lines: out, close: n };
     if (n > 0) out.push(line);
     if (++n > MAX_LINES) return null;
   }
@@ -71,8 +78,7 @@ function* linesOf(text: string) {
 
 /** The note's frontmatter, or null if it has none. */
 export function readFrontmatter(doc: Text): Frontmatter | null {
-  if (!doc.line(1).text.startsWith("---")) return null;
-  const split = splitFrontmatter(doc.iterLines(1, Math.min(doc.lines, MAX_LINES + 1) + 1));
+  const split = splitFrontmatter(doc.iterLines(1, Math.min(doc.lines, MAX_LINES + 1) + 1), "note");
   if (!split) return null;
   const starts = split.lines.map((_, i) => doc.line(i + 2).from);
   const close = doc.line(split.close + 1);
@@ -450,6 +456,28 @@ function itemWriter(fm: Frontmatter, p: Property, value: readonly string[]): (te
     const old = own[from[i]];
     return old?.s && old.s.kind !== "string" ? old.raw : yamlString(text);
   };
+}
+
+/**
+ * How a list's items are written by an edit that has only their texts (editor/propertyEdit.ts: a Kanban move, a
+ * template's properties merged in), given the property's `lines` as they are: an item it had already as it was, so a
+ * number, date or true/false stays one. A new one is text, unless every item there is of one such kind and it is
+ * too: `[1, 2]` moved to a column `1, 3` stays numbers. Null: write the item as text. Rust's twin: props::typed_items.
+ */
+export function typedItems(lines: string, value: readonly string[]): (string | null)[] {
+  const [first, ...rest] = lines.split("\n");
+  const inline = KEY_LINE.exec(first)?.[2];
+  const raws = inline ? (flowItems(inline) ?? [inline]) : rest.filter((l) => l.trim()).map((l) => ITEM_LINE.exec(l)?.[2] ?? "");
+  const own = raws.map((raw) => ({ raw: raw.trim(), s: scalar(raw) })).filter(({ s }) => s && s.kind !== "null");
+  const kind = own[0]?.s!.kind;
+  const alike = kind !== "string" && own.every(({ s }) => s!.kind === kind) ? kind : null;
+  const used = new Set<number>();
+  return value.map((text) => {
+    const k = own.findIndex(({ s }, i) => !used.has(i) && s!.text === text);
+    if (k < 0) return alike && scalar(text)?.kind === alike ? text : null;
+    used.add(k);
+    return own[k].s!.kind === "string" ? null : own[k].raw;
+  });
 }
 
 /** Set a property's value (written as `type`): its lines are replaced, the key kept as written. */

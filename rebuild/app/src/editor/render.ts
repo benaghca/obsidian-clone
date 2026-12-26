@@ -160,7 +160,10 @@ export function toggledTask(text: string, line: number): { at: number; insert: s
 export function tickLine(view: EditorView, n: number) {
   const line = view.state.doc.line(n);
   const tick = toggledTask(line.text, 0);
-  if (tick) view.dispatch({ changes: { from: line.from + tick.at, to: line.from + tick.at + 1, insert: tick.insert }, userEvent: "input.toggle" });
+  if (!tick) return;
+  view.dispatch({ changes: { from: line.from + tick.at, to: line.from + tick.at + 1, insert: tick.insert }, userEvent: "input.toggle" });
+  // Ctrl+Z takes the tick back, wherever the keyboard was (a sidebar, nothing); a card on a canvas stays unopened.
+  if (!view.hasFocus && !view.state.facet(readingMode) && !view.dom.closest(".canvas-node")) view.focus();
 }
 
 /** Where a block widget drawn inside rendered text (an embed, a callout) sends a tick: to that text's onTask, by its own line. */

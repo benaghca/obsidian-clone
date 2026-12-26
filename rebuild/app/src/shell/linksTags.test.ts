@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { frontmatterTags, tagsInLine, tagsInText, tagTree, wikilinkTargets } from "./linksTags";
+import { frontmatterTags, tagsInLine, tagsInText, tagTree, outgoingTargets, wikilinkTargets } from "./linksTags";
+import { spansIn } from "./noteSpans";
 
 test("wikilink targets skip fenced code and keep repeats", () => {
   const text = "See [[A]] and [[B#Head|alias]], [[A]]\n```\n[[Nope]]\n```\n![[C]] [[ ]]";
@@ -106,4 +107,24 @@ test("frontmatterTags and tagsInText skip a leading UTF-8 BOM", () => {
   // A BOM not at the start does not open frontmatter
   expect(frontmatterTags("x\uFEFF---\ntags: [a]\n---\n#b")).toEqual({ tags: [], end: 0 });
   expect(tagsInText("x\uFEFF---\ntags: [a]\n---\n#b")).toEqual(["b"]);
+});
+
+test("Markdown links to notes count as links when asked for; web links, code and other files' text don't (S1208 TD)", () => {
+  const text = "[a](Notes/One.md) [[Two]] ![b](<My note.md#Part>)\n[web](https://example.com/x.md) `[no](Code.md)`\n```\n[no](Fence.md)\n```";
+  expect(outgoingTargets(spansIn(text))).toEqual(["Notes/One.md", "Two", "My note.md"]);
+  expect(wikilinkTargets(text)).toEqual(["Two"]);
+});
+
+test("a Markdown link's destination keeps its parentheses, in pairs or escaped (S1208 TD review r1)", () => {
+  const of = (text: string) => outgoingTargets(spansIn(text));
+  expect(of("[plan](Plan_(draft).md) and [b](B.md)")).toEqual(["Plan_(draft).md", "B.md"]);
+  expect(of("[plan](Plan_((a)_(b)).md \"A title\")")).toEqual(["Plan_((a)_(b)).md"]);
+  expect(of("[plan](Plan_\\(draft.md) [c](<C (1).md> 'T')")).toEqual(["Plan_\\(draft.md", "C (1).md"]);
+  expect(of("([in brackets](In.md)) [never closed](Open_(a.md [d](D.md)")).toEqual(["In.md", "D.md"]);
+  // Review r3: a label's brackets too, and an image as a link's label.
+  expect(of("[plan [v2]](Plan_(draft).md) [a [b [c]] \\] d](Deep.md) and [x](X.md)")).toEqual(["Plan_(draft).md", "Deep.md", "X.md"]);
+  expect(of("[![shown](a.md)](Note.md) [one [two](Two.md) three](Three.md) [open [a](A.md)")).toEqual(["a.md", "Note.md", "Two.md", "A.md"]);
+  // Review r4: a title's own quotes escaped, and one in parentheses.
+  expect(of(String.raw`[plan [v2]](Plan_(draft).md "A \"draft\"") [b](B.md 'it\'s') [c](C.md (a \) title)) [d](D.md "a \\") [e](E.md "open\")`)).toEqual(["Plan_(draft).md", "B.md", "C.md", "D.md"]);
+  expect(of("[empty]() [none](<>) [cut](Cut")).toEqual([]);
 });
