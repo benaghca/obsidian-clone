@@ -185,3 +185,7 @@ A covered operation suppresses an earlier one only when the adopted snapshot act
 ## Reconciliation r5
 
 A landed title does not drop an earlier move of that bookmark into a group. Those effects do not supersede each other, and a placement made before the rename still finds the renamed bookmark. A remove and an add in one batch keep their places in that batch, so the add is not treated as already landed while the remove is replayed over it. Dropping a group remembers each group inside it. An older insert aimed at one of those groups stays out. A newer insert still applies.
+
+## Reconciliation r6
+
+A landed insert into a group no longer records a presence floor on that group, so a second insert into the same group is kept. The group is still checked when it was removed. A placement finds its group, and the entry it goes before, after a rename: every field but the title, creation time included. A title stays on the strict signature. A file added again with another creation time is not moved by the old placement. A placement that the adopted file already satisfies, renamed entry included, is dropped and is not replayed onto a later snapshot.

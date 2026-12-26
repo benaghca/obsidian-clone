@@ -132,6 +132,7 @@ export class SettingsStore {
    * a re-add in one batch stay in that order after the batch itself is dropped. An unrelated
    * bookmark, or a newer re-add, is not rejected. Dropping a group also floors each group inside
    * it, under the same absence effect, so an older insert aimed there is not replayed at the root.
+   * An insert does not floor the group it names: another insert into that group is not the same one.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
@@ -607,6 +608,7 @@ export class SettingsStore {
    * do: a saved removal rejects an older add, and a re-add later in the same batch rejects the removal
    * before it. Order inside a batch is the op's index. Dropping a group remembers each group inside it,
    * so an older insert aimed at one of them is not played back at the root. A newer insert still applies.
+   * Landing an insert does not remember the group under presence, so a second insert into that group stays.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -624,14 +626,19 @@ export class SettingsStore {
   private bookmarkOpSuperseded(change: SharedChange, op: BookmarkOp, index: number): boolean {
     const order = this.bookmarkOrder(change, op, index);
     const effects = effectsOf(op);
-    return bookmarkOpKeys(op).some((key) => {
+    const blocked = (key: string, removalOnly: boolean) => {
       const floors = this.bookmarkFloor.get(key);
       if (!floors) return false;
       for (const [landed, floor] of floors) {
+        if (removalOnly && landed !== "absence") continue;
         if (bookmarkOrderBefore(order, floor) && effects.some((earlier) => effectSupersedes(landed, earlier))) return true;
       }
       return false;
-    });
+    };
+    if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
+    // The group an insert names is shared with every sibling insert. Only a removal of that group rejects it.
+    const removal = insertRemovalKey(op);
+    return removal !== null && blocked(removal, true);
   }
 
   /** `change` without ops a covered effect already supersedes, or null when nothing is left. */
@@ -925,20 +932,23 @@ function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): bool
 
 /**
  * Identity of the bookmark an op changes. Ops that share one do not commute: an older add and a later
- * remove of the same path, a move's old and new paths, or two tree edits of one entry.
+ * remove of the same path, a move's old and new paths, or two tree edits of one entry. An insert's
+ * destination group is not an identity. Sibling inserts share it, and only a removal is checked there.
  */
 function bookmarkOpKeys(op: BookmarkOp): string[] {
   if (op.op === "add") return [pathKey(op.item.path)];
   if (op.op === "remove") return [pathKey(op.path)];
   if (op.op === "move") return [pathKey(op.from), pathKey(op.to)];
-  if (op.op === "insert") {
-    const keys = itemKeys(op.item);
-    // The group it was aimed at, so a later removal of that group can reject this insert.
-    const into = op.into ? groupRemovalKey(itemFromSig(op.into.sig)) : null;
-    if (into && !keys.includes(into)) keys.push(into);
-    return keys;
-  }
+  if (op.op === "insert") return itemKeys(op.item);
   return refKeys(op.item.sig);
+}
+
+/** The group an insert was aimed at, when that is not the inserted entry itself. */
+function insertRemovalKey(op: BookmarkOp): string | null {
+  if (op.op !== "insert" || !op.into) return null;
+  const into = groupRemovalKey(itemFromSig(op.into.sig));
+  if (!into || itemKeys(op.item).includes(into)) return null;
+  return into;
 }
 
 /** Identity of a group a drop removed, shared with an insert's `into` ref. */
@@ -1116,11 +1126,11 @@ function insertedBookmarkPresent(items: readonly unknown[], item: Record<string,
 }
 
 /**
- * A place landed when the snapshot still has that entry and placing it again changes nothing.
- * If the ref does not resolve, `applyBookmarkOps` returns the same list: the place did not apply.
+ * A place landed when placing it again changes nothing. A renamed entry, group or anchor still counts:
+ * replay finds those by every field but the title. The same list object means the entry or the group
+ * could not be resolved, so the place did not land and has to stay.
  */
 function placedEffectContained(op: Extract<BookmarkOp, { op: "place" }>, snapshot: unknown[]): boolean {
-  if (!signaturePresent(snapshot, op.item.sig)) return false;
   const projected = applyBookmarkOps(snapshot, [op]);
   if (projected === snapshot) return false;
   return stableJson(projected) === stableJson(snapshot);

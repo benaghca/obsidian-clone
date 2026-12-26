@@ -217,6 +217,56 @@ test("a placement made before a rename still finds that bookmark", () => {
   expect(applyTreeOp(twins, place)).toBe(twins);
 });
 
+test("a placement finds a renamed group and a renamed anchor, and a title does not", () => {
+  const items = [file("X.md", 1), group("G", 10, [file("Y.md", 2)])];
+  const place: BookmarkTreeOp = {
+    op: "place",
+    item: refOf(items, "X.md"),
+    into: refOf(items, "G"),
+    before: refOf(items, "Y.md"),
+  };
+  const later = [file("X.md", 1, { title: "Ex" }), group("H", 10, [file("Y.md", 2, { title: "Why" })])];
+  expect(applyTreeOp(later, place)).toEqual([
+    group("H", 10, [file("X.md", 1, { title: "Ex" }), file("Y.md", 2, { title: "Why" })]),
+  ]);
+  // A title keeps the strict signature: H is not renamed again, and neither is the anchor.
+  expect(applyTreeOp(later, { op: "title", item: refOf(items, "G"), title: "Other" })).toBe(later);
+  expect(applyTreeOp(later, { op: "title", item: refOf(items, "Y.md"), title: "Other" })).toBe(later);
+  // Two groups made at that moment: the destination is not guessed.
+  const twins = [file("X.md", 1, { title: "Ex" }), group("H", 10, [file("Y.md", 2, { title: "Why" })]), group("G", 10, [])];
+  expect(applyTreeOp(twins, place)).toBe(twins);
+  // Two anchors with one path and creation time: neither is chosen. X is not already in the group, so it goes last.
+  const twoY = [file("X.md", 1, { title: "Ex" }), group("H", 10, [file("Y.md", 2, { title: "Why" }), file("Y.md", 2)])];
+  expect(applyTreeOp(twoY, place)).toEqual([
+    group("H", 10, [file("Y.md", 2, { title: "Why" }), file("Y.md", 2), file("X.md", 1, { title: "Ex" })]),
+  ]);
+  // Already in the group: an ambiguous anchor leaves it where it is.
+  const already = [group("H", 10, [file("X.md", 1, { title: "Ex" }), file("Y.md", 2, { title: "Why" }), file("Y.md", 2)])];
+  expect(applyTreeOp(already, place)).toBe(already);
+});
+
+test("a placement does not move a replacement, and a duplicate path moves only its own creation time", () => {
+  const items = [file("X.md", 1), group("G", 10, [])];
+  const place: BookmarkTreeOp = { op: "place", item: refOf(items, "X.md"), into: refOf(items, "G"), before: null };
+  const replaced = [file("X.md", 4), group("G", 10, [])];
+  expect(applyTreeOp(replaced, place)).toBe(replaced);
+  // Renaming the group does not make the replacement the old bookmark.
+  const replacedRenamed = [file("X.md", 4), group("H", 10, [])];
+  expect(applyTreeOp(replacedRenamed, place)).toBe(replacedRenamed);
+  // The original, renamed, still moves. The other file with the same path stays where it is.
+  expect(applyTreeOp([file("X.md", 4), file("X.md", 1, { title: "Old" }), group("H", 10, [])], place)).toEqual([
+    file("X.md", 4),
+    group("H", 10, [file("X.md", 1, { title: "Old" })]),
+  ]);
+  // The same path and creation time with another subpath is a different bookmark.
+  const heading = [file("X.md", 1, { subpath: "#h" }), group("G", 10, [])];
+  expect(applyTreeOp(heading, place)).toBe(heading);
+  expect(applyTreeOp([file("X.md", 1, { subpath: "#h" }), file("X.md", 1), group("G", 10, [])], place)).toEqual([
+    file("X.md", 1, { subpath: "#h" }),
+    group("G", 10, [file("X.md", 1)]),
+  ]);
+});
+
 test("a move before an entry that went, or went elsewhere: what is in the group already stays where it is", () => {
   const seen = [file("A.md"), file("B.md", 2), file("C.md", 3), group("G", 4, [])];
   const first: BookmarkTreeOp = { op: "place", item: refOf(seen, "C.md"), into: null, before: refOf(seen, "B.md") };

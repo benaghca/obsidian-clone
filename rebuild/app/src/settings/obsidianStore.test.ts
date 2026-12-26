@@ -1343,6 +1343,172 @@ test("removing a group rejects an older insert into it or a group inside it", as
   }
 });
 
+test("a landed insert into a group does not discard another insert into that group", async () => {
+  // A inserts X into G and has not saved it. B inserts Y into G, and that write lands.
+  // Y must not suppress X through the shared group. An insert of Z that arrives only after the snapshot still applies.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const group = (items: unknown[]) => ({ type: "group" as const, ctime: 10, title: "G", items });
+  const initial = [group([])];
+  const insert = (path: string, ctime: number) => ({ op: "insert" as const, item: file(path, ctime), into: bookmarkRef(initial, "G") });
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [insert("X.md", 1)], at: 1, writer: "window-a" }] });
+      await heard();
+      expect(settings.bookmarks).toEqual([group([file("X.md", 1)])]);
+      settings.editBookmarks([insert("Y.md", 2)]);
+      expect(settings.bookmarks).toEqual([group([file("X.md", 1), file("Y.md", 2)])]);
+      const landed = [group([file("Y.md", 2)]), file("E.md", 3)];
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [group([]), file("E.md", 3)] }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(landed);
+      const withX = [group([file("Y.md", 2), file("X.md", 1)]), file("E.md", 3)];
+      expect(settings.bookmarks).toEqual(withX);
+      channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [insert("Z.md", 4)], at: 2, writer: "window-c" }] });
+      await heard();
+      expect(settings.bookmarks).toEqual([group([file("Y.md", 2), file("X.md", 1), file("Z.md", 4)]), file("E.md", 3)]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a pending placement follows a group and an anchor after they are renamed", async () => {
+  // A moves X into G, before Y. The adopted file has renamed G to H and Y to Why, and X is still outside.
+  // The placement has to land X inside H, before Why. The titles themselves are already in the file.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const y = file("Y.md", 2);
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [y] };
+  const initial = [file("X.md", 1), groupG];
+  const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: bookmarkRef(initial, "Y.md") };
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const placeChange = { file: "bookmarks.json", key: "items", value: [place], at: 1, writer: "window-a" };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({ vault: "/vault-a", changes: [placeChange] });
+      await heard();
+      expect(settings.bookmarks).toEqual([{ ...groupG, items: [file("X.md", 1), y] }]);
+      settings.editBookmarks([
+        { op: "title", item: bookmarkRef(initial, "G"), title: "H" },
+        { op: "title", item: bookmarkRef(initial, "Y.md"), title: "Why" },
+      ]);
+      const why = file("Y.md", 2, "Why");
+      const groupH = { type: "group" as const, ctime: 10, title: "H", items: [why] };
+      expect(settings.bookmarks).toEqual([{ ...groupH, items: [file("X.md", 1), why] }]);
+      const snapshot = [file("X.md", 1), groupH, file("E.md", 3)];
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+      await settings.flush();
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(snapshot);
+      const placed = [{ ...groupH, items: [file("X.md", 1), why] }, file("E.md", 3)];
+      expect(settings.bookmarks).toEqual(placed);
+      channel.postMessage({ vault: "/vault-a", changes: [placeChange] });
+      await heard();
+      expect(settings.bookmarks).toEqual(placed);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a placement already satisfied after a rename is not replayed onto a later snapshot", async () => {
+  // This window placed X into G. The file that lands has renamed both, and X is already inside H.
+  // That placement is done. A later file that takes X back out is not overridden by it.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
+  const initial = [file("X.md", 1), group];
+  const renamed = file("X.md", 1, "New");
+  const groupH = { type: "group" as const, ctime: 10, title: "H", items: [renamed] };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    settings.editBookmarks([{ op: "place", item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null }]);
+    expect(settings.bookmarks).toEqual([{ ...group, items: [file("X.md", 1)] }]);
+    const satisfied = [groupH, file("E.md", 2)];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: satisfied }, null, 2));
+    await settings.flush();
+    expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(satisfied);
+    expect(settings.bookmarks).toEqual(satisfied);
+    settings.editBookmarks([{ op: "add", item: file("W.md", 5) }]);
+    const outside = [renamed, { ...groupH, items: [] }, file("F.md", 3)];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: outside }, null, 2));
+    await settings.flush();
+    const kept = [...outside, file("W.md", 5)];
+    expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(kept);
+    expect(settings.bookmarks).toEqual(kept);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("an old placement does not move a bookmark added again with another creation time", async () => {
+  // A placed X (ctime 1) into G. X was removed and added again (ctime 4). The placement stays,
+  // because a removal and a re-add do not supersede it, but it must not move the new X.
+  // When the original is in the file again, renamed, that one moves and the new one stays.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
+  const initial = [file("X.md", 1), group];
+  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+  const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [place], at: 1, writer: "window-a" }] });
+      await heard();
+      expect(settings.bookmarks).toEqual([{ ...group, items: [file("X.md", 1)] }]);
+      settings.editBookmarks([
+        { op: "remove", path: "X.md" },
+        { op: "add", item: file("X.md", 4) },
+      ]);
+      expect(settings.bookmarks).toEqual([group, file("X.md", 4)]);
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file("X.md", 1), group, file("E.md", 2)] }, null, 2));
+      await settings.flush();
+      const replaced = [group, file("E.md", 2), file("X.md", 4)];
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(replaced);
+      expect(settings.bookmarks).toEqual(replaced);
+      settings.editBookmarks([{ op: "add", item: file("W.md", 5) }]);
+      const old = file("X.md", 1, "Old");
+      const both = [file("X.md", 4), old, group, file("F.md", 3)];
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: both }, null, 2));
+      await settings.flush();
+      const written = [...both, file("W.md", 5)];
+      expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items).toEqual(written);
+      expect(settings.bookmarks).toEqual([file("X.md", 4), { ...group, items: [old] }, file("F.md", 3), file("W.md", 5)]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");
