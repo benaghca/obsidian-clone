@@ -26,7 +26,40 @@ const start = () => {
   store.shareWithWindows();
   return { store, loaded: store.load() };
 };
-const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
+const realBroadcastChannel = globalThis.BroadcastChannel;
+let broadcastDeliveries = 0;
+/** Counts deliveries. A fixed wait can return before the message when the event loop is busy. */
+class CountingBroadcastChannel extends realBroadcastChannel {
+  override set onmessage(handler: ((this: BroadcastChannel, ev: MessageEvent) => void) | null) {
+    super.onmessage = (event: MessageEvent) => {
+      broadcastDeliveries += 1;
+      handler?.call(this, event);
+    };
+  }
+  override get onmessage() {
+    return super.onmessage;
+  }
+}
+/** Wait until a settings broadcast already posted has been delivered, then one quiet turn. */
+function heard(): Promise<void> {
+  const started = Date.now();
+  let seen = broadcastDeliveries;
+  return new Promise((resolve, reject) => {
+    const turn = () => {
+      if (Date.now() - started > 1000) {
+        reject(new Error("a settings broadcast did not settle"));
+        return;
+      }
+      if (broadcastDeliveries !== seen) {
+        seen = broadcastDeliveries;
+        setTimeout(turn, 0);
+        return;
+      }
+      resolve();
+    };
+    setTimeout(turn, 0);
+  });
+}
 const onDisk = (name = "canvas.json") => JSON.parse(disk.files.get(name) ?? "{}") as Record<string, unknown>;
 /** Hold every read's answer; the returned function lets them come. */
 function hold() {
@@ -37,6 +70,8 @@ function hold() {
 
 beforeEach(() => {
   vi.stubGlobal("window", globalThis);
+  broadcastDeliveries = 0;
+  vi.stubGlobal("BroadcastChannel", CountingBroadcastChannel);
   disk.files.clear();
   disk.gate = null;
   setBackendRoot("/v");

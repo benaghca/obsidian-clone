@@ -239,6 +239,8 @@ function untouchedExcept(...changed: string[]) {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  broadcastDeliveries = 0;
+  vi.stubGlobal("BroadcastChannel", CountingBroadcastChannel);
   disk.grove.clear();
   disk.obsidian = null;
   disk.writes.length = 0;
@@ -269,6 +271,42 @@ afterEach(async () => {
 async function settle() {
   await vi.advanceTimersByTimeAsync(600);
   await settings.flush();
+}
+
+const realBroadcastChannel = globalThis.BroadcastChannel;
+let broadcastDeliveries = 0;
+/** Counts deliveries. A fixed wait can return before the message when the event loop is busy. */
+class CountingBroadcastChannel extends realBroadcastChannel {
+  override set onmessage(handler: ((this: BroadcastChannel, ev: MessageEvent) => void) | null) {
+    super.onmessage = (event: MessageEvent) => {
+      broadcastDeliveries += 1;
+      handler?.call(this, event);
+    };
+  }
+  override get onmessage() {
+    return super.onmessage;
+  }
+}
+
+/** Wait until a settings broadcast already posted has been delivered, then one quiet turn. */
+function heard(): Promise<void> {
+  const started = Date.now();
+  let seen = broadcastDeliveries;
+  return new Promise((resolve, reject) => {
+    const turn = () => {
+      if (Date.now() - started > 1000) {
+        reject(new Error("a settings broadcast did not settle"));
+        return;
+      }
+      if (broadcastDeliveries !== seen) {
+        seen = broadcastDeliveries;
+        setTimeout(turn, 0);
+        return;
+      }
+      resolve();
+    };
+    setTimeout(turn, 0);
+  });
 }
 
 test("each setting Grove shares with Obsidian is read from .obsidian", async () => {
@@ -1068,7 +1106,6 @@ test("adopting a written bookmark list keeps that snapshot, and a batch the snap
   setPageVault("/vault-a");
   const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
   const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   settings.shareWithWindows();
   try {
     await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("A.md", 1)] }, null, 2) });
@@ -1111,7 +1148,6 @@ test("adopting a snapshot keeps a pending add when the rename of it never landed
   setPageVault("/vault-a");
   const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
   const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const addX = { file: "bookmarks.json", key: "items", value: [{ op: "add", item: file("X.md", 1) }], at: 1, writer: "window-a" };
   settings.shareWithWindows();
   try {
@@ -1148,7 +1184,6 @@ test("adopting a written bookmark list does not resurrect a bookmark removed aft
   setPageVault("/vault-a");
   const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
   const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   settings.shareWithWindows();
   try {
     await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [] }, null, 2) });
@@ -1185,7 +1220,6 @@ test("a late older add after adoption does not resurrect a removed bookmark", as
   setPageVault("/vault-a");
   const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
   const paths = () => settings.bookmarks.map((item) => (item as { path?: string }).path);
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   settings.shareWithWindows();
   try {
     await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("X.md", 1)] }, null, 2) });
@@ -1236,7 +1270,6 @@ test("a landed title does not discard a pending move into a group", async () => 
   const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
   const initial = [file("X.md", 1), group];
   const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null };
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const placeChange = { file: "bookmarks.json", key: "items", value: [place], at: 1, writer: "window-a" };
   settings.shareWithWindows();
   try {
@@ -1312,7 +1345,6 @@ test("removing a group rejects an older insert into it or a group inside it", as
     item: file(path, ctime),
     into: into ? bookmarkRef(initial, into) : null,
   });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof insert>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1362,7 +1394,6 @@ test("dropping a group records absence floors when the flush matches the list on
     item: file(path, ctime),
     into: into ? bookmarkRef(initial, into) : null,
   });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof insert>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1404,7 +1435,6 @@ test("a landed insert into a group does not discard another insert into that gro
   const group = (items: unknown[]) => ({ type: "group" as const, ctime: 10, title: "G", items });
   const initial = [group([])];
   const insert = (path: string, ctime: number) => ({ op: "insert" as const, item: file(path, ctime), into: bookmarkRef(initial, "G") });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   settings.shareWithWindows();
   try {
     await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
@@ -1444,7 +1474,6 @@ test("a pending placement follows a group and an anchor after they are renamed",
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [y] };
   const initial = [file("X.md", 1), groupG];
   const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: bookmarkRef(initial, "Y.md") };
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const placeChange = { file: "bookmarks.json", key: "items", value: [place], at: 1, writer: "window-a" };
   settings.shareWithWindows();
   try {
@@ -1523,7 +1552,6 @@ test("an old placement does not move a bookmark added again with another creatio
   const file = (path: string, ctime: number, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
   const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
   const initial = [file("X.md", 1), group];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null };
   settings.shareWithWindows();
   try {
@@ -1580,7 +1608,6 @@ test("a placement of one bookmark does not floor another bookmark that shares it
     return found;
   };
   const place = (ctime: number, into: string) => ({ op: "place" as const, item: refAt(ctime), into: bookmarkRef(initial, into), before: null });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof place>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1622,7 +1649,6 @@ test("a placement records its floor when the flush matches the list on screen", 
   const group = { type: "group" as const, ctime: 10, title: "G", items: [] as unknown[] };
   const initial = [file("X.md", 1), group];
   const placed = [{ ...group, items: [file("X.md", 1)] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -1674,7 +1700,6 @@ test("dropping a group rejects an older placement into it or a group inside it",
     into: bookmarkRef(initial, into),
     before: null,
   });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof place>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1722,7 +1747,6 @@ test("a later sibling placement keeps the earlier placement's floor", async () =
   const initial = [x, y, group];
   const place = (path: string) => ({ op: "place" as const, item: bookmarkRef(initial, path), into: bookmarkRef(initial, "G"), before: null });
   const placed = [{ ...group, items: [x, y] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -1776,7 +1800,6 @@ test("dropping a group rejects an older placement out of it", async () => {
     into: into ? bookmarkRef(initial, into) : null,
     before: null,
   });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof place>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1830,7 +1853,6 @@ test("dropping a group rejects an older placement out of a group inside it", asy
     into: into ? bookmarkRef(initial, into) : null,
     before: null,
   });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: ReturnType<typeof place>, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -1875,7 +1897,6 @@ test("a later sibling insert keeps the earlier placement's floor", async () => {
   const initial = [x, group];
   const place = { op: "place" as const, item: bookmarkRef(initial, "X.md"), into: bookmarkRef(initial, "G"), before: null };
   const inserted = [{ ...group, items: [x, y] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -1919,7 +1940,6 @@ test("a title of a sibling inserted after a placement keeps that placement's flo
   const y = file("Y.md", 2);
   const why = file("Y.md", 2, "Why");
   const initial = [x, group];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -1966,7 +1986,6 @@ test("a later root add keeps an earlier placement's floor", async () => {
   const added = file("E.md", 3);
   const initial = [x, y];
   const placed = [y, x, added];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2015,7 +2034,6 @@ test("dropping a group rejects an older rename of a descendant", async () => {
   const groupK = { type: "group" as const, ctime: 12, title: "K", items: [] as unknown[] };
   const initial = [groupG, y, groupK];
   const title = (name: string, next: string) => ({ op: "title" as const, item: bookmarkRef(initial, name), title: next });
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: BookmarkOp, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -2077,7 +2095,6 @@ test("a sibling inserted and then renamed keeps the earlier placement's floor", 
   const z = file("Z.md", 2);
   const initial = [x, group];
   const placed = [{ ...group, items: [x, z] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2125,7 +2142,6 @@ test("a sibling placed and then renamed keeps the earlier placement's floor", as
   const initial = [x, y, group];
   const place = (path: string) => ({ op: "place" as const, item: bookmarkRef(initial, path), into: bookmarkRef(initial, "G"), before: null });
   const placed = [{ ...group, items: [x, z] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2172,7 +2188,6 @@ test("a root add renamed after a placement keeps that placement's floor", async 
   const renamed = file("F.md", 3);
   const initial = [x, y];
   const placed = [y, x, renamed];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2220,7 +2235,6 @@ test("a sibling inserted into a nested group, titled, and renamed through a chai
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
   const initial = [x, groupG];
   const placed = [{ ...groupG, items: [{ ...groupH, items: [x, z] }] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2269,7 +2283,6 @@ test("dropping a group rejects an older edit of a descendant's former path", asy
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [x] };
   const groupK = { type: "group" as const, ctime: 12, title: "K", items: [] as unknown[] };
   const initial = [groupG, y, groupK];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: BookmarkOp, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -2322,7 +2335,6 @@ test("dropping a group rejects an older edit of a nested descendant's former pat
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
   const groupK = { type: "group" as const, ctime: 12, title: "K", items: [] as unknown[] };
   const initial = [groupG, y, groupK];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: BookmarkOp, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -2378,7 +2390,6 @@ test("reusing a renamed sibling's former path keeps the earlier placement's floo
   const again = file("Y.md", 9);
   const initial = [x, group];
   const placed = [{ ...group, items: [x, z, again] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2428,7 +2439,6 @@ test("a placed sibling renamed, then replaced at its old path, keeps the earlier
   const initial = [x, y, group];
   const place = (path: string) => ({ op: "place" as const, item: bookmarkRef(initial, path), into: bookmarkRef(initial, "G"), before: null });
   const placed = [{ ...group, items: [x, z, again] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2479,7 +2489,6 @@ test("a nested sibling renamed through a chain, then replaced at an old path, ke
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
   const initial = [x, groupG];
   const placed = [{ ...groupG, items: [{ ...groupH, items: [x, z, again] }] }];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const remove = (channel: BroadcastChannel, path: string, at: number) => {
     channel.postMessage({
       vault: "/vault-a",
@@ -2529,7 +2538,6 @@ test("a rename consumed by a covered group drop does not rewrite a replacement a
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [x] };
   const groupK = { type: "group" as const, ctime: 12, title: "K", items: [] as unknown[] };
   const initial = [groupG, y, groupK];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: BookmarkOp, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -2618,7 +2626,6 @@ test("a nested descendant rename consumed by a covered drop does not rewrite a r
   const groupG = { type: "group" as const, ctime: 10, title: "G", items: [groupH] };
   const groupK = { type: "group" as const, ctime: 12, title: "K", items: [] as unknown[] };
   const initial = [groupG, y, groupK];
-  const heard = () => new Promise((resolve) => setTimeout(resolve, 30));
   const deliver = (channel: BroadcastChannel, op: BookmarkOp, at: number, writer: string) => {
     channel.postMessage({ vault: "/vault-a", changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer }] });
     return heard();
@@ -3934,6 +3941,110 @@ test("a covered drop keeps a removed bookmark when it and another file have no c
   settings.shareWithWindows();
   try {
     await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, y] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const atX = [a, other, y];
+    await nudge(atX);
+    expect(onDisk()).toEqual(atX);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), other, y]);
+    const marker = file("M.md", 13);
+    const atZ = [file("Z.md", 1), other, y, marker];
+    await nudge(atZ);
+    expect(onDisk()).toEqual(atZ);
+    expect(settings.bookmarks).toEqual(atZ);
+    const back = [a, other, y, marker];
+    await nudge(back);
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a covered drop keeps a removed bookmark when an earlier rename reused a path it later used", async () => {
+  // Y starts at W, with B's creation time, and leaves for Y before X moves through W to Z.
+  // That earlier rename shares an endpoint with B's chain and the same creation time. It is
+  // not B's chain: Y still at Y is not B coming back. Adopting A at X renames A and keeps the
+  // drop. Adopting A at Z retires the chain. Putting A back at X leaves it there. The earlier
+  // rename used to join the walk, the drop was forgotten, and that later file renamed A to Z.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const a = file("X.md", 1);
+  const b = file("X.md", 2);
+  const y = file("Y.md", 2);
+  const other = file("W.md", 9);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[], add: ReturnType<typeof file>) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "add", item: add }]);
+    await settings.flush();
+    return [...items, add];
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, file("W.md", 2)] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Y.md" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const dropped = [file("Z.md", 1), y];
+    expect(settings.bookmarks).toEqual(dropped);
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    const first = await adopt([a, other, y], file("V.md", 6));
+    expect(onDisk()).toEqual(first);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), other, y, file("V.md", 6)]);
+    const againAtX = await adopt([a, other, y, file("V.md", 6)], file("U.md", 7));
+    expect(onDisk()).toEqual(againAtX);
+    expect(settings.bookmarks).toEqual([file("Z.md", 1), other, y, file("V.md", 6), file("U.md", 7)]);
+    const marker = file("M.md", 13);
+    const atZ = await adopt([file("Z.md", 1), other, y, file("V.md", 6), file("U.md", 7), marker], file("T.md", 8));
+    expect(onDisk()).toEqual(atZ);
+    expect(settings.bookmarks).toEqual(atZ);
+    const back = await adopt([a, other, y, file("V.md", 6), file("U.md", 7), marker, file("T.md", 8)], file("S.md", 4));
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a covered drop keeps a removed bookmark when an earlier rename reused a path and neither file has a creation time", async () => {
+  // The same earlier W to Y rename, with neither B nor Y carrying a creation time. Y still at
+  // Y is not B. Each adoption is nudged by a move of a path the list does not hold, so no later
+  // bookmark is contained: a contained add would let a missing creation time treat A as B.
+  // Adopting A at X renames A. A file that already has A at Z retires the chain, and putting
+  // A back at X leaves it there.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const plain = (path: string) => ({ type: "file" as const, path });
+  const a = file("X.md", 1);
+  const b = plain("X.md");
+  const y = plain("Y.md");
+  const other = file("W.md", 9);
+  const group = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const nudge = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, group, plain("W.md")] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Y.md" }]);
     settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
     settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
     settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);

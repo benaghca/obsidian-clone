@@ -237,3 +237,9 @@ An identical adoption prunes a covered drop whose group or bookmark has come bac
 ## Reconciliation r18
 
 A bookmark a covered drop took counts as back only on a path its renames tracked. An unrelated file with the same creation time, or with none, does not clear that evidence, so the chain still retires once the survivor arrives. A later file that puts the survivor on the original path leaves it there. The same bookmark back on a tracked path still clears the drop, and an open chain renames it.
+
+## Reconciliation r19
+
+A rename extends a bookmark's chain only when it happens after the previous step. An earlier rename that reused an intermediate path, including one that left W for Y before X moved to W, is not that chain. A later file with the same creation time, or with none, still at Y does not clear a covered drop of the bookmark that later passed through W. The chain still retires once the survivor reaches Z, and putting that survivor back at X leaves it there.
+
+The page-layout checks wait until the probed node moves, a queued graph paint settles on its zero-delay timer, and a settings broadcast is waited out until its delivery settles. A fixed delay could return first when the event loop was busy.

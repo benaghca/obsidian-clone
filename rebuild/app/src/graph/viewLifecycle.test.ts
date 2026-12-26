@@ -303,6 +303,27 @@ function flushFrames(limit = 4) {
   }
 }
 
+function graphProbe() {
+  return (globalThis as unknown as { __graphProbe?: () => { node: number[] | null } }).__graphProbe?.();
+}
+
+/**
+ * The page lays the graph out on a timer once the worker is gone. A fixed wait can return
+ * before that tick when the event loop is busy, so poll until the probed node moves.
+ */
+async function untilNodeMoves(before: number[] | null | undefined) {
+  const same = (node: number[] | null | undefined) =>
+    !!node && !!before && node.length === before.length && node.every((value, index) => value === before[index]);
+  const start = Date.now();
+  let after = graphProbe()?.node;
+  while (!after || same(after)) {
+    if (Date.now() - start > 2000) break;
+    await new Promise((resolve) => setTimeout(resolve, 16));
+    after = graphProbe()?.node;
+  }
+  return after;
+}
+
 class FakeWorker {
   static all: FakeWorker[] = [];
   static boom = false;
@@ -523,11 +544,9 @@ test("a worker that cannot be constructed still lays the graph out on the page",
   view.setActive(true);
   flushFrames();
   expect(ids()).toEqual(["A.md", "B.md"]);
-  const probe = () => (globalThis as unknown as { __graphProbe?: () => { node: number[] | null } }).__graphProbe?.();
-  const before = probe()?.node;
+  const before = graphProbe()?.node;
   expect(before).toBeTruthy();
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  const after = probe()?.node;
+  const after = await untilNodeMoves(before);
   expect(after).toBeTruthy();
   expect(after).not.toEqual(before);
   expect(FakeWorker.all).toHaveLength(0);
@@ -543,10 +562,8 @@ test("an asynchronous worker failure keeps the graph and terminates the worker o
   view.setActive(true);
   flushFrames();
   expect(ids()).toEqual(["A.md", "B.md"]);
-  const probe = () => (globalThis as unknown as { __graphProbe?: () => { node: number[] | null } }).__graphProbe?.();
-  const before = probe()?.node;
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  expect(probe()?.node).not.toEqual(before);
+  const before = graphProbe()?.node;
+  expect(await untilNodeMoves(before)).not.toEqual(before);
   view.dispose();
   expect(worker.terminated).toBe(1);
 });

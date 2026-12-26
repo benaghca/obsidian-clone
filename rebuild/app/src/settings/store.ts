@@ -78,13 +78,14 @@ const LATELY = 10_000;
  * itself is not replayed. A later snapshot uses this to account for a bookmark the drop took.
  * A file at another path does not count, even with the same creation time or with none. It is
  * forgotten once every such rename is retired, or once the dropped group or that bookmark is
- * back on a path those renames tracked. An unrelated file with the same creation time, or with
- * none, does not count as that return.
+ * back on a path those renames tracked, in the order they happened. An unrelated file with the
+ * same creation time, or with none, does not count as that return. An earlier rename that only
+ * reused one of those paths does not either.
  */
 type CoveredRemoval = { op: Extract<BookmarkOp, { op: "drop" }>; taken: readonly Record<string, unknown>[] };
 
-/** One rename still in the replay, and the bookmarks it remembers. */
-type TrackedRename = { from: string; to: string; known: readonly Record<string, unknown>[] };
+/** One rename still in the replay, the bookmarks it remembers, and its place in replay order. */
+type TrackedRename = { from: string; to: string; known: readonly Record<string, unknown>[]; order: number };
 
 export class SettingsStore {
   private values = new Map<FileName, Record<string, unknown>>();
@@ -911,17 +912,22 @@ export class SettingsStore {
    * The drop is already out of the replay list, or is about to leave it. The bookmark it
    * explains is that rename's identity, path included. A bookmark or group that is back in
    * `snapshot` is not kept: the removal no longer explains it. A file is back only on a path
-   * its renames tracked, so a different file with the same creation time, or with none, does
-   * not clear it. An identical snapshot calls this too, so a group that has come back does not
-   * stay on record. With no rename left that needs it, the evidence goes too, so it cannot
-   * retire a later chain.
+   * its renames tracked, in the order those renames happened, so a different file with the
+   * same creation time, or with none, does not clear it. An earlier rename that only reused
+   * a path along the way is not that chain. An identical snapshot calls this too, so a group
+   * that has come back does not stay on record. With no rename left that needs it, the
+   * evidence goes too, so it cannot retire a later chain.
    */
   private retainCoveredRemovals(snapshot: unknown[], keptOps: ReadonlySet<BookmarkOp>, coveredDrops: readonly CoveredRemoval[]) {
     const renames: TrackedRename[] = [];
-    for (const change of this.bookmarkBatches) {
+    const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
+    let order = 0;
+    for (const change of ordered) {
       for (const op of bookmarkOps(change)) {
+        const at = order;
+        order += 1;
         if (op.op !== "move") continue;
-        renames.push({ from: op.from, to: op.to, known: this.movedAs.get(op) ?? [] });
+        renames.push({ from: op.from, to: op.to, known: this.movedAs.get(op) ?? [], order: at });
       }
     }
     const seen = new Set<BookmarkOp>();
@@ -1514,43 +1520,76 @@ function identityInList(items: readonly unknown[], item: Record<string, unknown>
 
 /**
  * Paths a bookmark's renames put it on, including each path they left. The walk starts at the
- * path the identity records and follows a move only when that move remembers the same bookmark.
- * A file that never shared the chain is not among them.
+ * path the identity records. A move extends that chain only when it remembers the same bookmark
+ * and it happened after the previous step. An earlier rename that only shares an endpoint is
+ * not part of the chain, so a file it left behind is not this bookmark coming back.
  */
 function trackedRenamePaths(item: Record<string, unknown>, renames: readonly TrackedRename[]): Set<string> {
   const paths = new Set<string>();
-  const add = (path: unknown): boolean => {
-    if (typeof path !== "string" || !path || paths.has(path)) return false;
-    paths.add(path);
-    return true;
-  };
-  add(item.path);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const move of renames) {
-      const same = move.known.filter((other) => sameCreatedBookmark(other, item));
-      if (!same.length) continue;
-      const touches = paths.has(move.from) || paths.has(move.to)
-        || same.some((other) => typeof other.path === "string" && paths.has(other.path));
-      if (!touches) continue;
-      if (add(move.from)) grew = true;
-      if (add(move.to)) grew = true;
-      for (const other of same) if (add(other.path)) grew = true;
+  const start = typeof item.path === "string" ? item.path : "";
+  if (start) paths.add(start);
+  const mine = renames
+    .map((move, index) => ({ move, order: Number.isFinite(move.order) ? move.order : index }))
+    .filter(({ move }) => move.known.some((other) => sameCreatedBookmark(other, item)))
+    .sort((a, b) => a.order - b.order);
+  const seeds = mine.filter(({ move }) =>
+    move.to === start || move.known.some((other) => other.path === start && sameCreatedBookmark(other, item)));
+  const included = new Set<number>();
+  for (const seed of seeds) {
+    included.add(seed.order);
+    let from = seed.move.from;
+    let order = seed.order;
+    for (;;) {
+      let best: (typeof mine)[number] | null = null;
+      for (const step of mine) {
+        if (included.has(step.order) || step.order >= order || step.move.to !== from) continue;
+        if (!best || step.order > best.order) best = step;
+      }
+      if (!best) break;
+      included.add(best.order);
+      from = best.move.from;
+      order = best.order;
+    }
+    let to = seed.move.to;
+    order = seed.order;
+    for (;;) {
+      let best: (typeof mine)[number] | null = null;
+      for (const step of mine) {
+        if (included.has(step.order) || step.order <= order || step.move.from !== to) continue;
+        if (!best || step.order < best.order) best = step;
+      }
+      if (!best) break;
+      included.add(best.order);
+      to = best.move.to;
+      order = best.order;
+    }
+  }
+  for (const step of mine) {
+    if (!included.has(step.order)) continue;
+    if (step.move.from) paths.add(step.move.from);
+    if (step.move.to) paths.add(step.move.to);
+    for (const other of step.move.known) {
+      if (typeof other.path === "string" && other.path && sameCreatedBookmark(other, item)) paths.add(other.path);
     }
   }
   return paths;
 }
 
-/** Renames in `steps`, with the bookmarks each one remembers. */
+/** Renames in `steps`, with the bookmarks each one remembers, in that list's order. */
 function renamesInSteps(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
 ): TrackedRename[] {
   const renames: TrackedRename[] = [];
-  for (const step of steps) {
+  for (let index = 0; index < steps.length; index++) {
+    const step = steps[index];
     if (step.op.op !== "move") continue;
-    renames.push({ from: step.op.from, to: step.op.to, known: remembered?.get(step.op) ?? createdByMove(step.before, step.after, step.op) });
+    renames.push({
+      from: step.op.from,
+      to: step.op.to,
+      known: remembered?.get(step.op) ?? createdByMove(step.before, step.after, step.op),
+      order: index,
+    });
   }
   return renames;
 }
