@@ -493,13 +493,18 @@ export class TableWidget extends BlockWidget {
             EditorView.editorAttributes.of({ class: "cm-table-cell" }),
             EditorView.lineWrapping,
             attachmentPaste.of(async (files, keepNames) => {
-              // The note mirrors the cell selection. Capture any missing columns now, too.
+              // Hold the column, not its separators. Typing may create the cell while the file is saved.
               const { doc, selection } = view.state;
               const lacked = lackedCell.get(doc);
-              const gap = lacked && selection.main.empty && selection.main.head === lacked.at
-                ? missingCell(view.state.sliceDoc(lacked.from, lacked.at), lacked.cell.col) : null;
+              const col = lacked && selection.main.empty && selection.main.head === lacked.at ? lacked.cell.col : null;
               const host = view.state.facet(editorHost);
-              return await host?.saveAttachments?.(view, files, null, keepNames, body => cellPaste(body, gap)) ?? false;
+              return await host?.saveAttachments?.(view, files, null, keepNames, (body, from) => {
+                if (col === null) return cellPaste(body, null);
+                const line = view.state.doc.lineAt(from);
+                const cell = splitRow(line.text)[col];
+                if (cell) return { ...cellPaste(body, null), at: line.from + cell.from };
+                return { ...cellPaste(body, missingCell(line.text, col)), at: line.to };
+              }) ?? false;
             }),
             clipboard, pasteConfig.of(autoConvertHTML.of(state.facet(autoConvertHTML))),
             EditorState.transactionFilter.of((tr) => {
@@ -1131,9 +1136,10 @@ export function editTable(view: EditorView, op: TableOp, select = false, at = vi
   const from = start + (cell ? splitRow(lines[n])[done.to.col].from : pipes(lines[n])[done.to.col] + 2);
   const end = from + cell.length;
   const anchor = select ? from : end;
-  // Moving within a table already padded changes nothing (no empty undo step).
+  // Keep held paste ranges on their text when navigation only changes padding.
+  const before = state.sliceDoc(found.from, found.to);
   view.dispatch({
-    changes: text === state.sliceDoc(found.from, found.to) ? [] : { from: found.from, to: found.to, insert: text },
+    changes: text === before ? [] : padChanges(found.from, before, text) ?? { from: found.from, to: found.to, insert: text },
     selection: EditorSelection.single(anchor, end),
     scrollIntoView: true,
     userEvent: "input.table",

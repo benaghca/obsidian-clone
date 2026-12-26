@@ -303,3 +303,11 @@ Menu Paste in an editable table cell now sends attachments through the registere
 Added menu cases for URI-list files, a native image, an empty event and a delayed async image released after clicking another cell. They check file bytes, exact Markdown and one undo, plus focus after the delayed response.
 
 `git diff --check` passed. The shared lock at `/run/user/1000/heavy-build.lock` was read-only, so gheavy stopped before TypeScript started. No builds or tests ran.
+
+## int2 fix
+
+Table navigation uses `padChanges` when the old and formatted cells line up. A pending attachment selection follows the padding edits through Tab. For a missing cell, the paste remembers the column and checks the mapped row when the file is ready. If typing created the cell, the embed goes before that text. Otherwise the paste adds the remaining separators.
+
+The TH browser script now delays image delivery through Tab in an unpadded table and through typing in a short row. It checks exact Markdown, the Tab destination's focus, saved bytes and one undo that preserves formatting or typing.
+
+`git diff --check` passed. The sandbox made /run/user/1000/heavy-build.lock read-only, so gheavy stopped before TypeScript started. No builds or tests ran.

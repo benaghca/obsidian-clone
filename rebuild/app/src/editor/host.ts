@@ -55,8 +55,8 @@ export interface EditorHost {
   saveAttachments?(view: EditorView, files: Incoming | Promise<Incoming>, at?: number | null, keepNames?: boolean, format?: EmbedInsertion): Promise<boolean>;
 }
 
-/** Format embeds for their destination, with the caret relative to the insertion. */
-export type EmbedInsertion = (text: string) => { insert: string; caret: number };
+/** Format embeds at the mapped position. A newly created cell can redirect the insertion to its text. */
+export type EmbedInsertion = (text: string, from: number) => { insert: string; caret: number; at?: number };
 
 /** Files to save: all there, or read one at a time as each is wanted. */
 export type Incoming = Iterable<File> | AsyncIterable<File>;

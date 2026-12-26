@@ -169,11 +169,11 @@ async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming 
   }
   const notes = ws.vault.files.filter((f) => !f.is_dir);
   const text = saved.map((path) => embedFor(path, from, notes, ws.linkStyle())).join(view.state.lineBreak);
-  const { insert, caret } = format?.(text) ?? { insert: text, caret: text.length };
+  const { insert, caret, at: target } = format?.(text, to.from) ?? { insert: text, caret: text.length };
   view.dispatch({
-    changes: { from: to.from, to: to.to, insert },
+    changes: { from: target ?? to.from, to: target ?? to.to, insert },
     // A caret the user has moved or typed with since stays where they are writing.
-    ...(to.touched ? {} : { selection: { anchor: to.from + caret }, scrollIntoView: true }),
+    ...(to.touched ? {} : { selection: { anchor: (target ?? to.from) + caret }, scrollIntoView: true }),
     userEvent: "input.paste",
     annotations: isolateHistory.of("full"),
   });

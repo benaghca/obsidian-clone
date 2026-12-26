@@ -135,10 +135,20 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   await press('Escape');
 
   // Menu Paste saves through the note even when the original cell editor has gone away.
-  for (const kind of ['files', 'image', 'empty', 'async']) {
-    await open(`TH/Attachment ${kind}.md`, TABLE, 400);
-    await double(await point('td', 'milk'));
-    await click(await point('td', 'milk'), 'right');
+  const lastBodyCell = () => run(() => { const r = [...document.querySelectorAll('.cm-table-widget tr')][1]?.lastElementChild.getBoundingClientRect(); return r && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+  const unpadded = 'Above\n\n|name|qty|\n|---|---|\n|milk|100|\n\nBelow\n';
+  const padded = 'Above\n\n| name | qty |\n| ---- | --- |\n| milk | 100 |\n\nBelow\n';
+  const shortRow = 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two |\n| x | y | z |\n\nBelow\n';
+  for (const kind of ['files', 'image', 'empty', 'async', 'tab', 'short']) {
+    const delayed = ['async', 'tab', 'short'].includes(kind);
+    const initial = kind === 'tab' ? unpadded : kind === 'short' ? shortRow : TABLE;
+    const beforePaste = kind === 'tab' ? padded : kind === 'short' ? shortRow.replace('two |', 'two | q |') : TABLE;
+    await open(`TH/Attachment ${kind}.md`, initial, 400);
+    if (kind === 'short') await click(await lastBodyCell(), 'right');
+    else {
+      await double(await point('td', 'milk'));
+      await click(await point('td', 'milk'), 'right');
+    }
     await sleep(100);
     await run(async (kind) => {
       const { setMockClipboardImage, setMockOutside } = await import('/src/mock/backend.ts');
@@ -167,20 +177,25 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
         document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
         return true;
       };
-    }, kind);
+    }, delayed ? 'async' : kind);
     await choose('Paste');
-    if (kind === 'async') {
-      await click(await point('td', '9'));
+    if (delayed) {
+      if (kind === 'tab') await press('Tab');
+      else if (kind === 'short') await typeKeys('q');
+      else await click(await point('td', '9'));
       await sleep(100);
+      check(await doc() === beforePaste, `menu ${kind} retains intervening edits before image release`);
       await run(() => window.__releaseImage?.());
     }
-    for (let n = 0; n < 60 && await doc() === TABLE; n++) await sleep(50);
+    for (let n = 0; n < 60 && await doc() === beforePaste; n++) await sleep(50);
     await run(() => window.__restorePaste());
     const pasted = await editor();
     const names = [...pasted.doc.matchAll(/!\[\[([^\]]+)\]\]/g)].map(m => m[1]);
     const embeds = kind === 'files' ? '![[First.png]]<br>![[Second.png]]' : `![[${names[0]}]]`;
-    check(pasted.doc === TABLE.replace('milk', embeds) && (kind === 'files' || /^Pasted image \d{14}(?: \d+)?\.png$/.test(names[0])),
-      `menu ${kind} paste replaces only milk (${JSON.stringify(pasted.doc)})`);
+    const expected = kind === 'short' ? beforePaste.replace(' q |', ` ${embeds}q |`) : beforePaste.replace('milk', embeds);
+    check(pasted.doc === expected && (kind === 'files' || /^Pasted image \d{14}(?: \d+)?\.png$/.test(names[0])),
+      `menu ${kind} paste lands in the original cell (${JSON.stringify(pasted.doc)})`);
+    if (kind === 'tab') check(pasted.cell === '100', 'the delayed image leaves the Tab destination focused');
     if (kind === 'async') check(pasted.cell === '9', 'the delayed image leaves the new cell focused');
     const bytes = await run(async names => {
       const { api } = await import('/src/api.ts');
@@ -190,10 +205,10 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
         return file && new TextDecoder().decode(await api.readFileBytes(file.path));
       }));
     }, names);
-    check(JSON.stringify(bytes) === JSON.stringify(kind === 'files' ? ['FIRST', 'SECOND'] : [kind]), `menu ${kind} paste saves the original bytes`);
+    check(JSON.stringify(bytes) === JSON.stringify(kind === 'files' ? ['FIRST', 'SECOND'] : [delayed ? 'async' : kind]), `menu ${kind} paste saves the original bytes`);
     await chord('z');
     await sleep(200);
-    check(await doc() === TABLE, `one undo restores the table after menu ${kind} paste`);
+    check(await doc() === beforePaste, `one undo restores the table after menu ${kind} paste`);
   }
 
   // A paste whose clipboard answers late, its cell left by then: "milk" was selected, and "9" is shorter.
@@ -295,10 +310,9 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     ['with no outer pipes', 'a | b | c\n--- | --- | ---', 'one | two', 'one | two | ZZ |'],
   ]) {
     const SHORT = `Above\n\n${head}\n${row}\n| x | y | z |\n\nBelow\n`;
-    const last = () => run(() => { const r = [...document.querySelectorAll('.cm-table-widget tr')][1]?.lastElementChild.getBoundingClientRect(); return r && { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
     const inLast = () => run(() => { const c = document.activeElement?.closest('td'); return !!c && c === [...document.querySelectorAll('.cm-table-widget tr')][1].lastElementChild; });
     await open(`TH/Short ${how}.md`, SHORT, 400);
-    await click(await last(), 'right');
+    await click(await lastBodyCell(), 'right');
     await sleep(150);
     check(await doc() === SHORT && await inLast(), `a right-click in the missing last cell of a row ${how} opens it, the note as it was (${JSON.stringify(await doc())}, ${await inLast()})`);
     await choose('Paste as plain text');
