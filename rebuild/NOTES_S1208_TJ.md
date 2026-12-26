@@ -197,3 +197,7 @@ Dropping a group still records an absence floor when the written list is already
 ## Reconciliation r8
 
 An ordinary flush, where the written list is already the one on screen, also records a placement floor and the path floor that goes with it. An older removal of that path no longer replays first and leaves the placement with nothing to move. A placement into a removed group is rejected the same way an insert is, for the group itself and for a group inside it, so an older place cannot change what the drop holds and bring the group back.
+
+## Reconciliation r9
+
+A placement keeps its floor when a later sibling is placed into the same group before the flush. The file holds both, in the order they were placed, and an older removal of the earlier one does not delete it. Dropping a group also rejects an older placement that would take an entry out of that group, or out of a group inside it. A newer placement, and an older one that does not touch the dropped group, still apply.
