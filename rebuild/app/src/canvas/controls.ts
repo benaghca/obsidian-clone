@@ -30,12 +30,15 @@ export function canvasHelp() {
     ["Pan", "Space + Drag", "Scroll"], ["Pan horizontally", "Shift + Scroll"], ["Zoom", "Space + Scroll", "Ctrl + Scroll"],
     ["Zoom to fit", "Shift + 1"], ["Zoom to selection", "Shift + 2"],
     ["Add to / remove from selection", "Shift + Click", "Shift + Drag to select"],
-    ["Constrain card movement to axis", "Shift + Drag"], ["Disable snapping while dragging", "Alt"],
+    ["Select all", "Ctrl + A"], ["Create a card with specific size", "Ctrl + Drag"],
+    ["Duplicate cards", "Ctrl + Drag a card", "Alt + Drag a card"],
+    ["Constrain card movement to axis", "Shift + Drag"], ["Disable snapping while dragging", "Alt, once moving"],
     ["Canvas menu", "Right-click"],
     ["Present", "F5"],
     ["Next slide", "→", "Space", "Click"],
     ["Previous slide", "←", "Right-click"],
     ["Leave presentation", "Esc"],
+    ["Copy, cut, paste cards", "Ctrl + C", "Ctrl + X", "Ctrl + V"],
     ["Remove card", "Backspace", "Delete"], ["Undo", "Ctrl + Z"], ["Redo", "Ctrl + Y", "Ctrl + Shift + Z"],
   ];
   void confirmDialog({ title: "Canvas help", confirm: "Close", cancel: false,
@@ -93,10 +96,28 @@ export function selectionMenu(world: HTMLElement, allNodes: CanvasNode[], remove
   toolbar.append(keyButton(icon("trash-2"), "Remove", () => { closeMenu(); remove(); }), colorButton,
     keyButton(icon("scan-search"), "Zoom to selection\n(Shift + 2)", zoomSelection), editButton);
   world.append(toolbar);
+  // One edge: above it, as in Obsidian, unless that covers a card. An edge between two stacked cards
+  // has one right above it, so the menu goes to whichever side of the edge's middle covers least.
+  function besideEdge(box: Pick<CanvasNode, "x" | "y" | "width" | "height">) {
+    const inverse = Number(toolbar.style.getPropertyValue("--canvas-inverse-scale")) || 1;
+    const width = toolbar.offsetWidth, height = toolbar.offsetHeight, x = box.x + box.width / 2, y = box.y + box.height / 2;
+    // Offsets in screen pixels: the menu keeps its size and its distance from the edge at any zoom.
+    // Its bottom is drawn 10px above its y (canvas.css).
+    const spots = [{ x, y: box.y, dx: 0, dy: 0 }, ...[1, -1].map(side => ({ x, y, dx: side * (width / 2 + 14), dy: height / 2 + 10 }))];
+    const covered = spots.map(spot => {
+      const cx = spot.x + spot.dx * inverse, bottom = spot.y + (spot.dy - 10) * inverse;
+      const l = cx - width / 2 * inverse, r = cx + width / 2 * inverse, t = bottom - height * inverse;
+      return allNodes.reduce((sum, n) => n.type === "group" ? sum : sum + Math.max(0, Math.min(r, n.x + n.width) - Math.max(l, n.x)) * Math.max(0, Math.min(bottom, n.y + n.height) - Math.max(t, n.y)), 0);
+    });
+    const best = spots[covered.indexOf(Math.min(...covered))];
+    toolbar.style.setProperty("--canvas-menu-x", `calc(${best.x}px + var(--canvas-inverse-scale, 1) * ${best.dx}px)`);
+    toolbar.style.setProperty("--canvas-menu-y", `calc(${best.y}px + var(--canvas-inverse-scale, 1) * ${best.dy}px)`);
+  }
   /** Follow the selection as it moves: only the menu's position changes. */
   function place() {
     if (!selected.length) return;
     positions = [...selected.filter((item): item is CanvasNode => !("fromNode" in item)), ...edges.map(edge => edgeBounds(allNodes.find(n => n.id === edge.fromNode)!, allNodes.find(n => n.id === edge.toNode)!, edge))];
+    if (!labels.length && selected.length === 1 && edges.length === 1) { besideEdge(positions[0]); return; }
     const left = Math.min(...positions.map(n => n.x)), right = Math.max(...positions.map(n => n.x + n.width));
     toolbar.style.setProperty("--canvas-menu-x", `${(left + right) / 2}px`);
     toolbar.style.setProperty("--canvas-menu-y", `${Math.min(...positions.map(n => n.y), ...labels.map(l => l.edge ? l.edge.offsetTop - l.edge.offsetHeight / 2 : l.node!.y + l.top))}px`);

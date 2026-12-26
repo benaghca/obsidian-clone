@@ -6,12 +6,12 @@
 
 import { startCompletion } from "@codemirror/autocomplete";
 import { addCursorAbove, addCursorBelow, deleteLine, moveLineDown, moveLineUp } from "@codemirror/commands";
-import { openSearchPanel } from "@codemirror/search";
 import type { EditorView } from "@codemirror/view";
 import { api } from "./api";
 import { writeVaultNote } from "./vaultWrite";
 import type { Bookmarks } from "./bookmarks";
 import { type Command, commands } from "./commands";
+import { openFind } from "./editor/editor";
 import { writeClipboard } from "./editor/clipboard";
 import { foldAllAllowed, toggleFoldAt, unfoldEverything, unfoldForNow } from "./editor/fold";
 import { openDailyNote } from "./editorHost";
@@ -119,9 +119,11 @@ export function registerAppCommands(parts: AppParts) {
     return link?.kind === "internal" ? link : null;
   };
 
+  // Opened first: nothing in a closed dock can take the keyboard, which Search does. A command that puts the
+  // keyboard in the file list (a rename, a new folder) goes through here too.
   const showLeft = (view: LeftView) => {
-    parts.left.select(view);
     parts.docks.setCollapsed("left", false);
+    parts.left.select(view);
   };
   const showRight = (view: RightView) => {
     parts.right.select(view);
@@ -403,7 +405,7 @@ export function registerAppCommands(parts: AppParts) {
       () => createNewNote("right"),
       mod("n", { shift: true }),
     ),
-    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => parts.left.newFolderIn("") },
+    { id: "file-explorer:new-folder", name: "Files: Create new folder", icon: "folder-plus", run: () => { showLeft("files"); parts.left.newFolderIn(""); } },
     { id: "daily-notes", name: "Daily notes: Open today's daily note", plugin: "daily-notes", icon: "calendar-days", run: () => void openDailyNote(ws, new Date()) },
     pluginAction("daily-notes", "daily-notes:goto-prev", "Daily notes: Open previous daily note", "calendar-minus",
       () => ws.open(adjacentDaily(-1)!), () => !!adjacentDaily(-1)),
@@ -657,13 +659,13 @@ export function registerAppCommands(parts: AppParts) {
       () => parts.editorMenuAtCaret(), (focus) => hasNote() && !typingElsewhere(focus)),
     conditionalAction("editor:focus", "Focus on last note", undefined,
       () => ws.view.focus(), hasNote),
-    editorCommand("editor:open-search", "Search current file", "search", openSearchPanel, mod("f")),
+    editorCommand("editor:open-search", "Search current file", "search", openFind, mod("f")),
     {
-      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openSearchPanel, mod("h")),
+      ...editorCommand("editor:open-search-replace", "Search & replace in current file", "replace", openFind, mod("h")),
       // From the find field too (Obsidian): the note's own search panel is not typing elsewhere.
       when: (focus) => canEdit(focus) || (hasNote() && ws.active.mode !== "reading" && !!(focus ?? document.activeElement)?.closest(".cm-search") && ws.view.dom.contains(focus ?? document.activeElement)),
       run: () => {
-        openSearchPanel(ws.view);
+        openFind(ws.view);
         // CodeMirror's panel has one form for both; put the caret in the replace field.
         requestAnimationFrame(() => {
           const panel = ws.view.dom.querySelector(".cm-search");

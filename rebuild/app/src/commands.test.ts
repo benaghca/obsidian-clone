@@ -166,3 +166,37 @@ test("lazy availability checks can retain the palette's original focus", () => {
   expect(reg.isAvailable(reg.get("edit"), editor)).toBe(true);
   expect(reg.isAvailable(reg.get("edit"), null)).toBe(false);
 });
+
+test("while the app starts, the last command asked for waits, and runs once when it is up (S1208 TE)", () => {
+  const reg = new CommandRegistry();
+  const ran: string[] = [];
+  let up = false, prevented = 0;
+  reg.register(
+    { id: "new", name: "New", hotkeys: [{ mod: true, key: "n" }], run: () => ran.push("new") },
+    { id: "close", name: "Close", hotkeys: [{ mod: true, key: "w" }], when: () => up, run: () => ran.push("close") },
+  );
+  reg.hold();
+  const press = (k: string) => reg.handleKeydown(key({ key: k, code: `Key${k.toUpperCase()}`, ctrlKey: true, preventDefault: () => void prevented++ }));
+  expect(press("n")).toBe(true);
+  expect(press("n")).toBe(true);
+  expect(press("x")).toBe(false); // not a command: the field it was pressed in has it
+  expect([ran, prevented]).toEqual([[], 2]);
+  reg.start();
+  expect(ran).toEqual(["new"]);
+  reg.hold();
+  expect(reg.run("new")).toBe(true); // a button
+  expect(press("w")).toBe(true); // nothing to close yet, but there will be
+  up = true;
+  reg.start();
+  expect(ran).toEqual(["new", "close"]);
+  expect(press("n")).toBe(true);
+  expect(ran).toEqual(["new", "close", "new"]);
+  // A menu item that is no command waits the same way, and only the last thing asked for runs.
+  reg.whenUp(() => ran.push("now"));
+  reg.hold();
+  press("n");
+  reg.whenUp(() => ran.push("menu"));
+  expect(ran.slice(3)).toEqual(["now"]);
+  reg.start();
+  expect(ran.slice(3)).toEqual(["now", "menu"]);
+});

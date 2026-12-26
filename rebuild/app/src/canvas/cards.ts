@@ -1,21 +1,25 @@
 import { EditorView, repositionTooltips, tooltips } from "@codemirror/view";
-import { readClipboard, readClipboardImageFile } from "../editor/clipboard";
+import { readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
 import { writeAttachments } from "../editor/saveAttachments";
 import { createNoteState } from "../editor/editor";
 import { IMAGE_EXT } from "../editor/embeds";
 import type { EditorHost } from "../editor/host";
 import { cellMenuShown, noteMenuShown } from "../editor/wikilinkComplete";
 import { loneWebUrl } from "../links/external";
+import { mediaKind } from "../media";
+import { createNote, fileSettings, renameError } from "../fileOps";
 import { noteName, parentDir } from "../paths";
 import { confirmDialog } from "../shell/confirm";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { closeMenu, showMenu, SEPARATOR, type MenuItems } from "../shell/menu";
+import { notice } from "../shell/notice";
 import { hints, openPrompt, pickFrom, suggestionText } from "../shell/prompt";
 import { switcherItems } from "../shell/switcherItems";
 import type { Workspace } from "../workspace";
+import { clipFor, placeClip } from "./clip";
 import { canvasReadOnly, canvasSettingsItems, isCardControl } from "./controls";
-import type { CanvasEdge, CanvasNode } from "./model";
+import { canvasTitle, type CanvasEdge, type CanvasNode } from "./model";
 
 /** Where an added card lands, in board units. CZ5 passes the drag box; the menu passes the pointer. */
 export interface CanvasAddPlace {
@@ -27,7 +31,7 @@ export interface CanvasAddPlace {
   atStart?: boolean;
 }
 
-export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, canvasPath: string, add: (node: CanvasNode | CanvasNode[], edge?: CanvasEdge) => void) {
+export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, canvasPath: string, add: (node: CanvasNode | CanvasNode[], edge?: CanvasEdge | CanvasEdge[]) => void, board: () => readonly CanvasNode[] = () => []) {
   let gone = false, controlClick = false, cancelDrag: (() => void) | undefined;
   let revision = 0, stopMenu: (() => void) | undefined;
   const point = (x?: number, y?: number) => {
@@ -57,7 +61,7 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
   async function insertFile(file: string, p: { x: number; y: number }, atStart = false, edge?: CanvasEdge, place?: CanvasAddPlace) {
     const boxed = place?.width !== undefined && place.height !== undefined
       ? [Math.max(50, Math.round(place.width)), Math.max(50, Math.round(place.height))] as const : undefined;
-    if (boxed || !IMAGE_EXT.test(file)) { insert("file", p, boxed?.[0] ?? 400, boxed?.[1] ?? 400, file, atStart, edge); return; }
+    if (boxed || !IMAGE_EXT.test(file)) { insert("file", p, boxed?.[0] ?? 400, boxed?.[1] ?? (mediaKind(file) === "audio" ? 80 : 400), file, atStart, edge); return; }
     const mine = revision;
     const size = await imageBox(file);
     if (size && mine === revision) insert("file", p, size.width, size.height, file, atStart, edge);
@@ -78,7 +82,7 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
   function pickMedia(p = point(), place?: CanvasAddPlace) {
     const mine = revision;
     const at = place ?? p;
-    pickFrom(ws.vault.files.filter(f => !f.is_dir && IMAGE_EXT.test(f.path) && !ws.vault.isExcluded(f.path)), f => f.path, {
+    pickFrom(ws.vault.files.filter(f => !f.is_dir && (IMAGE_EXT.test(f.path) || mediaKind(f.path)) && !ws.vault.isExcluded(f.path)), f => f.path, {
       placeholder: "Find media...", emptyText: "No media found.", enter: "to add",
       choose: file => { if (mine === revision) void insertFile(file.path, at, !!place?.atStart, undefined, place); },
     });
@@ -105,6 +109,34 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     const url = loneWebUrl(input.value);
     if (!ok || !url || gone || mine !== revision || canvasReadOnly.has(el)) return;
     add(makeNode("link", place, 400, 120, { url }));
+  }
+  /**
+   * Ask for a name and make a note of a card's `text` where new notes go, as Obsidian's "Convert to file..."
+   * does. The name offered is the card's own first heading or line. `still` is asked again before the note is
+   * made: a card changed or gone meanwhile makes none. Null: no note.
+   */
+  async function noteOf(text: string, still: () => boolean): Promise<string | null> {
+    const folder = fileSettings.newNoteFolder(), prefix = folder ? `${folder}/` : "";
+    const problem = (name: string, commit = false) => renameError(ws, `${prefix}\0.md`, name, commit);
+    const title = canvasTitle({ type: "text", text } as CanvasNode).replace(/[\\/:#^[\]|\x00-\x1f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).trim();
+    const stem = !title || problem(title, true) && !ws.vault.matchPath(`${prefix}${title}.md`) ? "Untitled" : title;
+    let name = stem;
+    for (let n = 1; ws.vault.matchPath(`${prefix}${name}.md`); n++) name = `${stem} ${n}`;
+    const input = h("input", { class: "setting-input canvas-file-name", type: "text", spellcheck: "false", "aria-label": "File name" });
+    input.value = name;
+    const error = h("div", { class: "canvas-file-error" });
+    const check = (commit = false) => { error.textContent = problem(input.value.trim(), commit); return !error.textContent; };
+    input.addEventListener("input", () => check());
+    const asked = confirmDialog({ title: "File name", message: h("div", null, input, error), confirm: "Save", field: input, accept: () => check(true) });
+    input.select();
+    if (!(await asked).ok || gone || canvasReadOnly.has(el) || !still()) return null;
+    try {
+      return (await createNote(ws, `${prefix}${input.value.trim()}.md`, text)).path;
+    } catch (err) {
+      console.warn("Could not make a note of the card", err);
+      notice(["The note could not be made, so the card stays as it is."]);
+      return null;
+    }
   }
   // One undo for every image in the paste. A drag box keeps its size; otherwise the image fits in 400px.
   async function placePastedImages(place: CanvasAddPlace, files: File[], mine: number) {
@@ -138,13 +170,16 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     if (!nodes.length || gone || mine !== revision || canvasReadOnly.has(el)) return;
     add(nodes.length === 1 ? nodes[0] : nodes);
   }
-  async function pasteAt(place: CanvasAddPlace) {
+  /** Paste what the clipboard holds: copied cards, images, an address or text. */
+  async function pasteAt(place: CanvasAddPlace, read = readClipboard) {
     if (gone || canvasReadOnly.has(el)) return;
     const mine = revision;
     el.focus({ preventScroll: true });
-    const snap = await readClipboard();
+    const snap = await read();
     if (gone || mine !== revision || canvasReadOnly.has(el)) return;
     if (snap.files.length) { await placePastedImages(place, snap.files, mine); return; }
+    const copied = clipFor(snap.text);
+    if (copied) { const { nodes, edges } = placeClip(copied, place, board()); add(nodes, edges); return; }
     const url = loneWebUrl(snap.text);
     if (url) { add(makeNode("link", place, 400, 120, { url })); return; }
     if (snap.text.trim()) { add(makeNode("text", place, 250, 60, { text: snap.text })); return; }
@@ -257,7 +292,7 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
   el.addEventListener("dblclick", controlDouble, true);
   const menuClick = (e: MouseEvent) => { if (e.detail === 1 && (e.target as Element).closest(".canvas-add-menu, .canvas-context-menu, .canvas-group-menu, .canvas-create-menu")) controlClick = true; };
   document.addEventListener("click", menuClick, true);
-  return { connect, reset, addItems, boardMenu, createMenu, dispose() { gone = true; reset(); cancelDrag?.(); toolbar.remove(); document.removeEventListener("click", menuClick, true); window.removeEventListener("grove:explorer-drag", explorerDrag); el.removeEventListener("click", click, true); el.removeEventListener("dblclick", doubleClick); el.removeEventListener("dblclick", controlDouble, true); } };
+  return { noteOf, connect, reset, addItems, boardMenu, createMenu, paste: () => void pasteAt(point(), () => readKeyPaste(el)), dispose() { gone = true; reset(); cancelDrag?.(); toolbar.remove(); document.removeEventListener("click", menuClick, true); window.removeEventListener("grove:explorer-drag", explorerDrag); el.removeEventListener("click", click, true); el.removeEventListener("dblclick", doubleClick); el.removeEventListener("dblclick", controlDouble, true); } };
 }
 
 function escapeGoesToMenu(target: EventTarget | null): boolean {

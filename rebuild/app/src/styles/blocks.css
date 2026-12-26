@@ -244,6 +244,8 @@
 .image-container {
   display: flex;
   justify-content: center;
+  /* The picture keeps its own height: a flex row stretched it to the pane's (S1208 SX). */
+  align-items: flex-start;
   padding: 16px;
 }
 

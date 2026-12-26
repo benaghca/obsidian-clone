@@ -129,9 +129,9 @@ export const foldIn = (folded: Set<string>, key: string) => (on: boolean) => voi
 /**
  * Rows for `items`, `page` at a time (the first `now` at once, the rest of
  * the page just after they are painted), then a "Show N more" row that adds
- * four pages more.
+ * four pages more. Resolves once the first rows are in.
  */
-export function pagedRows<T>(into: HTMLElement, items: T[], row: (item: T) => Node, page: number, now = page, before?: (items: T[]) => Promise<boolean | void>) {
+export function pagedRows<T>(into: HTMLElement, items: T[], row: (item: T) => Node, page: number, now = page, before?: (items: T[]) => Promise<boolean | void>): Promise<void> {
   const more = h("div", { class: "search-result-more" });
   let shown = 0;
   let busy = false;
@@ -142,7 +142,9 @@ export function pagedRows<T>(into: HTMLElement, items: T[], row: (item: T) => No
       const batch = items.slice(shown, shown + n);
       if (before && await before(batch) === false) return;
       if (more.parentNode !== into) return;
-      more.before(...batch.map(row));
+      const rows = batch.map(row);
+      more.before(...rows);
+      passMark(into, more, rows[0]);
       shown += batch.length;
       more.textContent = `Show ${(items.length - shown).toLocaleString()} more`;
       more.hidden = shown >= items.length;
@@ -151,9 +153,11 @@ export function pagedRows<T>(into: HTMLElement, items: T[], row: (item: T) => No
   const append = (n: number) => showMore(n).catch(err => console.error("Could not read result rows", err));
   more.addEventListener("click", () => void append(page * 4));
   into.append(more);
-  void append(now).then(() => {
+  const first = append(now);
+  void first.then(() => {
     if (now < page) afterPaint(() => more.isConnected && shown === now && void append(page - now));
   });
+  return first;
 }
 
 /** A line with the columns in `spans` highlighted, as search results show them; `all` keeps the whole line and every hit. */
@@ -204,55 +208,56 @@ const reveal = (row: HTMLElement) => {
   else if (r.bottom > box.bottom) scroller.scrollTop += r.bottom - box.bottom;
 };
 
-type ResultStop = { kind: "file" | "match"; el: HTMLElement };
+const STOPS = ".search-result, .search-result-file-match, .search-result-more";
 
-/** The file group first, then each of its visible matches. */
-function resultStops(root: HTMLElement): ResultStop[] {
-  const groups = [...root.querySelectorAll<HTMLElement>(".search-result")].filter((el) => el.offsetParent);
-  if (!groups.length) {
-    return [...root.querySelectorAll<HTMLElement>(".search-result-file-match")].filter((row) => row.offsetParent).map((el) => ({ kind: "match", el }));
-  }
-  const out: ResultStop[] = [];
-  for (const group of groups) {
-    out.push({ kind: "file", el: group });
-    for (const row of group.querySelectorAll<HTMLElement>(".search-result-file-match")) {
-      if (row.offsetParent) out.push({ kind: "match", el: row });
-    }
-  }
-  return out;
+/** Each file group, then its visible matches, and the "Show N more" rows, as the arrow keys go through them. */
+const resultStops = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>(STOPS)].filter((el) => el.offsetParent);
+
+const isGroup = (el: Element) => el.classList.contains("search-result");
+const isMarked = (el: Element) => el.classList.contains(isGroup(el) ? "has-focus" : "is-selected");
+
+/** Mark one result (a file group, a match or a "Show N more" row) as the one the arrow keys go on from. */
+export function markResult(root: ParentNode, el: Element | null) {
+  for (const old of root.querySelectorAll(".search-result.has-focus, .is-selected")) if (old !== el && old.matches(STOPS)) old.classList.remove("has-focus", "is-selected");
+  el?.classList.add(isGroup(el) ? "has-focus" : "is-selected");
+}
+
+/** The part of a stop that is one row: a file's title, not its matches. */
+const rowOf = (stop: HTMLElement) => (isGroup(stop) ? stop.querySelector<HTMLElement>(".search-result-file-title") ?? stop : stop);
+
+/** "Show N more" was pressed from the keyboard: the first row it brought is next, and in view. */
+export function passMark(root: ParentNode, more: Element, first: Node | undefined) {
+  if (!(first instanceof HTMLElement) || !isMarked(more)) return;
+  markResult(root, first);
+  reveal(rowOf(first));
 }
 
 /**
  * ArrowDown and ArrowUp move through each file row, then its visible matches.
  * The first ArrowDown from the field lands on the file. Enter opens the
- * highlighted row. A menu that is already open keeps the keys.
+ * highlighted row, with Ctrl held as a Ctrl+click does. A menu that is already open keeps the keys.
  */
 export function bindResultKeys(root: HTMLElement) {
   root.addEventListener("keydown", (event) => {
+    const { ctrlKey, metaKey, altKey } = event;
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return;
-    if (event.altKey || event.metaKey || event.ctrlKey || document.querySelector(".menu")) return;
+    if ((event.key !== "Enter" && (altKey || metaKey || ctrlKey)) || document.querySelector(".menu")) return;
     // The search field keeps these keys (they move the result highlight). A sort menu or a filter does not.
     const target = event.target as HTMLElement | null;
     if (target?.closest("select, input:not(.search-input), textarea")) return;
     const stops = resultStops(root);
     if (!stops.length) return;
-    const current = stops.findIndex((stop) => (stop.kind === "file" ? stop.el.classList.contains("has-focus") : stop.el.classList.contains("is-selected")));
+    const current = stops.findIndex(isMarked);
     if (event.key === "Enter") {
       if (current < 0) return;
       event.preventDefault();
-      const stop = stops[current];
-      if (stop.kind === "file") stop.el.querySelector<HTMLElement>(".search-result-file-title")?.click();
-      else stop.el.click();
+      rowOf(stops[current]).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey, metaKey, altKey }));
       return;
     }
     event.preventDefault();
     const next = event.key === "ArrowDown" ? Math.min(stops.length - 1, current + 1) : Math.max(0, current < 0 ? stops.length - 1 : current - 1);
-    for (const stop of stops) {
-      stop.el.classList.toggle("has-focus", stop.kind === "file" && stop === stops[next]);
-      if (stop.kind === "match") stop.el.classList.toggle("is-selected", stop === stops[next]);
-    }
-    const row = stops[next].kind === "file" ? stops[next].el.querySelector<HTMLElement>(".search-result-file-title") ?? stops[next].el : stops[next].el;
-    reveal(row);
+    markResult(root, stops[next]);
+    reveal(rowOf(stops[next]));
   });
 }
 

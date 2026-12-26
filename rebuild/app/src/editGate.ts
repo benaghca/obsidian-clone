@@ -19,7 +19,13 @@ let shut = 0;
 export const TRACKED_EDIT = "tracked";
 
 /** Work the user accepted that is still running, with a label for the close's dialog. */
-const work = new Map<symbol, { label: string; done: Promise<void>; finish: () => void }>();
+const work = new Map<symbol, { label: string; kind: WorkKind; done: Promise<void>; finish: () => void }>();
+
+/**
+ * What the work is, for the close's warning: a rename's (its links, tabs and bookmarks would keep
+ * the old name), or a save of an edit (a Bases cell's write, S1208 RY review r24), which would be lost.
+ */
+export type WorkKind = "rename" | "save";
 
 /**
  * Track work the user has accepted and the page still has to finish, such as the link updates
@@ -27,11 +33,11 @@ const work = new Map<symbol, { label: string; done: Promise<void>; finish: () =>
  * ends, and its editor edits (user event `TRACKED_EDIT`) pass the shut gate. Call the returned
  * function when the work ends, however it ends.
  */
-export function trackWork(label: string): () => void {
+export function trackWork(label: string, kind: WorkKind = "rename"): () => void {
   let finish!: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const key = Symbol(label);
-  work.set(key, { label, done, finish });
+  work.set(key, { label, kind, done, finish });
   return () => {
     if (work.delete(key)) finish();
   };
@@ -42,14 +48,52 @@ export function workPending(): boolean {
   return work.size > 0;
 }
 
-/** The labels of the tracked work still running. */
-export function pendingWork(): string[] {
-  return [...work.values()].map((entry) => entry.label);
+/** The labels of the tracked work still running (of one kind, if given). */
+export function pendingWork(kind?: WorkKind): string[] {
+  return [...work.values()].filter((entry) => !kind || entry.kind === kind).map((entry) => entry.label);
 }
 
 /** Resolves once no tracked work is running (work started meanwhile is waited for too). */
 export async function workSettled(): Promise<void> {
   while (work.size) await Promise.all([...work.values()].map((entry) => entry.done));
+}
+
+/**
+ * A save of an accepted edit that failed and that nothing else holds (S1208 RY integration review
+ * int3): a Bases cell's write to a note that isn't open has no editor to stay unsaved in, and no
+ * record in the handoff queue. Until it is saved, replaced or dropped, a close is not clean and
+ * nothing is claimed kept: it tries again, then asks, and so does a vault switch, whose reload would
+ * drop it. `retry` is left out for one that trying again can't save (the property was changed
+ * elsewhere meanwhile); `reason` then says why (review int4).
+ */
+export interface FailedSave { label(): string; reason?: string; retry?(): Promise<unknown> }
+const failures = new Map<FailedSave, Promise<void> | null>();
+
+/** Keep a failed save; the returned function ends it (saved, replaced by a newer edit, or its note deleted). */
+export function keepFailedSave(failure: FailedSave): () => void {
+  failures.set(failure, null);
+  return () => { failures.delete(failure); };
+}
+
+/** The labels of the failed saves kept. */
+export function failedSaves(): string[] {
+  return [...failures.keys()].map((failure) => failure.label());
+}
+
+/** The failed saves themselves: a switch's question covers the ones it named, not one kept since. */
+export function keptFailures(): FailedSave[] {
+  return [...failures.keys()];
+}
+
+/** Try every failed save again, once each at a time. One that fails again stays (or is kept anew). */
+export async function retryFailedSaves(): Promise<void> {
+  await Promise.all([...failures].map(([failure, running]) => {
+    if (running || !failure.retry) return running;
+    // Started a step later, once it is recorded: a retry that ends the failure at once stays ended.
+    const run = Promise.resolve().then(() => failure.retry?.()).then(() => {}, () => {}).finally(() => { if (failures.has(failure)) failures.set(failure, null); });
+    failures.set(failure, run);
+    return run;
+  }));
 }
 
 /** True while a closing window has shut the gate. */
@@ -73,6 +117,7 @@ export function resetEditGateForTests(): void {
   // Work a test left running (a peer that never sends DONE) ends with it (S1208 RA review r15).
   for (const entry of work.values()) entry.finish();
   work.clear();
+  failures.clear();
 }
 
 /** The cancel of every pointer drag in progress. */

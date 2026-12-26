@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, type FileEntry } from "./api";
+import { mediaBody } from "./canvas/mediaCard";
 import { createEditorHost } from "./editorHost";
 import { listeners } from "./listeners";
 import { Vault } from "./vault";
@@ -407,4 +408,41 @@ it("stops scanning a media path when its last watcher unsubscribes", async () =>
   emit({ kind: "create", paths: ["Other.md"] });
   await settle();
   expect(again).toBe(0);
+});
+
+it("reads a PDF shown on two cards once more per card when it changes, and stops when both are let go (S1208 TB review r1)", async () => {
+  files = [file("Doc.pdf", 1, 4)];
+  const { host } = await openHost();
+  vi.stubGlobal("HTMLMediaElement", class {});
+  let reads = 0;
+  // A read that never answers: only how often a card asks matters here. The limit ends a loop without end.
+  const media = () => { if (++reads > 20) throw new Error("the cards read the file over and over"); return { url: new Promise<string>(() => {}), release() {} }; };
+  const ws = { embeds: { media, watch: host.embeds.watch } } as unknown as Workspace;
+  const cards = ["one", "two"].map((id) => mediaBody(ws, { id, type: "file", file: "Doc.pdf", x: 0, y: 0, width: 400, height: 400 }, "pdf",
+    { replaceChildren() {} } as unknown as HTMLElement, { slotted: () => true, ready() {} }));
+  for (const card of cards) { card.ensure(); card.ensure(); }
+  expect(reads).toBe(2);
+
+  for (const [mtime, total] of [[2, 4], [3, 6]]) {
+    files = [file("Doc.pdf", mtime, 4 * mtime)];
+    emit({ kind: "modify", paths: ["Doc.pdf"] });
+    await settle();
+    expect(reads).toBe(total);
+  }
+  cards[0].release();
+  files = [file("Doc.pdf", 4, 99)];
+  emit({ kind: "modify", paths: ["Doc.pdf"] });
+  await settle();
+  expect(reads).toBe(7);
+  cards[1].release();
+  files = [file("Doc.pdf", 5, 100)];
+  emit({ kind: "modify", paths: ["Doc.pdf"] });
+  await settle();
+  expect(reads).toBe(7);
+  // Shown again: read and watched again.
+  cards[0].ensure();
+  files = [file("Doc.pdf", 6, 101)];
+  emit({ kind: "modify", paths: ["Doc.pdf"] });
+  await settle();
+  expect(reads).toBe(9);
 });

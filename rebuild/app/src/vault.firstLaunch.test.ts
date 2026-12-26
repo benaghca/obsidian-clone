@@ -36,7 +36,7 @@ it("asks through the given prompt on the first launch and opens the folder it an
   const vault = new Vault(() => {}, async () => {});
   await vault.open(false, ask);
   expect(ask).toHaveBeenCalledTimes(1);
-  expect(ask.mock.calls[0]).toEqual(["/home/chris/workspaces/remote/grove-test-vault"]);
+  expect(ask.mock.calls[0]).toEqual([""]);
   expect(api.openVault).toHaveBeenCalledWith("/tmp/grove-s1208-si-first/Picked", false);
   expect(vault.path).toBe("/tmp/grove-s1208-si-first/Picked");
 });
@@ -109,4 +109,17 @@ it("a first launch dismissed with no vault starts empty: nothing listed or watch
   expect(api.onVaultChanged).not.toHaveBeenCalled();
   expect(vault.path).toBe("");
   expect(vault.files).toEqual([]);
+});
+
+// S1208 TE: the backend answers no last vault when its folder is gone, which looked like a first launch.
+it("asks for the vault opened last, with the reason, when its folder is gone", async () => {
+  vi.stubGlobal("localStorage", { getItem: (key: string) => (key === "grove.recent-vaults" ? JSON.stringify([{ path: "/media/usb/Notes ", name: "Notes " }, { path: "/tmp/b", name: "b" }]) : null), setItem() {} });
+  vi.mocked(api.lastVault).mockResolvedValue(null);
+  vi.mocked(api.openVault).mockRejectedValue("not a folder: /media/usb/Notes ");
+  const ask = vi.fn(async () => null);
+  const vault = new Vault(() => {}, async () => {});
+  await vault.open(false, ask);
+  expect(api.openVault).toHaveBeenCalledExactlyOnceWith("/media/usb/Notes ", true);
+  expect(ask).toHaveBeenCalledExactlyOnceWith("/media/usb/Notes ", expect.stringContaining("not a folder: /media/usb/Notes "), true);
+  expect(vault.path).toBeFalsy();
 });

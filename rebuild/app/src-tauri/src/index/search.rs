@@ -945,6 +945,7 @@ fn text_cover<'a>(q: &'a Query) -> Option<Vec<&'a str>> {
             text,
             field: Field::Any | Field::Content,
             sensitive: None,
+            ..
         } if !text.is_empty() => Some(vec![text.as_str()]),
         Query::And { parts } => {
             for part in parts {
@@ -1040,7 +1041,7 @@ fn has_extra_spans(q: &Query) -> bool {
         Query::Line { part } | Query::Section { part } | Query::Block { part } => has_extra_spans(part),
         Query::Task { part, .. } => part.as_deref().is_some_and(has_extra_spans),
         Query::Prop { value, .. } => value.as_deref().is_some_and(has_extra_spans),
-        Query::Term { sensitive, field, text } => {
+        Query::Term { sensitive, field, text, .. } => {
             sensitive.is_some()
                 && !text.is_empty()
                 && matches!(field, Field::Any | Field::Content)
@@ -1164,6 +1165,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 text,
                 field,
                 sensitive,
+                ..
             } => match field {
                 Field::File => basename(&self.folded_path(*sensitive)).contains(text),
                 Field::Path => self.folded_path(*sensitive).contains(text),
@@ -1195,7 +1197,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         && value.as_ref().is_none_or(|inner| {
                             let test = |text: &str| {
                                 let folded = text.to_lowercase();
-                                holds(inner, text, &folded, self.plan)
+                                prop_holds(inner, text, &folded, self.plan)
                             };
                             match &p.value {
                                 PropertyValue::Text(s) => test(s),
@@ -1285,7 +1287,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                         && value.as_ref().is_none_or(|inner| {
                             let test = |text: &str| {
                                 let lower = text.to_lowercase();
-                                holds(inner, text, &lower, self.plan)
+                                prop_holds(inner, text, &lower, self.plan)
                             };
                             match &p.value {
                                 PropertyValue::Text(s) => test(s),
@@ -1301,6 +1303,7 @@ impl<'a, 'q> Evaluation<'a, 'q> {
                 text,
                 field,
                 sensitive,
+                ..
             } => {
                 let key = (self.scope, node_key(q));
                 if let Some(&hit) = self.term_memo.get(&key) {
@@ -2190,6 +2193,7 @@ fn push_sensitive_spans(
                 text: needle,
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
+                ..
             } => push_finds(if *flag { text } else { lower }, needle, if *flag { raw } else { folded }),
             _ => {}
         }
@@ -2340,6 +2344,7 @@ fn extra_spans(plan: &Plan, text: &str, lower: &str, spans: &mut Vec<(usize, usi
                 text: needle,
                 sensitive: Some(flag),
                 field: Field::Any | Field::Content,
+                ..
             } => push_finds(if *flag { text } else { lower }, needle, spans),
             // Regex counts come from `regex_spans`, which uses the same window as the match.
             Query::Regex { .. } => {}
@@ -2366,6 +2371,69 @@ fn holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
         }
         _ => false,
     }
+}
+
+/// `holds` for one value of a property, where `>2` and `<2027-01-01` compare.
+fn prop_holds(q: &Query, raw: &str, lower: &str, plan: &Plan) -> bool {
+    match q {
+        Query::And { parts } => parts.iter().all(|p| prop_holds(p, raw, lower, plan)),
+        Query::Or { parts } => parts.iter().any(|p| prop_holds(p, raw, lower, plan)),
+        Query::Not { part } => !prop_holds(part, raw, lower, plan),
+        Query::Term { text, quoted: false, .. } => {
+            compared(text, lower).unwrap_or_else(|| holds(q, raw, lower, plan))
+        }
+        _ => holds(q, raw, lower, plan),
+    }
+}
+
+/// A property's number or date against `>2`, `<=2` or `>2027-01-01`, as Obsidian compares them (it has no `>=`).
+/// None when the term isn't such a comparison: it is then looked for as text. A value of another kind is no match.
+/// The TS twin is `compared` in searchQuery.ts.
+fn compared(term: &str, lower: &str) -> Option<bool> {
+    use std::cmp::Ordering;
+    let (more, rest) = match term.as_bytes().first()? {
+        b'>' => (true, &term[1..]),
+        b'<' => (false, &term[1..]),
+        _ => return None,
+    };
+    let (equal, limit) = rest.strip_prefix('=').map_or((false, rest), |limit| (true, limit));
+    let limit = limit.to_ascii_lowercase();
+    let value = lower.trim_matches(is_js_space);
+    let order = if is_number(&limit) {
+        if !is_number(value) {
+            return Some(false);
+        }
+        value.parse::<f64>().ok()?.partial_cmp(&limit.parse::<f64>().ok()?)?
+    } else if is_date(&limit) {
+        if !is_date(value) {
+            return Some(false);
+        }
+        value.cmp(limit.as_str())
+    } else {
+        return None;
+    };
+    Some(match order {
+        Ordering::Equal => equal,
+        Ordering::Greater => more,
+        Ordering::Less => !more,
+    })
+}
+
+/// `-12` or `3.5`.
+fn is_number(s: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    match s.split_once('.') {
+        Some((whole, part)) => digits(whole) && digits(part),
+        None => digits(s),
+    }
+}
+
+/// `2027-01-01`, `2027-01-01t10:00` or `2027-01-01t10:00:00`, lowercase as the value is.
+fn is_date(s: &str) -> bool {
+    let shape = b"0000-00-00t00:00:00";
+    matches!(s.len(), 10 | 16 | 19)
+        && s.bytes().zip(shape).all(|(b, &like)| if like == b'0' { b.is_ascii_digit() } else { b == like })
 }
 
 /// C1-A timings, kept separate from the B1-owned general benchmark harness.
@@ -2590,6 +2658,7 @@ code alpha
             text: "beta".into(),
             field: Field::Any,
             sensitive: None,
+            quoted: false,
         };
         let mut q = term;
         for i in 0..4 {
@@ -2678,6 +2747,24 @@ code alpha
         assert_eq!(regex_status("[", "i"), RegexStatus::Invalid);
         let shown = cross.search_lines(r"content:/start\s+end/", false, &["N.md".into()], 10);
         assert_eq!(shown["N.md"].iter().map(|l| l.line).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    /// The search view reads a pattern itself to say it is not valid (searchQuery.ts `brokenRegex`). Same lists as
+    /// searchSyntax.test.ts, S1208 TC review r2.
+    #[test]
+    fn the_patterns_searchsyntax_test_calls_broken_are() {
+        for source in [
+            "(?i)alpha", "(?i:alpha)", "(?P<name>a)", "a**", "a{2}{3}", "^*a", r"\b+a", "()*", "a|", "[](]", "[^](]", "[[(]", "[(*]",
+            r"\[\(\)", "(?x) a # (",
+        ] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Ready, "{source}");
+        }
+        for source in ["[", "[a", "[^]", "[]", "(", "(a", "a)", "((a)", "*a", "a|*", "(+a)", "(?:?a)", "(a[)]"] {
+            assert_eq!(regex_status(source, "i"), RegexStatus::Invalid, "{source}");
+        }
+        assert_eq!(regex_status("[a[(]b)]", "u"), RegexStatus::Ready);
+        assert_eq!(regex_status("[a[b]", "u"), RegexStatus::Invalid);
+        assert_eq!(Index::from_notes(&[("N.md", "ALPHA\n")]).search_notes("/(?i)alpha/", true).len(), 1);
     }
 
     #[test]

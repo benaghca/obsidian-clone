@@ -248,6 +248,10 @@ export function createGraphView(host: GraphHost) {
    * nothing has to be asked of the backend (no tags, no text search), so the
    * frame that asked for it already has its nodes.
    */
+  /** Canvases are read beside the build, which draws what was last read of them: a changed link builds again. */
+  let boardsBuilt = 0;
+  const readBoards = () => void source.boards.refresh().then((version) => { if (version !== boardsBuilt && !disposed) scheduleRebuild(); });
+
   async function rebuild() {
     const mine = ++seq;
     stale = false;
@@ -261,6 +265,8 @@ export function createGraphView(host: GraphHost) {
         facts = await asked;
         if (mine !== seq || disposed) return;
       }
+      boardsBuilt = source.boards.version();
+      readBoards();
       const started = performance.now();
       const center = local ? (host.file?.() ?? null) : null;
       const shown = reveal ? new Set(reveal.order.slice(0, reveal.shown)) : null;
@@ -1002,6 +1008,7 @@ export function createGraphView(host: GraphHost) {
   const onChange = (change: string) => {
     if (disposed) return;
     if (change === "links") {
+      readBoards();
       const touched = ws.vault.linkTouch;
       if (building !== 0 && heldTouch && touched) {
         // Review 8: checked against the build under way's model when it is done (`rebuild`).

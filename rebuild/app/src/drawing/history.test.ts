@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { elementFrame, resizeFrame } from "./geometry";
 import { DrawingHistory } from "./history";
-import { findElement, parseScene, serializeScene, type LinearElement, type Scene } from "./scene";
+import { restacked, type Restack } from "./order";
+import { type DrawingElement, findElement, parseScene, serializeScene, type LinearElement, type Scene, type TextElement } from "./scene";
 import { resizedPatch } from "./transform";
 
 const stamp = () => {
@@ -151,5 +152,114 @@ describe("drawing history", () => {
     tx.commit([]);
     const a = findElement(scene, "a")!;
     expect([a.x, a.angle, a.version]).toEqual([6, 0, 4]);
+  });
+
+  // ----- image files (S1208 TB review r1) -----
+  const shot = { id: "shot", mimeType: "image/png", dataURL: "data:image/png;base64,U0VDUkVU", created: 1 };
+  const saved = (scene: Scene) => JSON.parse(serializeScene(scene));
+  const pasteImage = (scene: Scene, history: DrawingHistory, files: Record<string, typeof shot>) => {
+    const tx = history.begin(scene, []);
+    tx.add("image", { fileId: Object.keys(files)[0], status: "saved" });
+    tx.addFiles(files);
+    expect(tx.commit([])).toBe(true);
+  };
+
+  it("undo takes a pasted picture's bytes out of the file, and redo puts them back", () => {
+    const scene = open(), history = new DrawingHistory(stamp());
+    const first = history.begin(scene, []);
+    first.add("rectangle", { width: 5, height: 5 });
+    first.commit([]);
+    pasteImage(scene, history, { shot });
+    expect(saved(scene).files).toEqual({ shot });
+    history.undo(scene);
+    expect(serializeScene(scene)).not.toContain("U0VDUkVU");
+    expect(saved(scene).files).toEqual({});
+    expect(scene.files.size).toBe(0);
+    history.redo(scene);
+    expect(saved(scene).files).toEqual({ shot });
+    expect(scene.files.get("shot")?.dataURL).toBe(shot.dataURL);
+    history.undo(scene);
+    // Another edit drops the redo; the picture is in no later save.
+    const next = history.begin(scene, []);
+    next.update("a", { x: 7 });
+    next.commit([]);
+    expect(history.canRedo).toBe(false);
+    expect(serializeScene(scene)).not.toContain("U0VDUkVU");
+    expect(scene.files.size).toBe(0);
+  });
+
+  it("undo leaves a picture the drawing already had, and a second paste of one leaves the first's", () => {
+    const parsed = parseScene(source.replace('"files": {}', '"files": { "own": { "id": "own", "mimeType": "image/png", "dataURL": "data:,own", "created": 3, "extra": true } }'));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const scene = parsed.scene, history = new DrawingHistory(stamp());
+    const own = structuredClone((scene.data.files as Record<string, unknown>).own);
+    pasteImage(scene, history, { own: { ...shot, id: "own" } });
+    pasteImage(scene, history, { shot });
+    pasteImage(scene, history, { shot });
+    expect(saved(scene).files).toEqual({ own, shot });
+    history.undo(scene);
+    expect(saved(scene).files).toEqual({ own, shot });
+    history.undo(scene);
+    expect(saved(scene).files).toEqual({ own });
+    history.undo(scene);
+    expect(serializeScene(scene)).toBe(scene.source);
+    expect(scene.data.files).toEqual({ own });
+  });
+
+  it("a cancelled paste, and an undo in a drawing with no list of files, leave none behind", () => {
+    const parsed = parseScene(JSON.stringify({ type: "excalidraw", version: 2, elements: [{ id: "a", type: "rectangle", x: 0, y: 0, width: 1, height: 1 }] }));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const scene = parsed.scene, history = new DrawingHistory(stamp());
+    const tx = history.begin(scene, []);
+    tx.add("image", { fileId: "shot" });
+    tx.addFiles({ shot });
+    tx.cancel();
+    expect("files" in scene.data).toBe(false);
+    pasteImage(scene, history, { shot });
+    history.undo(scene);
+    expect("files" in scene.data).toBe(false);
+    expect(scene.files.size).toBe(0);
+  });
+});
+
+describe("stacking order (S1208 TF)", () => {
+  const list = (ids: string) => ids.split(" ").map((id) => ({ id: id.replace(/[-<].*/, ""), isDeleted: id.endsWith("-"), containerId: id.split("<")[1] ?? null })) as never as DrawingElement[];
+  const owner = (e: DrawingElement) => (e as TextElement).containerId;
+  const ids = (next: DrawingElement[] | null) => next && next.map((e) => e.id).join(" ");
+  const move = (all: string, ids_: string, to: Restack) => ids(restacked(list(all), new Set(ids_.split(" ")), to, owner));
+
+  it("moves to the ends and by one, past labels and deleted elements, or says nothing changes", () => {
+    expect(move("a b c d", "b", "front")).toBe("a c d b");
+    expect(move("a b c d", "d b", "back")).toBe("b d a c");
+    expect(move("a b c d", "b", "forward")).toBe("a c b d");
+    expect(move("a b c d", "c", "backward")).toBe("a c b d");
+    // A shape's label sits right after it: both are passed, or neither.
+    expect(move("a b t<b d", "a", "forward")).toBe("b t a d");
+    expect(move("b t<b a d", "a", "backward")).toBe("a b t d");
+    expect(move("a x- b c", "a", "forward")).toBe("x b a c");
+    // Two that are apart come together where the farther one goes.
+    expect(move("a b c d", "a c", "forward")).toBe("b d a c");
+    for (const [all, id, to] of [["a b", "b", "front"], ["a b", "b", "forward"], ["a b", "a", "back"], ["a b", "a", "backward"], ["a x-", "a", "forward"], ["a", "z", "front"]] as const) expect(move(all, id, to)).toBeNull();
+  });
+
+  it("is one step that undo and redo put back, leaving every other record alone", () => {
+    const scene = open();
+    const history = new DrawingHistory(stamp());
+    const order = () => (scene.data.elements as { id: string }[]).map((e) => e.id).join(" ");
+    const tx = history.begin(scene, ["a"]);
+    tx.reorder(restacked(scene.elements, new Set(["a"]), "front", owner)!);
+    expect(tx.commit(["a"])).toBe(true);
+    expect(order()).toBe("m b a");
+    expect(scene.elements.map((e) => [e.id, e.slot])).toEqual([["m", 0], ["b", 1], ["a", 2]]);
+    expect(history.peek(false)!.order).toBe(true);
+    history.undo(scene);
+    expect(serializeScene(scene)).toBe(source);
+    history.redo(scene);
+    expect(order()).toBe("m b a");
+    expect(findElement(scene, "a")!.raw.customKey).toEqual({ keep: true });
+    const cancelled = history.begin(scene, []);
+    cancelled.reorder(restacked(scene.elements, new Set(["a"]), "back", owner)!);
+    cancelled.cancel();
+    expect(order()).toBe("m b a");
   });
 });

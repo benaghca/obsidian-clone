@@ -1,7 +1,8 @@
 import { EditorSelection } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { canvasViewports, drawingViewports } from "./canvas/viewports";
 import { loadTab, saveTab } from "./savedLayout";
-import { behindLink, linkedWith, linkTabs, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, tabTitle, unlinkTab, viewEntry, whereFromEvent } from "./tabs";
+import { adoptLinks, behindLink, linkedWith, linkTabs, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, tabTitle, unlinkTab, viewEntry, whereFromEvent } from "./tabs";
 
 const blank = (): Tab => ({ id: 1, path: null, back: [], forward: [], mode: "live", pinned: false, backlinks: false, memory: null });
 const notes = new Set(["A.md", "Folder/B.md"]);
@@ -72,6 +73,29 @@ describe("tabs", () => {
     expect([kept.type, kept.viewFile]).toEqual(["canvas", "Here/Board.canvas"]);
   });
 
+  it("a saved tab or history step whose file is gone is dropped, and a deleted board leaves the history (S1208 TC)", () => {
+    const isFile = (p: string) => p === "Here.canvas";
+    const board = (viewFile: string): Tab => ({ ...blank(), type: "canvas", viewFile });
+    expect(loadTab(saveTab(board("Gone.canvas")), blank, isNote, isFile)).toBeNull();
+    expect(loadTab(saveTab(board("Here.canvas")), blank, isNote, isFile)).toMatchObject({ type: "canvas", viewFile: "Here.canvas" });
+    const steps = [viewEntry(board("Gone.canvas")), viewEntry(board("Here.canvas")), viewEntry({ type: "graph" })];
+    expect(loadTab({ ...saveTab(blank()), path: "A.md", back: steps }, blank, isNote, isFile)!.back).toEqual(steps.slice(1));
+    const tab: Tab = { ...blank(), path: "A.md", back: [...steps] };
+    tabForgets(tab, (p) => p === "Gone.canvas");
+    expect(tab.back).toEqual(steps.slice(1));
+  });
+
+  it("linked tabs are saved linked; a link whose other tab is gone goes, and new links get their own number (S1208 TC)", () => {
+    const [a, b, lone, c, d] = [900, 900, 901, undefined, undefined].map((link) => loadTab({ ...saveTab(blank()), path: "A.md", link }, blank, isNote)!);
+    const all = [a, b, lone, c, d];
+    adoptLinks(all);
+    expect(linkedWith(a, all)).toEqual([b]);
+    expect(lone.link).toBeUndefined();
+    linkTabs(c, d, all);
+    expect(linkedWith(c, all)).toEqual([d]);
+    expect(saveTab(a).link).toBe(900);
+  });
+
   it("modifier clicks open in a new tab or to the right", () => {
     expect(whereFromEvent({ ctrlKey: false, metaKey: false, altKey: false })).toBe(false);
     expect(whereFromEvent({ ctrlKey: true, metaKey: false, altKey: false })).toBe("tab");
@@ -130,5 +154,22 @@ describe("tabs", () => {
     unlinkTab(c, all);
     unlinkTab(a, all);
     expect(all.map((t) => t.link)).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
+describe("a canvas's or drawing's place in the saved layout (S1208 TF)", () => {
+  it("goes with the tab, for the file it was seen in", () => {
+    const tab: Tab = { ...blank(), type: "canvas", viewFile: "Board.canvas" };
+    canvasViewports.set(tab, { path: "Board.canvas", cx: 10, cy: -4.5, scale: 0.5 });
+    const saved = JSON.parse(JSON.stringify(saveTab(tab)));
+    expect(saved.camera).toEqual([10, -4.5, 0.5]);
+    expect(canvasViewports.get(loadTab(saved, blank, isNote)!)).toEqual({ path: "Board.canvas", cx: 10, cy: -4.5, scale: 0.5 });
+    canvasViewports.set(tab, { path: "Other.canvas", cx: 1, cy: 1, scale: 1 });
+    expect(saveTab(tab)).not.toHaveProperty("camera");
+  });
+  it("is left out when it can't be used", () => {
+    for (const camera of [[1, 2], [1, 2, 0], [1, null, 1], "x", undefined]) {
+      expect(drawingViewports.get(loadTab({ path: null, type: "drawing", file: "D.excalidraw", mode: "live", pinned: false, back: [], forward: [], camera } as never, blank, isNote)!)).toBeUndefined();
+    }
   });
 });

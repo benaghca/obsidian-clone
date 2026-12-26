@@ -96,6 +96,20 @@ test("plain paragraph text gets an inline cursor target without covering the lin
   }
 });
 
+// S1208 TC review r1: the span ended where the table under it starts, so CodeMirror built the table again when its
+// viewport moved: twice for each step of Find.
+test("the text span stops short of the line break before a block", () => {
+  const text = "Top\n\n| a |\n| - |\n";
+  const table = text.indexOf("|");
+  const { view, lp } = editor(text, 0);
+  Object.defineProperty(view, "visibleRanges", { value: [{ from: 0, to: table }] });
+  const ends: number[] = [];
+  lp.build().between(0, text.length, (_from, to, d) => {
+    if (d.spec.class === "cm-reading-text") ends.push(to);
+  });
+  expect(ends).toEqual([table - 1]);
+});
+
 test("an audio or video embed is a player, a PDF is the document, and a script stays a link", () => {
   const text = "![[clip.mp3]]\n\n![[movie.mp4]]\n\n![alt](clip.mp3)\n\n![[Note]]\n\n![[run.sh]]\n\n![[a.pdf]]\n\n![x](a.pdf)\n";
   const { lp, view } = editor(text, 0);
@@ -178,7 +192,7 @@ test("the PDF embeds a paste writes are the ones Live Preview draws as PDFs, by 
     if (d.spec.widget instanceof PdfWidget) drawn.push(view.state.sliceDoc(from, to));
   });
   const held = waitingOf(view.state).map((w) => view.state.sliceDoc(w.from, w.to));
-  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))"]);
+  expect(held).toEqual(["![[Doc.pdf]]", "![[Broken.pdf|300]]", "![[Doc.pdf#page=2]]", "![scan](Broken.pdf 'Scan')", '![t](T.pdf "T")', "![p](T.pdf (Paren))", "![x](<c d.pdf>)"]);
   expect(drawn).toEqual(held);
 });
 

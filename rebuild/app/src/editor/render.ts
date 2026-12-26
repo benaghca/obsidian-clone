@@ -229,6 +229,8 @@ export interface Painted {
 
 /** For each widget painted from text, the painting and its offset there. */
 const paintedAt = new WeakMap<HTMLElement, { p: Painted; at: number }>();
+/** For each run of text a painting wrote, the painting and where the text is in it: a run is its source, letter for letter. */
+const textAt = new WeakMap<Text, { p: Painted; at: number }>();
 
 /**
  * Where the `length` characters of source that a widget's `dom` was drawn from are in `view`'s
@@ -238,11 +240,23 @@ const paintedAt = new WeakMap<HTMLElement, { p: Painted; at: number }>();
  */
 export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): { from: number; to: number; painted: boolean } | null {
   if (!dom.isConnected || !view.contentDOM.contains(dom)) return null;
-  let from = 0, to = length, el = dom;
+  return toNote(dom, 0, length, (el) => view.posAtDOM(el));
+}
+
+/** Where a run of painted text is in `view`'s note, as `sourceSpan`. `start` gives a widget's place in the note. */
+export function textSpan(node: Text, start: (dom: HTMLElement) => number): { from: number; to: number } | null {
+  const run = textAt.get(node);
+  const from = run?.p.home?.at(run.at);
+  // A run is within one line, so it is as long in the text around it.
+  return from == null ? null : toNote(run!.p.home!.dom, from, from + node.length, start);
+}
+
+/** `from`–`to` in the text of the widget `el`, through each painter it sits in, in the note. */
+function toNote(el: HTMLElement, from: number, to: number, start: (dom: HTMLElement) => number) {
   for (let depth = 0; depth < 16; depth++) {
     const painted = paintedAt.get(el);
     if (!painted) {
-      const base = view.posAtDOM(el);
+      const base = start(el);
       return { from: base + from, to: base + to, painted: depth > 0 };
     }
     const home = painted.p.home;
@@ -308,7 +322,9 @@ export function paintRange(p: Painted, parent: HTMLElement, from: number, to: nu
       const open = stack[stack.length - 1];
       const end = Math.min(open.to, upto);
       if (end > pos) {
-        open.el.append(p.state.sliceDoc(pos, end));
+        const run = document.createTextNode(p.state.sliceDoc(pos, end));
+        textAt.set(run, { p, at: pos });
+        open.el.append(run);
         pos = end;
       }
       if (stack.length > 1 && open.to <= upto) stack.pop();

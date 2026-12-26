@@ -14,23 +14,41 @@ export interface StoredHandoff {
   props?: { vault: string; path: string; edit: unknown }[];
 }
 
-export function storage(): Storage | null {
-  try {
-    if (typeof localStorage === "undefined") return null;
-    return localStorage;
-  } catch {
-    return null;
+let had = false;
+/**
+ * The page's storage, or null. `got.lost` goes true when this page had storage before and this very
+ * access was refused it: the getter threw, or gave nothing. It may hold records that can't be seen
+ * (S1208 RY review r35). The getter is asked once: it may answer otherwise the next time (review
+ * r36, r37). A page that never had storage has lost none.
+ */
+export function storage(got?: { lost: boolean }): Storage | null {
+  let disk: Storage | null | undefined;
+  try { disk = globalThis.localStorage; } catch { /* refused */ }
+  if (disk) {
+    had = true;
+    return disk;
   }
+  if (got && had) got.lost = true;
+  return null;
 }
 
-export function storedKeys(disk: Storage): string[] {
+/** As a page that never had storage: each test is a page of its own. */
+export function forgetStorageForTests(): void {
+  had = false;
+}
+
+/** The handoff's keys. `listed.all` goes false when the list stopped part way (S1208 RY review r33). */
+export function storedKeys(disk: Storage, listed?: { all: boolean }): string[] {
   const out: string[] = [];
   try {
     for (let i = 0; i < disk.length; i++) {
       const key = disk.key(i);
       if (key && key.startsWith(HANDOFF_PREFIX)) out.push(key);
     }
-  } catch { /* a storage that cannot be listed keeps the keys we already know */ }
+  } catch {
+    // A storage that cannot be listed keeps the keys we already know.
+    if (listed) listed.all = false;
+  }
   return out;
 }
 
@@ -86,7 +104,9 @@ export function dropKey(key: string): boolean {
 export function stripLegacy(key: string, edit: (body: StoredHandoff) => StoredHandoff): boolean {
   const disk = storage();
   if (!disk) return false;
-  const raw = disk.getItem(key);
+  // A read that throws is not a key holding nothing (S1208 RY review r33).
+  let raw: string | null;
+  try { raw = disk.getItem(key); } catch { return false; }
   if (raw == null) return true;
   let saved: StoredHandoff;
   try { saved = JSON.parse(raw) as StoredHandoff; } catch { return false; }

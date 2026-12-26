@@ -21,8 +21,8 @@ import { formatLink, type LinkStyle, newNoteTarget, resolveLink } from "./links/
 import { listeners } from "./listeners";
 import { createNote, fileSettings, keepConflictCopy } from "./fileOps";
 import { NoteEditors } from "./noteEditors";
-import { loadTab, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
-import { type CaretPlace, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
+import { loadTab, savedTarget, type SavedTab, type SavedWorkspace, saveTab } from "./savedLayout";
+import { adoptLinks, type CaretPlace, dropStep, entryFile, entryFollowsMove, type Group, linkTabs, type OpenWhere, parseViewEntry, pushBack, stepHistory, type Tab, tabFollowsMove, tabForgets, unlinkTab, type ViewType } from "./tabs";
 import { Vault } from "./vault";
 
 /**
@@ -35,6 +35,9 @@ import { Vault } from "./vault";
  * - "mode": a tab switched between editing and reading.
  */
 export type Change = "files" | "tabs" | "layout" | "pane" | "show" | "doc" | "links" | "mode";
+
+/** The file a history step's view shows (a recording or PDF may be stored as its bare path); null for a note or a graph. */
+const fileViewOf = (step: string) => (parseViewEntry(step) || mediaKind(step) ? entryFile(step) : null);
 
 interface ClosedTab {
   saved: SavedTab;
@@ -421,7 +424,8 @@ export class Workspace {
   }
 
   canUndoClose() {
-    return this.closed.some((c) => c.saved.type || (c.saved.path && this.vault.hasNote(c.saved.path)));
+    const known = this.known();
+    return this.closed.some((c) => savedTarget(c.saved, ...known));
   }
 
   /** Obsidian's "Undo close tab": reopen the last closed tab where it was (or in the active pane). */
@@ -793,11 +797,20 @@ export class Workspace {
     return { anchor: main.anchor, head: main.head, top: this.editors.scrollTop(group) };
   }
 
-  /** Back (-1) and forward (1) walk the active pane's own history. */
-  async travel(dir: 1 | -1) {
-    const group = this.activeGroup;
+  /** Back (-1) and forward (1) walk the active pane's own history: `group`'s, also when another gets the focus on the way. */
+  async travel(dir: 1 | -1, group = this.activeGroup): Promise<void> {
     const tab = group.active;
-    const entry = (dir < 0 ? tab.back : tab.forward).at(-1);
+    const steps = () => (dir < 0 ? tab.back : tab.forward);
+    // A board, base or picture taken away outside Grove is passed over: its view would come up empty under its name.
+    // One still on screen is left alone.
+    const gone = (step: string) => {
+      const file = fileViewOf(step);
+      return !!file && !this.vault.hasFile(file);
+    };
+    const had = steps().length;
+    while (steps().length && gone(steps().at(-1)!)) dropStep(tab, dir);
+    if (steps().length !== had) this.emit("tabs");
+    const entry = steps().at(-1);
     if (!entry) return;
     const previous = this.opens.get(group);
     const mine = Symbol();
@@ -813,6 +826,11 @@ export class Workspace {
       if (!kindReady(parsed.type)) {
         await preloadKinds([parsed.type]);
         if (stale()) return;
+        // Taken away while the view's code loaded.
+        if (gone(entry)) {
+          this.restoreOpen(group, mine, previous);
+          return this.travel(dir, group);
+        }
       }
     } else {
       // A note already in memory, with its base chunks warm, steps back in
@@ -844,7 +862,7 @@ export class Workspace {
     tab.path = parsed ? null : step.entry;
     if (group.active === tab) this.editors.present(group);
     this.settle();
-    if (group !== this.activeGroup || !tab.path) return;
+    if (!tab.path) return;
     const view = this.editors.viewOf(group);
     const place = step.place;
     if (place) {
@@ -854,7 +872,8 @@ export class Workspace {
         scrollIntoView: place.top === undefined,
       });
     }
-    view.focus();
+    // Not when another pane got the focus on the way.
+    if (group === this.activeGroup) view.focus();
     if (place?.top !== undefined) this.editors.scrollTo(group, place.top);
   }
 
@@ -902,9 +921,13 @@ export class Workspace {
     return saveTab(tab);
   }
 
+  /** What a saved tab's note and file are looked up with. */
+  private known() {
+    return [(path: unknown): path is string => typeof path === "string" && this.vault.hasNote(path), (path: string) => this.vault.hasFile(path)] as const;
+  }
+
   private loadTab(saved: SavedTab): Tab | null {
-    const isNote = (p: unknown): p is string => typeof p === "string" && this.vault.hasNote(p);
-    return loadTab(saved, () => this.blankTab(), isNote);
+    return loadTab(saved, () => this.blankTab(), ...this.known());
   }
 
   /** The split tree, sizes, each group's tabs and active tab, and the active pane. */
@@ -926,6 +949,7 @@ export class Workspace {
     keepRecent();
     const layout = Layout.fromJSON<Tab, SavedTab>(root, (s) => this.loadTab(s), active);
     if (!layout || !layout.tabs().some((t) => t.path || t.type)) return false;
+    adoptLinks(layout.tabs());
     await Promise.all(layout.groups().map((g) => (g.active.path ? this.editors.load(g.active.path) : null)));
     const types = layout.groups().map((g) => g.active.type);
     const notes: string[] = [];
@@ -960,8 +984,11 @@ export class Workspace {
   /** A file or folder moved (see fileOps.ts): tabs, their history, closed tabs and recents follow. */
   async followMove(swap: (path: string) => string, epoch?: number) {
     for (const tab of this.layout.tabs()) tabFollowsMove(tab, swap);
-    for (const c of this.closed) {
-      if (c.saved.path) c.saved.path = swap(c.saved.path);
+    for (const { saved } of this.closed) {
+      if (saved.path) saved.path = swap(saved.path);
+      if (saved.file) saved.file = swap(saved.file);
+      saved.back = saved.back.map((e) => entryFollowsMove(e, swap));
+      saved.forward = saved.forward.map((e) => entryFollowsMove(e, swap));
     }
     this.recent = this.recent.map(swap);
     this.moves.emit(swap);
@@ -975,7 +1002,12 @@ export class Workspace {
   /** Files were deleted: tabs showing them go empty, and they leave every history. */
   async forget(under: (path: string) => boolean, epoch?: number) {
     this.recent = this.recent.filter((p) => !under(p));
-    this.closed = this.closed.filter((c) => !c.saved.path || !under(c.saved.path));
+    const gone = (file?: string | null) => !!file && under(file);
+    this.closed = this.closed.filter(({ saved }) => !gone(saved.path) && !gone(saved.file));
+    for (const { saved } of this.closed) {
+      saved.back = saved.back.filter((e) => !gone(entryFile(e)));
+      saved.forward = saved.forward.filter((e) => !gone(entryFile(e)));
+    }
     for (const tab of this.layout.tabs()) tabForgets(tab, under);
     this.forgets.emit(under);
     if (!this.vault.dropPaths?.(under, epoch)) await this.vault.refreshFiles();
