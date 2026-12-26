@@ -139,13 +139,32 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
   const unpadded = 'Above\n\n|name|qty|\n|---|---|\n|milk|100|\n\nBelow\n';
   const padded = 'Above\n\n| name | qty |\n| ---- | --- |\n| milk | 100 |\n\nBelow\n';
   const shortRow = 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two |\n| x | y | z |\n\nBelow\n';
-  for (const kind of ['files', 'image', 'empty', 'async', 'tab', 'short']) {
-    const delayed = ['async', 'tab', 'short'].includes(kind);
-    const initial = kind === 'tab' ? unpadded : kind === 'short' ? shortRow : TABLE;
-    const beforePaste = kind === 'tab' ? padded : kind === 'short' ? shortRow.replace('two |', 'two | q |') : TABLE;
+  // Review int3. A short row under the selection, Tab adding a row, typing in that short row then Tab,
+  // and a collapsed caret in a table with no outer pipes.
+  const eggs = 'Above\n\n|name|qty|\n|---|---|\n|milk|100|\n|eggs|\n\nBelow\n';
+  const eggsPadded = 'Above\n\n| name | qty |\n| ---- | --- |\n| milk | 100 |\n| eggs |     |\n\nBelow\n';
+  const rowPadded = 'Above\n\n| name | qty |\n| ---- | --- |\n| milk | 100 |\n|      |     |\n\nBelow\n';
+  const bare = 'Above\n\nname|qty\n---|---\nmilk|100\n\nBelow\n';
+  const typedRow = 'Above\n\n| a | b | c |\n| --- | --- | --- |\n| one | two |\n\nBelow\n';
+  const typedPadded = 'Above\n\n| a   | b   | c   |\n| --- | --- | --- |\n| one | two | q   |\n|     |     |     |\n\nBelow\n';
+  for (const kind of ['files', 'image', 'empty', 'async', 'tab', 'short', 'eggs', 'row', 'typed', 'caret']) {
+    const delayed = ['async', 'tab', 'short', 'eggs', 'row', 'typed', 'caret'].includes(kind);
+    const initial = kind === 'tab' || kind === 'row' ? unpadded : kind === 'eggs' ? eggs : kind === 'short' ? shortRow : kind === 'typed' ? typedRow : kind === 'caret' ? bare : TABLE;
+    const beforePaste = kind === 'tab' || kind === 'caret' ? padded : kind === 'eggs' ? eggsPadded : kind === 'row' ? rowPadded : kind === 'short' ? shortRow.replace('two |', 'two | q |') : kind === 'typed' ? typedPadded : TABLE;
     await open(`TH/Attachment ${kind}.md`, initial, 400);
-    if (kind === 'short') await click(await lastBodyCell(), 'right');
-    else {
+    if (kind === 'short' || kind === 'typed') await click(await lastBodyCell(), 'right');
+    else if (kind === 'row') {
+      await double(await point('td', '100'));
+      await click(await point('td', '100'), 'right');
+    } else if (kind === 'caret') {
+      await click(await point('td', 'milk'));
+      await press('Home');
+      const atMilk = await run(() => {
+        const sel = getSelection(), r = sel?.rangeCount ? sel.getRangeAt(0).getBoundingClientRect() : null;
+        return r && r.width >= 0 ? { x: r.left + 1, y: r.top + Math.max(r.height, 2) / 2 } : null;
+      });
+      await click(atMilk, 'right');
+    } else {
       await double(await point('td', 'milk'));
       await click(await point('td', 'milk'), 'right');
     }
@@ -180,7 +199,12 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     }, delayed ? 'async' : kind);
     await choose('Paste');
     if (delayed) {
-      if (kind === 'tab') await press('Tab');
+      if (kind === 'caret') {
+        const placed = await editor();
+        check(placed.from === placed.to && placed.from === placed.doc.indexOf('milk'), `the caret is the first character of milk (${placed.from})`);
+      }
+      if (kind === 'tab' || kind === 'eggs' || kind === 'row' || kind === 'caret') await press('Tab');
+      else if (kind === 'typed') { await typeKeys('q'); await press('Tab'); }
       else if (kind === 'short') await typeKeys('q');
       else await click(await point('td', '9'));
       await sleep(100);
@@ -192,11 +216,24 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     const pasted = await editor();
     const names = [...pasted.doc.matchAll(/!\[\[([^\]]+)\]\]/g)].map(m => m[1]);
     const embeds = kind === 'files' ? '![[First.png]]<br>![[Second.png]]' : `![[${names[0]}]]`;
-    const expected = kind === 'short' ? beforePaste.replace(' q |', ` ${embeds}q |`) : beforePaste.replace('milk', embeds);
+    const expected = kind === 'short' ? beforePaste.replace(' q |', ` ${embeds}q |`)
+      : kind === 'typed' ? beforePaste.replace('| q   |', `| ${embeds}q   |`)
+      : kind === 'caret' ? beforePaste.replace('| milk |', `| ${embeds}milk |`)
+      : kind === 'row' ? beforePaste.replace('100', embeds)
+      : beforePaste.replace('milk', embeds);
     check(pasted.doc === expected && (kind === 'files' || /^Pasted image \d{14}(?: \d+)?\.png$/.test(names[0])),
       `menu ${kind} paste lands in the original cell (${JSON.stringify(pasted.doc)})`);
-    if (kind === 'tab') check(pasted.cell === '100', 'the delayed image leaves the Tab destination focused');
+    if (kind === 'tab' || kind === 'eggs' || kind === 'caret') check(pasted.cell === '100', 'the delayed image leaves the Tab destination focused');
     if (kind === 'async') check(pasted.cell === '9', 'the delayed image leaves the new cell focused');
+    if (kind === 'row' || kind === 'typed') {
+      const dest = await run(() => {
+        const el = document.activeElement?.closest('td');
+        const row = el?.parentElement;
+        const rows = row ? [...row.parentElement.children] : [];
+        return { text: (el?.querySelector('.cm-table-cell')?.textContent ?? '').replace(/\s/g, ''), last: !!row && row === rows.at(-1), col: el?.cellIndex ?? -1 };
+      });
+      check(dest.last && dest.col === 0 && dest.text === '', `the delayed image leaves the new row focused (${JSON.stringify(dest)})`);
+    }
     const bytes = await run(async names => {
       const { api } = await import('/src/api.ts');
       const files = await api.listFiles();

@@ -302,6 +302,44 @@ describe("padChanges (S1208 SS: a cell left by Escape or a click re-pads the sou
     expect(padChanges(0, "| a |\n| --- |", "| a |\n| --- |\n| b |")).toBeNull();
     expect(padChanges(0, padded, padded)).toEqual([]);
   });
+
+  // Review int3: a short row filled in, or a row Tab appends, must not rewrite the cells already there.
+  const applied = (before: string, after: string, at = 0) => {
+    const changes = padChanges(at, before, after);
+    expect(changes).not.toBeNull();
+    const doc = EditorState.create({ doc: "x".repeat(at) + before }).update({ changes: changes! }).state.doc.toString();
+    expect(doc).toBe("x".repeat(at) + after);
+    return changes!;
+  };
+  it("fills empty cells on a short row without touching the cells already written", () => {
+    const before = "|name|qty|\n|---|---|\n|milk|100|\n|eggs|";
+    const after = formatTable(parseTable(before));
+    expect(after).toBe("| name | qty |\n| ---- | --- |\n| milk | 100 |\n| eggs |     |");
+    const milk = before.indexOf("milk"), eggs = before.indexOf("eggs");
+    for (const c of applied(before, after, 10)) {
+      expect(c.to <= 10 + milk || c.from >= 10 + milk + 4).toBe(true);
+      expect(c.to <= 10 + eggs || c.from >= 10 + eggs + 4).toBe(true);
+    }
+    const bare = "name|qty\n---|---\nmilk|100";
+    expect(formatTable(parseTable(bare))).toBe("| name | qty |\n| ---- | --- |\n| milk | 100 |");
+    applied(bare, formatTable(parseTable(bare)));
+  });
+
+  it("appends an empty row, and pads a typed short row, without moving the cells", () => {
+    const before = "|name|qty|\n|---|---|\n|milk|100|";
+    const parsed = parseTable(before);
+    const after = formatTable({ ...parsed, rows: [...parsed.rows, parsed.cols.map(() => "")] });
+    expect(after).toBe("| name | qty |\n| ---- | --- |\n| milk | 100 |\n|      |     |");
+    const hundred = before.indexOf("100");
+    for (const c of applied(before, after)) expect(c.to <= hundred || c.from >= hundred + 3).toBe(true);
+
+    const typed = "| a | b | c |\n| --- | --- | --- |\n| one | two | q |";
+    const rows = parseTable(typed);
+    const withRow = formatTable({ ...rows, rows: [...rows.rows, rows.cols.map(() => "")] });
+    expect(withRow).toBe("| a   | b   | c   |\n| --- | --- | --- |\n| one | two | q   |\n|     |     |     |");
+    const qAt = typed.indexOf("q");
+    for (const c of applied(typed, withRow)) expect(c.to <= qAt || c.from >= qAt + 1).toBe(true);
+  });
 });
 
 // S1208 SY: typing a table by hand from the note. The key that makes the delimiter row valid drew the table and

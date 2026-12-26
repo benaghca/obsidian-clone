@@ -982,11 +982,17 @@ export function formatTable({ rows, cols }: Table): string {
  * cell (an unescaped one splits the row there, code span or not, as in GFM). Every cell must read the same in
  * both, except the delimiter row's dashes, which may grow or shrink with the same alignment. Only the gaps
  * between cells (spaces and pipes) and those dashes change, so text typed in a cell is never replaced and the
- * undo history of that typing keeps its place. Null when the two do not line up that way.
+ * undo history of that typing keeps its place.
+ * A short row may gain empty cells at its end, and `after` may add empty rows after the last line (Tab past the
+ * last cell). Those are padding too: the cells already there keep their places, so a held paste does not collapse
+ * to the table start (review int3). Null when the two do not line up that way.
  */
 export function padChanges(from: number, before: string, after: string): { from: number; to: number; insert: string }[] | null {
   const a = before.split("\n"), b = after.split("\n");
-  if (a.length !== b.length) return null;
+  if (b.length < a.length) return null;
+  const extra = b.slice(a.length);
+  // An appended row is pipes and spaces (or a delimiter's dashes), never new cell text.
+  if (extra.some((line) => !/^[ \t|:-]*\|[ \t|:-]*$/.test(line))) return null;
   const changes: { from: number; to: number; insert: string }[] = [];
   // The smallest change turning x into y, at `at` (their common start and end are kept).
   const diff = (at: number, x: string, y: string) => {
@@ -999,20 +1005,34 @@ export function padChanges(from: number, before: string, after: string): { from:
   };
   const GAP = /^[ \t]*\|?[ \t]*$/;
   const DASHES = /^:?-+:?$/;
+  const PAD = /^[ \t|:-]*$/;
   let pos = from;
   for (let i = 0; i < a.length; i++) {
     const x = a[i], y = b[i];
     const xs = splitRow(x), ys = splitRow(y);
-    if (xs.length !== ys.length || !xs.length) return null;
+    if (!xs.length || ys.length < xs.length) return null;
+    for (let k = xs.length; k < ys.length; k++) {
+      const added = y.slice(ys[k].from, ys[k].to);
+      if (i === 1 ? !DASHES.test(added) : added !== "") return null;
+    }
     let xAt = 0, yAt = 0;
-    for (let k = 0; k <= xs.length; k++) {
-      const xEnd = k < xs.length ? xs[k].from : x.length, yEnd = k < ys.length ? ys[k].from : y.length;
+    const shared = xs.length;
+    for (let k = 0; k <= shared; k++) {
+      const filling = k === shared && ys.length > shared;
+      const xEnd = k < shared ? xs[k].from : x.length;
+      const yEnd = filling || k === shared ? y.length : ys[k].from;
       const gx = x.slice(xAt, xEnd), gy = y.slice(yAt, yEnd);
+      // The cells a short row lacked are empty, so the rest of the line is still only padding.
+      if (filling) {
+        if (!PAD.test(gx) || !PAD.test(gy)) return null;
+        diff(pos + xAt, gx, gy);
+        break;
+      }
       // Between two cells, exactly the one pipe on each side; the row's outer pipes may be added.
-      const inside = k > 0 && k < xs.length;
+      const inside = k > 0 && k < shared;
       if (!GAP.test(gx) || !GAP.test(gy) || (inside && !(gx.includes("|") && gy.includes("|"))) || (!inside && gx.includes("|") && !gy.includes("|"))) return null;
       diff(pos + xAt, gx, gy);
-      if (k === xs.length) break;
+      if (k === shared) break;
       const cx = x.slice(xs[k].from, xs[k].to), cy = y.slice(ys[k].from, ys[k].to);
       if (cx !== cy) {
         const same = (s: string, t: string) => s.startsWith(":") === t.startsWith(":") && s.endsWith(":") === t.endsWith(":");
@@ -1024,6 +1044,7 @@ export function padChanges(from: number, before: string, after: string): { from:
     }
     pos += x.length + 1;
   }
+  if (extra.length) changes.push({ from: from + before.length, to: from + before.length, insert: "\n" + extra.join("\n") });
   return changes;
 }
 

@@ -311,3 +311,13 @@ Table navigation uses `padChanges` when the old and formatted cells line up. A p
 The TH browser script now delays image delivery through Tab in an unpadded table and through typing in a short row. It checks exact Markdown, the Tab destination's focus, saved bytes and one undo that preserves formatting or typing.
 
 `git diff --check` passed. The sandbox made /run/user/1000/heavy-build.lock read-only, so gheavy stopped before TypeScript started. No builds or tests ran.
+
+## int3 fix
+
+Tab keeps a pending attachment on its text when formatting fills a short row or appends a row. `padChanges` writes those as padding: empty cells on the end of a short row, and an empty row after the last line. The cells already there keep their places, so the embed stays on the held text. Typing in a short row's missing cell and then pressing Tab still resolves that column.
+
+A collapsed caret at the first character of a cell keeps that offset when padding inserts `| ` in front of the text. A table without outer pipes becomes `| ![[image.png]]milk | 100 |`. A space or letter typed at the caret still stays after the embed, and a closing pad or a new row still stays after the caret.
+
+The TH browser script covers a short `|eggs|` row under the selection, Tab adding a row from `100`, typing `q` in a final short row then Tab, and a collapsed caret before `milk` in a table with no outer pipes. Each checks the exact Markdown, where Tab left the focus, and one undo that keeps the intervening edits.
+
+`git diff --check` passed. Through gheavy, `vitest run src/editor/tables.test.ts src/editor/heldRange.test.ts` passed 30 of 30. The browser script was not run.

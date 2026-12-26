@@ -28,7 +28,19 @@ export const heldRanges = EditorView.updateListener.of((u: ViewUpdate) => {
     // nothing is left to replace: mapping would put its end after the new text.
     let edited = false;
     u.changes.iterChanges((from, to) => { if (from < range.to && to > range.from) edited = true; }, true);
-    const from = u.changes.mapPos(range.from, edited || range.from === range.to ? -1 : 1);
+    // A collapsed caret stays before what is typed at it. Tab's padding is not typing: a row
+    // without an opening pipe gains "| " in front of the cell's text, and staying before that
+    // pipe would put the paste outside the cell. Keep the caret's offset in the cell (review int3).
+    let assoc = edited || range.from === range.to ? -1 : 1;
+    if (!edited && range.from === range.to && u.transactions?.some((tr) => tr.isUserEvent("input.table"))) {
+      const next = u.startState.doc.sliceString(range.from, range.from + 1);
+      if (next !== "" && !/[\s|]/.test(next)) {
+        u.changes.iterChanges((from, to, _fromB, _toB, inserted) => {
+          if (from === range.from && to === range.from && /^[ \t|:-]*$/.test(inserted.toString())) assoc = 1;
+        }, true);
+      }
+    }
+    const from = u.changes.mapPos(range.from, assoc);
     range.to = edited ? from : Math.max(from, u.changes.mapPos(range.to, -1));
     range.from = from;
     range.doc = u.state.doc;
