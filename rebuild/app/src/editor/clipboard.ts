@@ -60,21 +60,28 @@ export interface ClipboardSnapshot {
   copied?: Promise<Incoming>;
 }
 
-/** When the last key was pressed, in milliseconds since 1970. In a paste event that is the key it came from. */
-let keyAt = 0;
-// Not in a unit test, where there is no window or a stand-in for one.
-globalThis.window?.addEventListener?.("keydown", (event) => { if (event.isTrusted) keyAt = performance.timeOrigin + event.timeStamp; }, { capture: true, passive: true });
+// GTK supplies an exact, single-use action before forwarding the paste key.
+let pendingPaste = 0, pasteAction = 0;
+globalThis.window?.addEventListener?.("grove-paste", (event) => { pendingPaste = (event as CustomEvent<number>).detail; });
+globalThis.window?.addEventListener?.("keydown", (event) => {
+  if (!event.isTrusted) return;
+  const paste = !event.altKey && !event.metaKey && (
+    event.key === "Paste" || event.shiftKey && !event.ctrlKey && event.key === "Insert" ||
+    event.ctrlKey && !event.shiftKey && (event.code === "KeyV" || event.key.toLowerCase() === "v")
+  );
+  pasteAction = paste ? pendingPaste : 0;
+  pendingPaste = 0;
+}, true);
 
-/**
- * The files of the paste event being handled, read one at a time as each is wanted. None when they can't be had. The
- * backend gives a paste those that were copied when its own key was pressed, so the key is noted before anything waits.
- */
-const copiedFiles = (at = keyAt): Promise<Incoming> =>
-  // Loaded here for the same reason as `api` below.
-  import("./outsideFiles").then((m) => m.copiedFiles(at)).catch((err) => {
+function copiedFiles(): Promise<Incoming> {
+  const at = pasteAction;
+  pasteAction = 0;
+  // Zero is never issued by GTK. The backend rejects it without touching another action.
+  return import("./outsideFiles").then((m) => m.copiedFiles(at)).catch((err) => {
     console.warn("Grove could not read the copied files", err);
     return [];
   });
+}
 
 /** A menu can't paste copied files: only a paste key lets the backend hand them over (outside.rs). Says how to. */
 const tellFilesKey = () => notice([`Copied files are pasted with ${isMac ? "Cmd" : "Ctrl"} + V.`]);

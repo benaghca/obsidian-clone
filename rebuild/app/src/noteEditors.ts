@@ -82,12 +82,14 @@ interface SaveSlot {
 
 /** A note's text as one of Grove's windows has it, and the one it was made from. */
 export interface NoteVersion {
+  id: string;
+  at: number;
   path: string;
   base: string;
   text: string;
 }
 /** How long a version from another window may take to arrive, once the disk has it. */
-const TOLD_MS = 150;
+const TOLD_MS = 1000;
 /** How long another window has to save what it told of. After that this one, which shows it, saves it too. */
 const TAKE_OVER_MS = 5_000;
 
@@ -161,6 +163,11 @@ export class NoteEditors {
    * window's save was first (S1208 TJ review r1).
    */
   private told = new Map<string, string[]>();
+  // Keep the latest local branch even after a fast save. A concurrent blur can still be in transit.
+  private sent = new Map<string, NoteVersion>();
+  private seen = new Set<string>();
+  // absorb() serializes reads per path, so only one can be waiting for its message.
+  private awaitingVersion = new Map<string, () => void>();
   /** Tell the other windows of a version; false when there are none. */
   tell: ((version: NoteVersion) => boolean) | null = null;
   /** One merge of an outside version at a time per note, so two cannot both keep a copy of it. */
@@ -567,7 +574,10 @@ export class NoteEditors {
 
   private share(path: string) {
     const base = this.origin(path), text = this.doc(path)?.toString();
-    if (!this.tell || base === undefined || text === undefined || text === base || !this.tell({ path, base, text })) return;
+    if (!this.tell || base === undefined || text === undefined || text === base) return;
+    const version = { path, base, text, id: crypto.randomUUID(), at: performance.timeOrigin + performance.now() };
+    if (!this.tell(version)) return;
+    this.sent.set(path, version);
     this.told.set(path, [...(this.told.get(path) ?? []), text]);
   }
 
@@ -576,18 +586,30 @@ export class NoteEditors {
     for (const path of this.pending(() => true)) this.share(path);
   }
 
-  /**
-   * What another window has typed in a note open here too. It is that window's to save; what is typed here from now on
-   * is on top of it. One made from another text than this window's is left alone: it comes by way of the disk.
-   */
-  hear({ path, base, text }: NoteVersion) {
+  /** Concurrent blurs have the same parent. Order their insertions identically at both ends. */
+  hear({ path, base, text, id, at }: NoteVersion) {
     const doc = this.doc(path);
-    if (!doc || !pageOwnsDisk() || editsFrozen() || this.origin(path) !== base) return;
+    if (!doc || !pageOwnsDisk() || editsFrozen() || this.seen.has(id)) return;
+    const origin = this.origin(path), sent = this.sent.get(path);
+    const concurrent = sent?.base === base && sent.text === origin ? sent : undefined;
+    if (origin !== base && !concurrent) return;
     const local = doc.toString();
-    const changes = local === base ? ChangeSet.of(minimalChanges(base, text, () => this.places(path)), base.length) : mergeTyped(base, local, text);
+    const before = !concurrent || at < concurrent.at || at === concurrent.at && id < concurrent.id;
+    const changes = local === base ? ChangeSet.of(minimalChanges(base, text, () => this.places(path)), base.length)
+      : mergeTyped(base, local, text, before);
     if (!changes) return;
-    this.told.set(path, [...(this.told.get(path) ?? []), text]);
+    this.seen.add(id);
+    if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value!);
+    this.sent.delete(path);
+    const versions = [...(this.told.get(path) ?? []), text];
+    if (concurrent) {
+      // Record the common result as the next parent so neither save rebroadcasts the other insertion.
+      versions.push(changes.apply(doc).toString());
+      this.noteEdited(path);
+    }
+    this.told.set(path, versions);
     if (!changes.empty) this.applyOutside(path, changes);
+    this.awaitingVersion.get(path)?.();
     // That window may be gone by then, or have dropped it: nothing on screen here stays unsaved without a word.
     window.setTimeout(() => {
       if (this.told.get(path)?.includes(text) && !this.unsaved(path)) this.scheduleSave(path);
@@ -834,7 +856,15 @@ export class NoteEditors {
     const ours = () => !!this.told.get(path)?.includes(text);
     const conflicts = () => !ours() && merge3(base, this.doc(path)!.toString(), text).conflicts > 0;
     // It may be another window's of Grove, with word of it still on its way.
-    if (this.tell && conflicts()) await new Promise((resolve) => setTimeout(resolve, TOLD_MS));
+    if (this.tell && conflicts()) await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.awaitingVersion.delete(path);
+        resolve();
+      };
+      const timer = setTimeout(done, TOLD_MS);
+      this.awaitingVersion.set(path, done);
+    });
     if (ours()) return this.nowOnDisk(path, text);
     if (!this.doc(path) || this.disk.get(path) !== undefined && this.disk.get(path) !== base) return;
     if (conflicts()) {
@@ -924,6 +954,7 @@ export class NoteEditors {
     this.rekey(this.states, under, swap);
     this.rekey(this.scrollTops, under, swap);
     this.rekey(this.disk, under, swap);
+    this.rekey(this.sent, under, swap);
     this.rekey(this.told, under, swap);
     this.rekey(this.owners, under, swap);
     this.rekey(this.saveTimers, under, swap);
@@ -956,6 +987,7 @@ export class NoteEditors {
     for (const p of [...this.states.keys()].filter(under)) this.states.delete(p);
     for (const p of [...this.scrollTops.keys()].filter(under)) this.scrollTops.delete(p);
     for (const p of [...this.disk.keys()].filter(under)) this.disk.delete(p);
+    for (const p of [...this.sent.keys()].filter(under)) this.sent.delete(p);
     for (const p of [...this.told.keys()].filter(under)) this.told.delete(p);
     this.dropSaves(under);
   }

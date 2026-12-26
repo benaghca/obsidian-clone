@@ -435,7 +435,11 @@ fn watch_paste_keys(window: &tauri::WebviewWindow) {
         webview.inner().connect_key_press_event(move |view, event| {
             app.state::<OutsideFiles>().acted(&label);
             if is_paste_key(event.keyval(), event.hardware_keycode(), event.state()) {
-                let copied = app.state::<OutsideFiles>().pressed(&label);
+                let (id, copied) = app.state::<OutsideFiles>().pressed(&label);
+                // Queue the action on this webview before GTK forwards the corresponding key.
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.eval(format!("window.dispatchEvent(new CustomEvent('grove-paste', {{detail:{id}}}))"));
+                }
                 view.clipboard(&gdk::SELECTION_CLIPBOARD).request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {
                     // Below zero: the clipboard has no such thing.
                     let _ = copied.send((list.length() >= 0).then(|| files_in(&String::from_utf8_lossy(&list.data()))));

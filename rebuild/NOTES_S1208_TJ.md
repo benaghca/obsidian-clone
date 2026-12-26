@@ -123,3 +123,18 @@ Source and unit tests against 2fbca199: 1530 lines added, 197 removed, in 33 fil
 ## Left for later
 
 See the end of the findings. The largest: Paste in a property's menu (TI's file) still reads the clipboard through the page.
+
+## Review r2 fixes
+
+These changes follow 9abf73a1. The earlier run counts above predate this revision.
+
+- **#3** Note messages carry operation IDs and a send time. Each window retains its latest local branch across a fast save, orders concurrent insertions consistently, and records the merged parent before saving. The disk conflict check wakes on delivery and waits up to one second. The two new cases in `twoWindows.test.ts` cover repeated delivery of an independent identical digit and two blurs before either message arrives (250 ms delay).
+- **#1** GTK assigns a single-use action ID before forwarding a paste key. Rust looks up that exact ID within the window. The overlapping paste test now tries a replay and an unknown ID while another file paste waits. The TJ browser fixture provides an action ID and checks the request. Native GTK event ordering still needs desktop verification.
+- **#2** Only remaining children that were individually asked at least five seconds ago and never answered can be overridden. Cancellation blocks the attempt, and coordination errors leave the parent open. Tests cover a silent sibling alongside a prompt or cancellation and a failed window list.
+- **#6** Each newer change retires the previous replay for that key. Successful Grove config writes record the snapshot's per-key versions in vault-specific webview storage. Loading samples these before the file reads. The restart case closes the latest writer before starting another window, then closes all channels before reloading.
+- **#7** DOM and native drops pair files and links independently per target. The new cases cover a mixed PDF and URL delivered by the DOM alone and in both dual-delivery orders.
+- **#9** The TJ links use the browser harness's loopback frame fixture. No browser, desktop application or test ran in this revision. No external URL was opened.
+
+**Verification blocked.** From rebuild/app I attempted `./node_modules/.bin/tsc --noEmit`, `./node_modules/.bin/vitest run`, `cargo test --offline --manifest-path src-tauri/Cargo.toml`, `node scripts/test-s1208-tj.mjs`, `npm run audit:offline` and `npm test` through `~/workspaces/remote/bc-share/grove-1208/gheavy` with a loopback-only network namespace requested, npm and Cargo offline, and `CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tj`. Each stopped in the gate before execution because `/run/user/1000/heavy-build.lock` was read-only. The npm chain never reached its first command. Escalation requests failed. The four TypeScript regression files and TJ script were also copied onto an archive of 9abf73a1 for comparison. The gate stopped that attempt too. There are no verified before/after results for these cases or the Rust changes.
+
+**Static checks.** `git diff --check` passed. `git diff --exit-code 2fbca199 -- rebuild/round27-shots` confirmed the five restored screenshots match the baseline.

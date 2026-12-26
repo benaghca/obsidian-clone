@@ -94,3 +94,28 @@ test("of two changes to one setting the later stands, in both windows", async ()
   await heard();
   expect([main.store.get("app.json").tabSize, note.store.get("app.json").tabSize]).toEqual([8, 8]);
 });
+
+test("a surviving window cannot replay an older grid setting after the last writer closes", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+  const a = start(), b = start();
+  await Promise.all([a.loaded, b.loaded]);
+  const { snapToGrid, snapToObjects } = a.store.get("canvas.json");
+  a.store.set("canvas.json", "snapToGrid", !snapToGrid);
+  await a.store.flush();
+  await heard();
+  b.store.set("canvas.json", "snapToGrid", snapToGrid);
+  await b.store.flush();
+  b.store.leaveWindows();
+  await heard();
+  const c = start();
+  await c.loaded;
+  await heard();
+  c.store.set("canvas.json", "snapToObjects", !snapToObjects);
+  await c.store.flush();
+  a.store.leaveWindows();
+  c.store.leaveWindows();
+  const restart = new SettingsStore();
+  await restart.load();
+  expect(restart.get("canvas.json")).toMatchObject({ snapToGrid, snapToObjects: !snapToObjects });
+});

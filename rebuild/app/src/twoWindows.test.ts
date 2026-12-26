@@ -149,3 +149,31 @@ test("another program's change still merges, and still keeps a copy where it mee
   expect(disk.get(PATH)).toBe("TOP\nzero one two");
   expect(copies().map((path) => disk.get(path))).toEqual(["TOP\nzero 1"]);
 });
+
+test("independent identical digits survive a delayed and repeated delivery", async () => {
+  disk.set(PATH, "total 1");
+  const a = await openWindow(), b = await openWindow();
+  lag = 40;
+  const deliver = a.notes.tell!;
+  a.notes.tell = (v) => { deliver(v); return deliver(v); };
+  a.type("0");
+  a.leave();
+  b.type("0");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual(Array(3).fill("total 100"));
+  expect(copies()).toEqual([]);
+});
+
+test("both blurs precede delivery in either direction", async () => {
+  const a = await openWindow(), b = await openWindow();
+  lag = 250; // longer than the old disk conflict delay
+  a.type(" one");
+  a.leave();
+  await vi.advanceTimersByTimeAsync(1);
+  b.type(" two");
+  b.leave();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual(Array(3).fill("top\nzero one two"));
+  expect(copies()).toEqual([]);
+  expect([a.notes.hasUnsaved(), b.notes.hasUnsaved()]).toEqual([false, false]);
+});

@@ -173,6 +173,14 @@ export class SettingsStore {
     let found = false;
     let obsidian = true;
     const vault = pageVault() || backendRoot();
+    // Snapshot committed versions BEFORE reads. A commit during a slow read still needs its broadcast.
+    this.newest.clear();
+    if (this.windows) {
+      try {
+        const versions = JSON.parse(localStorage.getItem(`grove-settings-versions:${vault}`) ?? "{}");
+        for (const [key, at] of Object.entries(versions)) if (typeof at === "number") this.newest.set(key, at);
+      } catch { /* Storage unavailable: live messages still work. */ }
+    }
     // Each file's own bookmarks as read from disk, kept apart: which one counts depends on
     // whether this is an Obsidian vault, known only once every read is back.
     let groveBookmarks: unknown = null;
@@ -307,10 +315,12 @@ export class SettingsStore {
 
   /** Note a change made here, and tell the others. */
   private share(file: SettingsFile, key: string, value: unknown) {
-    const change: SharedChange = { file, key, value: structuredClone(value), at: Date.now() };
+    const at = Math.max(Date.now(), (this.newest.get(`${file}/${key}`) ?? 0) + 1);
+    const change: SharedChange = { file, key, value: structuredClone(value), at };
     this.newest.set(`${file}/${key}`, change.at);
     if (!this.windows) return;
-    this.told = [...this.lately(), change];
+    this.told = this.lately().filter((old) => file === "bookmarks.json" || old.file !== file || old.key !== key);
+    this.told.push(change);
     this.tellWindows([change]);
   }
 
@@ -326,8 +336,9 @@ export class SettingsStore {
       this.bookmarkList = applyBookmarkOps(this.bookmarkList, value as BookmarkOp[]);
       return true;
     }
-    if (at < (this.newest.get(`${file}/${key}`) ?? 0)) return false;
+    if (at <= (this.newest.get(`${file}/${key}`) ?? 0)) return false;
     this.newest.set(`${file}/${key}`, at);
+    this.told = this.told.filter((old) => old.file !== file || old.key !== key);
     if (file === "hotkeys.json") this.hotkeyMap = withEntry(this.hotkeyMap, key, (value as StoredHotkey[] | undefined) ?? null);
     else if (file === "types.json") this.typeMap = withEntry(this.typeMap, key, (value as string | undefined) ?? null);
     else this.values.get(file)![key] = value;
@@ -578,6 +589,7 @@ export class SettingsStore {
       return;
     }
     const gen = this.generation.get(file) ?? 0;
+    const committed = [...this.newest].filter(([key]) => key.startsWith(`${file}/`));
     const text = this.snapshot(file)!;
     try {
       const status = await writeVaultConfig(file, text, source);
@@ -594,6 +606,14 @@ export class SettingsStore {
       this.retryAttempt.set(file, n + 1);
       this.retryTimers.set(file, window.setTimeout(() => { void this.write(file); }, retryDelay(n)));
       return;
+    }
+    if (this.windows && committed.length) {
+      try {
+        const key = `grove-settings-versions:${source}`;
+        const versions = JSON.parse(localStorage.getItem(key) ?? "{}");
+        for (const [name, at] of committed) versions[name] = Math.max(versions[name] ?? 0, at);
+        localStorage.setItem(key, JSON.stringify(versions));
+      } catch { /* The vault was saved even if webview storage is unavailable. */ }
     }
     this.settled(file, gen);
   }

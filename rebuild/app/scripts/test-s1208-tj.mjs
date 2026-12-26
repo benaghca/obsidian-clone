@@ -13,8 +13,9 @@
 // 7. A search that could not be read says so and is read again; "Copy search results" of thousands of files.
 //
 // Each part starts from its own files, so on old code one missing feature fails its own checks only.
-import { withBrowser, sleep } from './browser.mjs';
+import { withBrowser, sleep, frameFixture } from './browser.mjs';
 
+const fixture = await frameFixture();
 await withBrowser(async ({ send, evaluate, run, press, click, move, open, double }) => {
   await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   const failed = [];
@@ -82,8 +83,11 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
   const notices = () => run(() => [...document.querySelectorAll('.notice')].map((n) => n.textContent).join('\n'));
   /** Ctrl+V with files copied in a file manager: the real key, and WebKitGTK's paste event for it (a uri-list, unread). */
   const pasteFilesWithKey = async () => {
-    await run(() => window.addEventListener('keydown', (e) => {
-      window.__pressed = performance.timeOrigin + e.timeStamp;
+    await run(() => {
+      window.__pressed = (window.__pressed ?? 100) + 1;
+      window.dispatchEvent(new CustomEvent('grove-paste', { detail: window.__pressed }));
+    });
+    await run(() => window.addEventListener('keydown', () => {
       // Not the browser's own paste, of its own clipboard.
       const own = (e) => { if (e.isTrusted) { e.preventDefault(); e.stopImmediatePropagation(); } };
       window.addEventListener('paste', own, true);
@@ -158,8 +162,8 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
     await run(() => document.querySelectorAll('.notice').forEach((n) => n.click()));
     await pasteFilesWithKey();
     check(await until(async () => (await doc()) === '![[Plan.pdf]]'), `Ctrl+V does (${JSON.stringify(await doc())})`);
-    const named = await run(async () => (await import('/src/mock/backend.ts')).mockPastesAt.map((at) => Math.round(at - window.__pressed)));
-    check(named.length === 1 && Math.abs(named[0]) <= 2, `naming the key it was pressed with (${named} ms off)`);
+    const named = await run(async () => (await import('/src/mock/backend.ts')).mockPastesAt.map((id) => id === window.__pressed));
+    check(named.length === 1 && named[0], `naming the native paste action (${named})`);
 
     // The program that owns the clipboard answers late, and typing went on: nothing typed is replaced.
     await empty();
@@ -265,17 +269,17 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
     check(box && Math.abs(box.x - (at.x - 100)) <= 2 && Math.abs(box.y - (at.y - 100)) <= 2, `where it was dropped (${JSON.stringify(box)})`);
     // A link from a browser, by the page's own drag events (review r1, 7).
     const links = async () => (await nodes(path)).filter((n) => n.type === 'link').map((n) => n.url);
-    await dragIn([{ mimeType: 'text/uri-list', data: 'https://example.org/a' }, { mimeType: 'text/plain', data: 'https://example.org/a' }], { x: at.x - 300, y: at.y + 200 });
-    check(await until(async () => (await links()).join() === 'https://example.org/a'), `a web link dragged in is a web page card (${await links()})`);
+    await dragIn([{ mimeType: 'text/uri-list', data: `${fixture.url}a` }, { mimeType: 'text/plain', data: `${fixture.url}a` }], { x: at.x - 300, y: at.y + 200 });
+    check(await until(async () => (await links()).join() === `${fixture.url}a`), `a web link dragged in is a web page card (${await links()})`);
     // The window's word of the same drop, where both come.
-    await dropAt(['https://example.org/a'], at.x - 300, at.y + 200);
+    await dropAt([`${fixture.url}a`], at.x - 300, at.y + 200);
     await sleep(400);
     check((await links()).length === 1, 'one card, also when the window tells of the drop as well');
     await press('z', 2);
     check(await until(async () => (await nodes(path)).length === 1), 'one undo takes it back');
     // As Chromium gives a link on Wayland: its address as text. Other text is a text card.
-    await dragIn([{ mimeType: 'text/plain', data: 'https://example.org/w' }, { mimeType: 'text/html', data: '<a href="https://example.org/w">w</a>' }], { x: at.x - 300, y: at.y + 200 });
-    check(await until(async () => (await links()).join() === 'https://example.org/w'), `also when the browser gives it as text (${await links()})`);
+    await dragIn([{ mimeType: 'text/plain', data: `${fixture.url}w` }, { mimeType: 'text/html', data: `<a href="${fixture.url}w">w</a>` }], { x: at.x - 300, y: at.y + 200 });
+    check(await until(async () => (await links()).join() === `${fixture.url}w`), `also when the browser gives it as text (${await links()})`);
     await dragIn([{ mimeType: 'text/plain', data: 'a line from a page' }], { x: at.x + 200, y: at.y + 200 });
     check(await until(async () => (await nodes(path)).some((n) => n.type === 'text' && n.text === 'a line from a page')), 'and text dragged in is a card');
     await press('z', 2);
@@ -283,16 +287,16 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
     check(await until(async () => (await nodes(path)).length === 1), 'two undos take them back');
     await sleep(1000);
     await outside({ '/home/me/Both.svg': svg });
-    await dropAt(['https://example.org/b', '/home/me/Both.svg'], at.x - 300, at.y);
-    check(await until(async () => (await links()).join() === 'https://example.org/b' && (await nodes(path)).some((n) => n.file === 'TJ/files/Both.svg')), `a drag of a link and a file gives both (${JSON.stringify(await nodes(path))})`);
+    await dropAt([`${fixture.url}b`, '/home/me/Both.svg'], at.x - 300, at.y);
+    check(await until(async () => (await links()).join() === `${fixture.url}b` && (await nodes(path)).some((n) => n.file === 'TJ/files/Both.svg')), `a drag of a link and a file gives both (${JSON.stringify(await nodes(path))})`);
     // In a note as well.
     await make({ 'TJ/Mixed.md': 'x\n' });
     await run(() => ws.open('TJ/Mixed.md'));
     await sleep(400);
     const end = await run(() => { const r = ws.view.coordsAtPos(1); return { x: r.left + 20, y: (r.top + r.bottom) / 2 }; });
     await outside({ '/home/me/Note.svg': svg });
-    await dropAt(['https://example.org/c', '/home/me/Note.svg'], end.x, end.y);
-    check(await until(async () => (await doc()) === 'xhttps://example.org/c![[Note.svg]]\n'), `and in a note (${JSON.stringify(await doc())})`);
+    await dropAt([`${fixture.url}c`, '/home/me/Note.svg'], end.x, end.y);
+    check(await until(async () => (await doc()) === `x${fixture.url}c![[Note.svg]]\n`), `and in a note (${JSON.stringify(await doc())})`);
   });
   await part('drawing', async () => {
     const path = 'TJ/Sketch.excalidraw';
@@ -312,7 +316,7 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
     check(image && s.files[image.fileId]?.mimeType === 'image/svg+xml' && s.files[image.fileId].dataURL.startsWith('data:image/svg+xml;base64,'), `as a picture of its own kind (${JSON.stringify(image && { ...s.files[image.fileId], dataURL: s.files[image.fileId]?.dataURL.slice(0, 30) })})`);
     await sleep(1000);
     await outside({ '/home/me/Mixed.svg': svg });
-    await dropAt(['https://example.org/d', '/home/me/Mixed.svg'], at.x - 150, at.y + 100);
+    await dropAt([`${fixture.url}d`, '/home/me/Mixed.svg'], at.x - 150, at.y + 100);
     check(await until(async () => (await scene()).elements.filter((e) => e.type === 'image').length === 2), 'a picture dragged with a link is taken, without the link');
     // Narrow panes (review r1, 8): every button can be reached, and the zoom works.
     for (const width of [460, 455, 400, 340, 300]) {
@@ -628,5 +632,5 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
   await send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
 
   if (failed.length) throw new Error(`${failed.length} checks failed`);
-});
+}).finally(() => fixture.close());
 console.log('test-s1208-tj: all passed');

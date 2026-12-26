@@ -34,7 +34,7 @@ export async function* readOutside({ grant, paths }: Handed): AsyncGenerator<Fil
   }
 }
 
-/** The files the paste made with a key pressed at `at` means (none for a list of web links). */
+/** The files the paste made with native action `at` means (none for a list of web links). */
 export const copiedFiles = async (at: number): Promise<AsyncGenerator<File>> => readOutside(await api.clipboardFiles(at));
 
 /** The note editor at a point of the window: the outermost one there that can save attachments. */
@@ -59,14 +59,25 @@ export interface DropTaker {
 const takers = new WeakMap<Element, DropTaker>();
 const webLinks = (items: string[]) => items.filter((item) => /^https?:/i.test(item));
 
-/** One drop can come both from the page and from the window (`dropOutside`): the second word of it is passed over. */
-let dropped: { from: "page" | "window"; what: string; at: number } | null = null;
-function droppedTwice(from: "page" | "window", items: string[]): boolean {
-  // The page has a file's name, the window its path.
-  const what = items.map((item) => (webLinks([item]).length ? item : safeName(item))).sort().join("\n");
-  const twice = !!dropped && dropped.from !== from && dropped.what === what && performance.now() - dropped.at < 1000;
-  dropped = twice ? null : { from, what, at: performance.now() };
-  return twice;
+// The webview and native delivery can each omit part of a drop. Pair each component
+// with one opposite-source delivery on the same target, preserving repeated filenames.
+type Delivery = "page" | "window";
+const recent = new WeakMap<DropTaker, { from: Delivery; key: string; at: number }[]>();
+function takeComponents<T>(taker: DropTaker, from: Delivery, files: T[], name: (file: T) => string, links: string[],
+  incoming: (files: T[]) => Incoming | Promise<Incoming>, x: number, y: number) {
+  const at = performance.now();
+  const pending = (recent.get(taker) ?? []).filter((item) => at - item.at < 1000);
+  const take = (key: string) => {
+    const match = pending.findIndex((item) => item.from !== from && item.key === key);
+    if (match >= 0) { pending.splice(match, 1); return false; }
+    pending.push({ from, key, at });
+    return true;
+  };
+  const pages = links.filter((url) => take(url));
+  const attachments = files.filter((file) => take(`file:${safeName(name(file))}`));
+  recent.set(taker, pending);
+  if (pages.length) taker.links?.(pages, x, y);
+  if (attachments.length) taker.files(incoming(attachments), x, links.length && taker.links ? y + 160 : y);
 }
 
 /** A drag that began on this page (text of a note, a link in a card) is not from outside. */
@@ -92,11 +103,11 @@ export function takeDrops(el: HTMLElement, taker: DropTaker): () => void {
     const files = [...data.files], links = webLinks(data.getData(URI_LIST).split(/\r?\n/)), text = data.getData("text/plain");
     if (!files.length && !links.length && !(taker.text && text.trim())) return;
     event.preventDefault();
-    if (!taker.ready() || droppedTwice("page", files.length ? files.map((file) => file.name) : links.length ? links : [text.trim()])) return;
-    // A picture dragged out of a page is a file, with its address beside it: the picture is what was dragged.
-    if (files.length) taker.files(files, event.clientX, event.clientY);
-    else if (links.length) taker.links?.(links, event.clientX, event.clientY);
-    else taker.text?.(text, event.clientX, event.clientY);
+    if (!taker.ready()) return;
+    const pages = links.length ? links : /^https?:\/\/\S+$/i.test(text.trim()) ? [text.trim()] : [];
+    if (files.length || pages.length && taker.links) {
+      takeComponents(taker, "page", files, (file) => file.name, pages, (batch) => batch, event.clientX, event.clientY);
+    } else taker.text?.(text, event.clientX, event.clientY);
   }, { signal: events.signal });
   return () => { takers.delete(el); events.abort(); };
 }
@@ -122,14 +133,10 @@ export function dropOutside(handed: Handed, x: number, y: number) {
   const view = noteAt(x, y);
   // A drag can carry both: a browser's, of a page and a file.
   const links = items.filter((item) => /^(?:https?|mailto):/i.test(item)), paths = items.filter((item) => !links.includes(item));
-  const files = () => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside({ grant: handed.grant, paths }))));
+  const files = (batch = paths) => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside({ grant: handed.grant, paths: batch }))));
   const taker = view ? null : takerAt(x, y);
   if (taker) {
-    if (droppedTwice("window", items)) return;
-    const pages = webLinks(links);
-    if (pages.length) taker.links?.(pages, x, y);
-    // Below the pages' cards, not over them.
-    if (paths.length) taker.files(files(), x, pages.length && taker.links ? y + 160 : y);
+    takeComponents(taker, "window", paths, (path) => path, webLinks(links), files, x, y);
     return;
   }
   if (!view || view.state.readOnly) return;

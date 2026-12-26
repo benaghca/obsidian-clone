@@ -127,3 +127,19 @@ test("a record that isn't one is no window", () => {
   expect(readNoteWindow("x")).toBe(null);
   expect(readNoteWindow("nope")).toBe(null);
 });
+
+test.each(["closing", "stayed"] as const)("a silent sibling cannot override a child reporting %s", async (state) => {
+  const closer = noteWindowCloser(async () => ["note-a", "note-b"].map(label => ({ label, close: async () => {} })), () => "/v");
+  const first = outcome(closer.close());
+  await vi.advanceTimersByTimeAsync(5100);
+  closer.heard({ label: "note-a", state });
+  expect(await closer.close()).toBe(false);
+  closer.heard({ label: "note-a", state: "stayed" });
+  await vi.advanceTimersByTimeAsync(5200);
+  expect(first.done).toBe(false);
+});
+
+test("coordination errors cancel quit", async () => {
+  const closer = noteWindowCloser(async () => { throw new Error("list failed"); }, () => "/v");
+  expect(await closer.close()).toBe(false);
+});

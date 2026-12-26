@@ -109,7 +109,7 @@ export interface Closer {
 
 export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () => string): Closer {
   interface Quit {
-    since: number;
+    asked: Map<string, number>;
     /** The windows open when it began, by id: they come back with the main window, or at once if the quit is off. */
     open: string[];
     answered: Set<string>;
@@ -129,14 +129,14 @@ export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () =
   });
   /** Ask each to close; resolves once each is gone or stays (or the quit is forced). */
   async function settle(mine: Quit) {
-    const asked = new Set<string>();
+    const { asked } = mine;
     let off = 0;
     for (;;) {
       const left = (await others()).filter((win) => !mine.stayed.has(win.label));
       if (!left.length || mine.forced) return;
       // The quit is off already: a window still saving may finish that, but nothing waits on one that asks.
       if (mine.stayed.size && Date.now() - (off ||= Date.now()) > STUCK_MS) return;
-      for (const win of left) if (!mine.stayed.size && !asked.has(win.label)) { asked.add(win.label); await win.close(); }
+      for (const win of left) if (!mine.stayed.size && !asked.has(win.label)) { asked.set(win.label, Date.now()); await win.close(); }
       if (mine.stayed.size && left.every((win) => !asked.has(win.label))) return;
       await new Promise((done) => setTimeout(done, 30));
     }
@@ -151,11 +151,21 @@ export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () =
     },
     async close() {
       if (quit) {
-        const now = quit, silent = (await others()).some((win) => !now.answered.has(win.label));
-        if (quit !== now) return false;
-        if (silent && Date.now() - now.since >= STUCK_MS) {
+        const now = quit;
+        let left: OtherWindow[];
+        try { left = await others(); }
+        catch (err) {
+          console.warn("Could not check remaining note windows", err);
+          return false;
+        }
+        if (quit !== now || now.stayed.size || now.forced) return false;
+        const silent = left.every(({ label }) => {
+          const since = now.asked.get(label);
+          return since !== undefined && !now.answered.has(label) && Date.now() - since >= STUCK_MS;
+        });
+        if (left.length && silent) {
           now.forced = true;
-          unmark(now);
+          gone.push(...unmark(now));
           return true;
         }
         // Its question may be behind another window, or on another workspace.
@@ -163,7 +173,7 @@ export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () =
         return false;
       }
       const mine: Quit = quit = {
-        since: Date.now(), answered: new Set(), stayed: new Set(), forced: false,
+        asked: new Map(), answered: new Set(), stayed: new Set(), forced: false,
         open: windowsOf(vault()).filter(([, saved]) => !saved.closed).map(([id]) => id),
       };
       try {
@@ -175,7 +185,9 @@ export function noteWindowCloser(list: () => Promise<OtherWindow[]>, vault: () =
         return false;
       } catch (err) {
         console.warn("Could not close the notes' windows first", err);
-        return true;
+        gone.push(...unmark(mine));
+        await this.undo();
+        return false;
       } finally {
         if (quit === mine) quit = null;
       }
