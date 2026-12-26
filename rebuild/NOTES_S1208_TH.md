@@ -282,6 +282,14 @@ The two undo checks pass on 062b4d44 too, and so does the nit's comparison.
 
 New finding J, not fixed: a right-click on a drawn callout's text opens no menu, on main neither.
 
+## Review r9 fixes
+
+Both mouse buttons now check that the nearest cell belongs to the widget's table. A click on the padding of an embedded table used to find the enclosing cell and use its row index in the shorter inner table.
+
+The new browser case targets the inner widget 8 px below its last row in a callout table. It checks both buttons for page errors and a collapsed caret at the embed, then checks the menu, the exact host after Paste, the unchanged Other table.md and one undo.
+
+Through `gheavy`, `tsc --noEmit` passed, Vitest passed 2393/2393 and `npm run audit:offline` passed. Both runs of `test-s1208-th.mjs` (23c276d2 source with the new test, then the fix) stopped before assertions with `listen EPERM` on 127.0.0.1. The browser regression remains unverified.
+
 ## Merging
 
 - `syntax.ts` and `livePreview.ts` carry the same hunks as `rebuild/s1208-td`, so they should merge without conflict.

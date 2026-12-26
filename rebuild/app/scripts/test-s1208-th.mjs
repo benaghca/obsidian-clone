@@ -349,21 +349,35 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, move, press, ch
     check(now.doc === host && now.from === host.indexOf(embed) && now.to === now.from, `a left click there goes to the embed too (${JSON.stringify([now.from, now.to, host.indexOf(embed)])})`);
   }
   // Beside the cells: the strip under the table is the widget's, and no cell is pressed there.
-  const strip = () => run(() => {
-    const w = document.querySelector('.cm-table-widget'), last = [...w.querySelectorAll('tr')].at(-1).cells[0].getBoundingClientRect();
+  const strip = (selector) => run((selector) => {
+    const w = document.querySelector(selector), last = [...w.querySelectorAll('tr')].at(-1).cells[0].getBoundingClientRect();
     const p = { x: last.x + last.width / 2, y: last.bottom + 8 };
     return { ...p, widget: document.elementFromPoint(p.x, p.y) === w };
-  });
+  }, selector);
   const QUOTE = `Above\n\n> [!note] Keep\n${OTHER.replace(/^(?=.)/gm, '> ')}\nBelow\n`;
+  const NESTED = 'Above\n\n> [!note] Keep\n> | a | b |\n> | --- | --- |\n> | one | two |\n> | three | ![[Other table]] |\n';
   for (const [how, host, want, files] of [
+    ['a table embedded in a callout table cell', NESTED, '| three | ‸![[Other table]] |', ['Other table']],
     ['a table embedded in a callout', 'Above\n\n> [!note] Keep\n> ![[Other table]]\n', '> ‸![[Other table]]', ['Other table']],
     ["a callout's own table", QUOTE, '> | ‸a | b | c |', []],
   ]) {
     const plain = want.replace('‸', ''), caret = host.indexOf(plain) + want.indexOf('‸');
-    await open(`TH/Beside ${files.length ? 'embedded' : 'own'}.md`, host, 900);
+    await open(`TH/Beside ${host === NESTED ? 'nested' : files.length ? 'embedded' : 'own'}.md`, host, 900);
     await click(await at('Above', 2));
     await run(() => { window.__thrown = []; });
-    const beside = await strip();
+    const selector = host === NESTED ? '.cm-table-widget td .cm-table-widget' : '.cm-table-widget';
+    if (host === NESTED) {
+      const left = await strip(selector);
+      await click(left);
+      await sleep(200);
+      now = await editor();
+      const errors = await run(() => window.__thrown);
+      check(left.widget && !errors.length && now.doc === host && now.from === caret && now.to === caret, `left-click below the inner table places the caret at the embed (${JSON.stringify([left, errors, now.from, caret])})`);
+      await click(await at('Above', 2));
+      await sleep(500);
+      await run(() => { window.__thrown = []; });
+    }
+    const beside = await strip(selector);
     await click(beside, 'right');
     await sleep(150);
     now = await editor();

@@ -663,6 +663,11 @@ export class TableWidget extends BlockWidget {
     tableDOM.set(dom, (next) => { widget = next; dirty = true; schedule(); });
     /** The right button went down in the table: the menu it opens is the pointer's, not the keyboard's. */
     let pressed = false;
+    // On an embedded table's padding, closest can walk up to the cell containing the embed.
+    const hitCell = (target: EventTarget | null) => {
+      const cell = (target as Element).closest<HTMLTableCellElement>("td, th");
+      return cell?.closest("table") === table ? cell : null;
+    };
     dom.addEventListener("mousedown", (e) => {
       leaving?.();
       pressed = e.button === 2;
@@ -683,7 +688,7 @@ export class TableWidget extends BlockWidget {
         return;
       }
       if (view.state.field(tableSource, false) != null) view.dispatch({ effects: editTableSource.of(null) });
-      const td = (e.target as Element).closest<HTMLTableCellElement>("td, th") ?? table.rows[0].cells[0];
+      const td = hitCell(e.target) ?? table.rows[0].cells[0];
       dismissedAt = null;
       lacking = null;
       lackedCell.delete(view.state.doc);
@@ -721,7 +726,7 @@ export class TableWidget extends BlockWidget {
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const pressedCell = (e.target as Element).closest<HTMLTableCellElement>("[data-offset]");
+      const pressedCell = hitCell(e.target);
       const own = direct();
       // Beside the cells (the strip around the table) it is the first one, as for a left click: the callout's start, the
       // editor's place for what is drawn in it, is ahead of its ">" (review r8).
