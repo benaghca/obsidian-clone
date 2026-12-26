@@ -15,7 +15,7 @@
 import { history, historyField, isolateHistory, redo, undo } from "@codemirror/commands";
 import { Annotation, ChangeSet, EditorSelection, type EditorState, Prec, type Text, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { syntaxTree } from "@codemirror/language";
+import { foldedRanges, syntaxTree } from "@codemirror/language";
 import { api, type DiskVersion } from "./api";
 import { configEffects } from "./editor/config";
 import { retryDelay } from "./fileSave";
@@ -24,15 +24,16 @@ import { createSaveNotices, saveFailureReason } from "./saveNotices";
 import { writesSealed } from "./saveSeal";
 import { notice } from "./shell/notice";
 import { bumpPathGen, pageOwnsDisk, pageVault, pathGen, sourceVault } from "./vaultRoot";
-import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, queuedNote, writeVaultNote } from "./vaultWrite";
+import { authoritativeNote, changedSinceRead, isDiskConflict, keepConflictCopy, keptOtherVersion, noteReplaying, queuedNote, writeVaultNote } from "./vaultWrite";
 import { countsField } from "./editor/counts";
 import { gateEffects, gateOf } from "./editor/embeds";
-import { commitPropertyDraft } from "./editor/properties";
 import { minimalChanges, normalizeLineBreaks } from "./editor/minimalChange";
 import { merge3, mergeLate, mergeTyped } from "./editor/merge3";
 import { fileName } from "./paths";
 import { calloutHeader } from "./editor/callouts";
+import { moveFolds, rememberFolds, withFolds } from "./editor/foldMemory";
 import { createNoteState, historyCompartment, VIEW_MODES, type ViewMode, viewModeCompartment, viewModeOf } from "./editor/editor";
+import { commitPropertyDraft, leaveDate } from "./editor/properties";
 import { historyAfter } from "./editor/reloadHistory";
 import type { EditorHost } from "./editor/host";
 import { editsFrozen, freezeEdits, TRACKED_EDIT } from "./editGate";
@@ -280,6 +281,8 @@ export class NoteEditors {
       });
       return false;
     }
+    // A date typed into this note's properties is written to it before the note goes.
+    leaveDate(pane.view);
     this.stash(pane);
     pane.tab = tab;
     pane.path = path;
@@ -314,7 +317,7 @@ export class NoteEditors {
     this.events.shown(group, path);
     if (path && pane.scroller) {
       const top = memoryOf(tab, path)?.scrollTop;
-      if (top !== null) pane.scroller.scrollTop = top ?? this.scrollTops.get(path) ?? 0;
+      if (top !== null) this.scrollTo(group, top ?? this.scrollTops.get(path) ?? 0);
     }
     return true;
   }
@@ -375,6 +378,8 @@ export class NoteEditors {
   drop(group: Group) {
     const pane = this.panes.get(group);
     if (!pane) return;
+    // A date typed into its note's properties (inline, or in File properties) is written to it first.
+    leaveDate(pane.view);
     this.stash(pane);
     this.panes.delete(group);
     this.paneOfView.delete(pane.view);
@@ -497,6 +502,18 @@ export class NoteEditors {
     for (const pane of this.panes.values()) if (pane.path) this.applyConfig(pane.view);
   }
 
+  /** How far a group's note is scrolled, and back there. */
+  scrollTop(group: Group): number | undefined {
+    return this.pane(group).scroller?.scrollTop;
+  }
+  scrollTo(group: Group, top: number) {
+    const { scroller, view } = this.pane(group);
+    if (!scroller) return;
+    scroller.scrollTop = top;
+    // A note just swapped in is not measured yet, and its first layout can clamp the scroll: again once it is, before it is drawn.
+    view.requestMeasure({ read: () => scroller.scrollTop, write: (at) => { if (at < top) scroller.scrollTop = top; } });
+  }
+
   /** The start of the first line in view in a group's editor, or null at the very top. */
   topLine(group: Group): number | null {
     const { scroller, view } = this.pane(group);
@@ -518,8 +535,11 @@ export class NoteEditors {
   private dispatch(trs: readonly Transaction[], view: EditorView) {
     // Frozen: an edit is not applied. CodeMirror puts back any DOM the browser changed.
     if (editsFrozen() && trs.some((tr) => tr.docChanged && !admitted(tr))) return;
+    const folds = foldedRanges(view.state);
     view.update(trs);
     if (trs.some((tr) => tr.selection || tr.docChanged)) this.events.selected?.(view);
+    // Folded or unfolded: remembered now. Folds an edit moved are remembered with the note's save.
+    if (foldedRanges(view.state) !== folds && !trs.some((tr) => tr.docChanged)) this.keepFolds(this.paneOfView.get(view)?.path, view.state);
     // A PDF embed held or shown in one pane is held or shown in every pane of the note.
     const gate = trs.flatMap((tr) => (tr.annotation(copied) ? [] : gateEffects(tr)));
     if (!trs.some((tr) => tr.docChanged || gateEffects(tr).length)) return;
@@ -536,6 +556,10 @@ export class NoteEditors {
       if (!tr.isUserEvent("external")) this.noteEdited(path);
     }
     this.events.changed();
+  }
+
+  private keepFolds(path: string | null | undefined, state = path ? (this.owners.get(path)?.state ?? this.states.get(path)) : undefined) {
+    if (path && state) rememberFolds(pageVault(), path, state);
   }
 
   /** Copy a change to every other pane showing the note. */
@@ -715,7 +739,7 @@ export class NoteEditors {
       const installed = this.states.get(path);
       if (installed) return installed;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
-      const created = createNoteState({ doc, host: this.host, extensions: this.mirrorKeys });
+      const created = withFolds(pageVault(), path, createNoteState({ doc, host: this.host, extensions: this.mirrorKeys }));
       const raced = this.states.get(path);
       if (raced) return raced;
       if ((this.loadEpoch.get(path) ?? 0) !== generation) continue;
@@ -850,8 +874,30 @@ export class NoteEditors {
       }
     }
     this.reloads.delete(path);
+    if (read === null || !before) return;
+    await this.takeOutside(path, read, before, cleanBefore);
+  }
+
+  /**
+   * A write made outside the editor by this page (a Bases cell's) landed with `text`: taken as a
+   * reload takes a change it read, typing kept, but with no read that could fail or come after
+   * another change. A load still reading reads again, and a reload still reading gives way. With a
+   * save of the editor's own out, a reload instead, which waits for it (S1208 RY review r29).
+   */
+  async wrote(path: string, text: string) {
+    if (!pageOwnsDisk()) return;
+    this.loadEpoch.set(path, (this.loadEpoch.get(path) ?? 0) + 1);
+    if (!this.states.has(path)) return;
+    if (this.slots.get(path)?.job) return this.reload(path);
+    this.reloads.delete(path);
+    const before = this.doc(path);
+    if (before) await this.takeOutside(path, text, before, !this.unsaved(path));
+  }
+
+  /** The note's text on disk now (`read`), into its loaded editor, which held `before` when it was read. */
+  private async takeOutside(path: string, read: string, before: Text, cleanBefore: boolean) {
     const current = this.doc(path);
-    if (read === null || !current) return;
+    if (!current) return;
     // The editor holds "\n" line breaks; a CRLF file with the same text is not a change.
     // Checked before anything else, so a watcher event for an unchanged note reads no layout.
     const text = normalizeLineBreaks(read), was = current.toString();
@@ -864,7 +910,7 @@ export class NoteEditors {
     // Heard from another window, whose save has not landed yet.
     if (told && text === this.disk.get(path)) return;
     if (this.unsaved(path) || current !== before) {
-      await this.absorb(path, text, cleanBefore ? before!.toString() : undefined).catch((err) => {
+      await this.absorb(path, text, cleanBefore ? before.toString() : undefined).catch((err) => {
         // The outside version could not be kept, so it was not merged; the next save finds it again.
         console.error(`Could not merge the outside change to ${path}`, err);
       });
@@ -890,6 +936,7 @@ export class NoteEditors {
     });
     // Undo and redo steps that overlap or touch the outside edit cannot be mapped across it safely.
     this.keepHistory(path, sync);
+    this.keepFolds(path);
     this.events.saved(path); // Refresh cached previews after canonical text has reloaded.
   }
 
@@ -1049,6 +1096,7 @@ export class NoteEditors {
       this.slots.set(slot.path, slot);
     }
     for (const pane of this.panes.values()) if (pane.path) pane.path = swap(pane.path);
+    moveFolds(pageVault(), (path) => (under(path) ? swap(path) : path));
   }
 
   private rekey<T>(map: Map<string, T>, under: (path: string) => boolean, swap: (path: string) => string) {
@@ -1069,6 +1117,7 @@ export class NoteEditors {
     for (const p of [...this.told.keys()].filter(under)) this.told.delete(p);
     for (const p of [...this.pendingPeer.keys()].filter(under)) this.pendingPeer.delete(p);
     this.dropSaves(under);
+    moveFolds(pageVault(), (path) => (under(path) ? null : path));
   }
 
   private dropSaves(under: (path: string) => boolean) {
@@ -1211,6 +1260,16 @@ export class NoteEditors {
       this.scheduleSave(path);
       return false;
     }
+    // A replay of the queue still out at this note (one moved here from another path included) goes
+    // first. Saved ahead of it, this text would be merged over by it and its older text written back
+    // on top (S1208 RY review r32). It waits for nothing of this editor's: its landing only starts
+    // the editor's reconciling. Then all is checked again: the path, the editor, whether it is dirty.
+    const out = noteReplaying(slot.vault || sourceVault(), path);
+    if (out) {
+      await out;
+      if (slot.path === path && !this.dirty.has(path)) return true;
+      return this.write(slot, merges);
+    }
     // A direct write accepted after this edit owns the path. Do not put the older text back.
     // Leave it dirty when that write is still queued, so a delete will not skip it.
     // This generation will not be retried. Drop its streak, and do not say it saved:
@@ -1314,6 +1373,7 @@ export class NoteEditors {
     slot.expectPending = false;
     this.dirty.delete(landed);
     this.retryAttempt.delete(landed);
+    this.keepFolds(landed);
     this.events.saved(landed);
     this.tellSaveNotice(() => this.saveNotices.landed(landed));
     return true;

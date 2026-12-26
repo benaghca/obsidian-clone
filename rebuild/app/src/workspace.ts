@@ -14,6 +14,7 @@ import type { EditorHost, EmbedHost, PropertyHost } from "./editor/host";
 import { isDrawingPath } from "./drawing/render";
 import { IMAGE_EXT } from "./editor/embeds";
 import { mediaKind } from "./media";
+import { pdfPlace } from "./pdfPlace";
 import { kindReady, notesReady, preloadKinds } from "./viewLoad";
 import { createEditorHost } from "./editorHost";
 import { type Edge, Layout, type LayoutNode } from "./layout";
@@ -687,7 +688,7 @@ export class Workspace {
         await preloadKinds([kind]);
         if (!this.layout.groups().includes(from) || (replaces && this.opens.get(from) !== mine)) return;
       }
-      return this.openAttachment(path, opts.where ?? false, from);
+      return this.openAttachment(path, opts.where ?? false, from, pdfPlace(`#${opts.heading ?? ""}`).page);
     }
     const state = await this.editors.load(path);
     if (!state || !this.layout.groups().includes(from) || (replaces && this.opens.get(from) !== mine)) return;
@@ -712,7 +713,7 @@ export class Workspace {
     const view = this.editors.viewOf(group);
     const doc = view.state.doc;
     const line = opts.line ? doc.line(Math.min(opts.line, doc.lines)) : null;
-    const pos = line ? line.from : opts.heading ? headingPos(doc, opts.heading) : null;
+    const pos = line ? line.from : opts.heading ? headingPos(view.state, opts.heading) : null;
     if (pos === null) {
       view.focus();
       return;
@@ -731,8 +732,16 @@ export class Workspace {
     }
   }
 
+  /** The page a link opened a tab's PDF at, until its pane has shown it there. */
+  private pdfPages = new WeakMap<Tab, number>();
+  takePdfPage(tab: Tab): number | undefined {
+    const page = this.pdfPages.get(tab);
+    this.pdfPages.delete(tab);
+    return page;
+  }
+
   /** An image, recording, or PDF from the file list, shown in the tab (or where `where` says). */
-  private openAttachment(path: string, where: OpenWhere, from = this.activeGroup) {
+  private openAttachment(path: string, where: OpenWhere, from = this.activeGroup, page?: number) {
     if (!where && from.active.pinned && from.active.viewFile !== path) where = "tab";
     const { group, tab, layoutChanged } = this.target(from, where, where === "tab");
     pushBack(tab, this.caretIn(from));
@@ -740,6 +749,7 @@ export class Workspace {
     tab.type = /\.canvas$/i.test(path) ? "canvas" : /\.base$/i.test(path) ? "base" : isDrawingPath(path) ? "drawing" : mediaKind(path) ?? "image";
     this.recent = [path, ...this.recent.filter(p => p !== path)].slice(0, 50);
     tab.viewFile = path;
+    if (page && tab.type === "pdf") this.pdfPages.set(tab, page);
     this.show(group, tab, layoutChanged);
   }
 
@@ -800,7 +810,7 @@ export class Workspace {
   private caretIn(group: Group): CaretPlace | undefined {
     if (!group.active.path || !this.editors.shows(group, group.active)) return undefined;
     const main = this.editors.viewOf(group).state.selection.main;
-    return { anchor: main.anchor, head: main.head };
+    return { anchor: main.anchor, head: main.head, top: this.editors.scrollTop(group) };
   }
 
   /** Back (-1) and forward (1) walk the active pane's own history: `group`'s, also when another gets the focus on the way. */
@@ -875,11 +885,12 @@ export class Workspace {
       const len = view.state.doc.length;
       view.dispatch({
         selection: { anchor: Math.min(place.anchor, len), head: Math.min(place.head, len) },
-        scrollIntoView: true,
+        scrollIntoView: place.top === undefined,
       });
     }
     // Not when another pane got the focus on the way.
     if (group === this.activeGroup) view.focus();
+    if (place?.top !== undefined) this.editors.scrollTo(group, place.top);
   }
 
   /**

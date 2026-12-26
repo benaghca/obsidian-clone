@@ -28,6 +28,21 @@ fn sample() -> Index {
 }
 
 #[test]
+fn ignores_alias_keys_in_yaml_literals_and_resolves_lists_below_them() {
+    let idx = Index::from_notes(&[
+        (
+            "A.md",
+            "---\ndescription: |\n  Example\n  ---\n  aliases: [Project]\naliases:\n  - Local\n---\n",
+        ),
+        ("Z.md", "---\naliases: [Project]\n---\n"),
+        ("Source.md", "[[Project]] and [[Local]]\n"),
+    ]);
+
+    assert_eq!(idx.resolve("Source.md", "Project").as_deref(), Some("Z.md"));
+    assert_eq!(idx.resolve("Source.md", "Local").as_deref(), Some("A.md"));
+}
+
+#[test]
 fn resolves_names_paths_aliases_and_skips_code() {
     let idx = sample();
     // (linking note, link target, the note it resolves to)

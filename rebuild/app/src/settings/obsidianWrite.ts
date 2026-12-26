@@ -20,8 +20,8 @@ export const NO_SAFE_REPLACE = "config-no-safe-replace";
 export const KEPT_COPY = "config-kept-copy";
 
 export type Committed =
-  /** On disk now (`wrote` false: the file already said so). */
-  | { ok: true; wrote: boolean }
+  /** On disk now (`wrote` false: the file already said so); `text` is what the file holds, when it was looked at. */
+  | { ok: true; wrote: boolean; text?: string }
   /** Nothing written. `broken`: the file can't take the change safely; the rest may pass on a retry. */
   | { ok: false; reason: "read" | "write" | "broken" | "busy"; error: string };
 
@@ -47,7 +47,7 @@ export async function commitObsidian(file: SharedFile, changes: Changes | (() =>
     try {
       if (merged.changed) await api.writeConfig(name, merged.text, { text: base, version });
       else await api.confirmConfig(name, { text: base, version });
-      return { ok: true, wrote: merged.changed };
+      return { ok: true, wrote: merged.changed, text: merged.text };
     } catch (err) {
       if (!message(err).includes(CHANGED_ON_DISK)) return { ok: false, reason: "write", error: message(err) };
     }

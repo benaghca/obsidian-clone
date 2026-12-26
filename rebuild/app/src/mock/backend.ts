@@ -847,8 +847,9 @@ function createVault(): { invoke: Invoke } {
       const out: Record<string, string> = {};
       for (const path of (paths as string[] | null) ?? [...files.keys()]) {
         const lines = isNoteFile(path) ? files.get(path)?.content.split("\n") : undefined;
-        const close = lines && lines[0].trim() === "---" ? lines.findIndex((l, i) => i > 0 && l.trim() === "---") : -1;
-        if (close > 0 && close <= 2000) out[path] = lines!.slice(0, close + 1).join("\n");
+        if (!lines) continue;
+        const block = splitFrontmatter(lines);
+        if (block) out[path] = lines.slice(0, block.close + 1).join("\n");
       }
       return out;
     },

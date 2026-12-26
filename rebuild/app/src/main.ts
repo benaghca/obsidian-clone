@@ -33,9 +33,9 @@ import { closeNews, noteWindowCloser, onCloseNews, readNoteWindow, reopenNoteWin
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
-import { refreshPropertyTypes } from "./editor/properties";
+import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
+import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -45,6 +45,7 @@ import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, s
 import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
+import { listenToPdfFrames } from "./pdfPlace";
 import { existingDailyNote } from "./settings/dateFormat";
 import { excluder } from "./settings/exclude";
 import { importForeignSettings } from "./settings/importSettings";
@@ -72,6 +73,7 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { saveBarrier } from "./shell/vaultSwitcher";
 import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
 import { fileName, isNoteFile, noteName, parentDir, trimSlashes } from "./paths";
@@ -561,6 +563,7 @@ async function addWindowControls() {
 // italics, as in Obsidian, not CodeMirror's select-parent). Plain typing
 // returns at the first check inside.
 window.addEventListener("keydown", (e) => commands.handleKeydown(e), true);
+listenToPdfFrames();
 // No browser context menu anywhere in the app chrome; text fields keep theirs.
 document.addEventListener("contextmenu", (e) => {
   const target = e.target as HTMLElement;
@@ -605,11 +608,11 @@ ws.on((change) => {
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
 // accepted work (a rename's link updates) is still running; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
-  const notes = ws.editors.unsavedPaths().map(fileName);
+  const notes = [...ws.editors.unsavedPaths().map(fileName), ...failedSaves()];
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
-  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
-  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
+  // Accepted work still running, each kind with its consequence (quitFlush.ts).
+  const still = stillRunning();
   const { ok } = await confirmDialog({
     title: "Close without saving?",
     message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
@@ -633,6 +636,8 @@ if (isTauri) {
       // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
       // The main window takes the notes' own windows with it, first: alone, they had no way back to
       // the vault, and Grove went on running (S1208 TJ).
+      // A date typed in a property and not yet left is written (or dropped, if unfinished) before the
+      // editors flush: destroying the window sends no blur and no beforeunload (S1208 RY review r22).
       const win = getCurrentWindow();
       const others = noteWindowCloser(async () => (await import("@tauri-apps/api/window")).getAllWindows(), () => ws.vault.path);
       if (!popoutNote) onCloseNews(others.heard);
@@ -660,15 +665,14 @@ if (isTauri) {
           }
         }),
       };
-      await bindCloseFlush(closing, () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      await bindCloseFlush(closing, () => flushForClose(() => (leaveDate(), ws.editors.flush())), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
   })();
   // Pop-outs share the backend vault. A switch in either window waits for both.
   void installVaultSwitch({
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
+    ...saveBarrier(ws),
     // A note's own window belongs to the vault it was opened in: it goes, and is there again when that vault is.
     reload() {
       if (!popoutNote) return location.reload();
@@ -719,6 +723,8 @@ if (isTauri) {
 }
 window.addEventListener("beforeunload", () => {
   rememberWorkspace();
+  // A date typed in a property and not yet left is written first, so the flush takes it.
+  leaveDate();
   void flushOpenSaves(() => ws.editors.flush());
 });
 // What was just typed is saved as the window loses the keyboard, not a second later: the same note in another of

@@ -1,6 +1,8 @@
 // Finding a note's mentions inside a line of another note, for the
 // backlinks view. Pure string work, so it is tested without the DOM.
 
+import { markdownLinks } from "./linksTags";
+
 /** A highlighted range of columns in a line. */
 export interface Span {
   from: number;
@@ -15,7 +17,8 @@ const TAG = /(?<=^|\s)#[\p{L}\p{N}_/-]+/gu;
 export function linkSpans(text: string, isThisNote: (target: string) => boolean): Span[] {
   const spans: Span[] = [];
   for (const m of text.matchAll(WIKILINK)) {
-    if (isThisNote(m[1].trim())) spans.push({ from: m.index, to: m.index + m[0].length });
+    // In a table the pipe before the shown text is written "\|".
+    if (isThisNote((m[3] ? m[1].replace(/\\$/, "") : m[1]).trim())) spans.push({ from: m.index, to: m.index + m[0].length });
   }
   return spans;
 }
@@ -23,13 +26,22 @@ export function linkSpans(text: string, isThisNote: (target: string) => boolean)
 const isWordChar = (ch: string | undefined) => !!ch && /[\p{L}\p{N}_]/u.test(ch);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** Mentions of any of a note's names (its title and aliases), in order; of two that overlap, the longer. */
+export function nameSpans(text: string, names: string[]): Span[] {
+  const found = names.flatMap((name) => mentionSpans(text, name)).sort((a, b) => b.to - b.from - (a.to - a.from));
+  const spans: Span[] = [];
+  for (const s of found) if (!spans.some((t) => s.from < t.to && s.to > t.from)) spans.push(s);
+  return spans.sort((a, b) => a.from - b.from);
+}
+
 /**
  * Plain-text mentions of a note title: whole words, any case, not already
  * inside a [[link]], a [markdown](link) or a #tag.
  */
 export function mentionSpans(text: string, title: string): Span[] {
   if (!title.trim()) return [];
-  const taken: Span[] = [];
+  // The scanner reads a destination with parentheses whole; MD_LINK also takes what only looks like a link.
+  const taken: Span[] = text.includes("](") ? markdownLinks(text) : [];
   for (const re of [WIKILINK, MD_LINK, TAG]) {
     for (const m of text.matchAll(re)) taken.push({ from: m.index, to: m.index + m[0].length });
   }

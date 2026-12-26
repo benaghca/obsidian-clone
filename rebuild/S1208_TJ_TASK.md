@@ -27,4 +27,3 @@ Grove has to be usable day to day and feel better than Obsidian. Both TE and TF 
 3. Write `rebuild/S1208_TJ_FINDINGS.md` (ranked: crash / data loss / broken daily flow / rough spot, with steps and outcomes) and `rebuild/NOTES_S1208_TJ.md`.
 4. Keep menus/prompts/popovers opening instantly (no animation) and keep all files in Obsidian formats. No new crates/packages (KaTeX, bc-audio, libc already allowed); no Obsidian/Excalidraw code or assets. All build/test runs go strictly one at a time through `~/workspaces/remote/bc-share/grove-1208/gheavy`.
 5. Commit cleanly on `rebuild/s1208-tj` only (never push, never merge into main), and reply DONE with the commit hash.
-

@@ -62,6 +62,14 @@ test("YAML Grove can't place line by line is shown as source", () => {
   expect(read("---\n---\n").props).toEqual([]);
 });
 
+test("an indented rule stays in the read-only literal when another property changes", () => {
+  const literal = "|\n  Intro\n  ---\n  See ^abc";
+  const note = `---\ndescription: ${literal}\n\ntitle: Old\n---\nBody`;
+  const fm = read(note);
+  expect(prop(fm, "description")).toMatchObject({ type: "unknown", value: literal });
+  expect(apply(note, setValue(fm, prop(fm, "title"), "New"))).toBe(note.replace("Old", "New"));
+});
+
 test("an edit rewrites only its own property's lines", () => {
   let fm = read(NOTE);
   let text = setValue(fm, prop(fm, "title"), "Hello again").insert;

@@ -40,17 +40,25 @@ const hiddenBlock = Decoration.replace({ block: true });
 /** Counts the vault's file changes: a block drawn with embeds in it is drawn again after one (its targets may have come or gone). */
 let files = 0;
 
-/** The blocks among the top-level nodes overlapping `from`–`to`. */
+/** The blocks among the top-level nodes overlapping `from`–`to`, and the formulas in their lists. */
 function scan(state: EditorState, from: number, to: number): Block[] {
   const doc = state.doc;
   const chain = state.facet(embedChain);
   const bodyFrom = (state.field(frontmatterField, false)?.end ?? -1) + 1;
   const out: Block[] = [];
+  // Under a list item only a formula is drawn as a block (mathSyntax.ts); a list with none is not looked into.
+  let lists = 0;
+  const isList = (name: string) => name === "BulletList" || name === "OrderedList";
   syntaxTree(state).iterate({
     from: Math.max(from, bodyFrom),
     to,
+    leave(n) {
+      if (isList(n.name)) lists--;
+    },
     enter(n) {
-      if (n.name === "Document") return;
+      if (n.name === "Document" || n.name === "ListItem") return;
+      if (isList(n.name) && /\$\$|\\\[/.test(doc.sliceString(n.from, n.to))) return void lists++;
+      if (lists && n.name !== "MathBlock") return false;
       const start = doc.lineAt(n.from).from;
       const end = doc.lineAt(n.to).to;
       const text = doc.sliceString(start, end);

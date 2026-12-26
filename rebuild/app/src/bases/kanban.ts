@@ -28,7 +28,7 @@ import type { EditResult } from "../editor/propertyEdit";
 import { inspectDocument, installMoves, propertyMove, readOnlyReason, writeProperty } from "./move";
 import { mapping } from "./yaml";
 import { leaves, linkNodes } from "./linkText";
-import { baseModel, noteKey } from "./model";
+import { baseModel, noteKey, propOf } from "./model";
 import { newRow, rowSeed, seedColumn } from "./newRow";
 import { cardSpan, columnSpan, KANBAN, kanbanCardHeight, nearestIndex, trackWidth } from "./kanbanLayout";
 
@@ -299,7 +299,7 @@ export function createKanban(host: KanbanHost) {
   }
   function value(key: string, entry: Entry): HTMLElement {
     let v: Value = entry.context.get(key);
-    const p = entry.row.props.find(q => q.key === noteKey(key)), want = propertyIndex(ws).host.typeOf(noteKey(key));
+    const p = propOf(entry.row.props, key), want = propertyIndex(ws).host.typeOf(noteKey(key));
     if (p && want && fits(p, want)) v = asType(p, want);
     const kind = key === "file.mtime" || key === "file.ctime" ? "datetime" : types.get(noteKey(key)) ?? (typeof v === "boolean" ? "checkbox" : "text");
     const box = h("span", { class: "bases-kanban-value", "data-property": key });

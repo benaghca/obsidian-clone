@@ -2,7 +2,7 @@
 import {bases} from "../../../round30-shots/fixtures.mjs";
 import {expect,it} from "vitest";
 import {readYaml} from "./yaml";
-import {writeView} from "./write";
+import {addView,writeTop,writeView} from "./write";
 it("replaces only order/sort, keeping global filters, quotes, comments and other views",()=>{
  const source=`# head\nfilters: 'status != "done"'\nviews:\n  - type: table\n    name: "Quoted"\n    order:\n      - file.name\n      - status\n    # keep before sort\n    sort:\n      - property: status\n        direction: ASC\n    # keep after sort\n    limit: 3\n  - type: table\n    name: Other\n    order:\n      - due\n# tail\n`;
  const sort=writeView(source,"sort",[{property:"priority",direction:"DESC"}]);
@@ -33,3 +33,19 @@ it("round-trips every supported round 30 fixture and canonicalizes only the edit
  const s=`# comment\nfilters: 'status != "done"'\nextra: [a, "b, c"]\nviews:\n  - name: "Quoted"\n    order: [file.name,status] # edited\n    limit: 3\n`;
  expect(writeView(s,"order",["due"])).toBe(s.replace('    order: [file.name,status] # edited\n','    order:\n      - due\n'));
 });
+for (const space of ["\t", "\u00a0"]) {
+ const name = space + "Inbox";
+ const views = `views:\n- type: table\n  name: |-\n      ${name}\n    # Keep\n  order: [file.name]\n`;
+ it(`adds a view after scalar text starting with ${space.charCodeAt(0)}`, () => {
+  const output = addView(views, "Next");
+  expect(output).toBe(views + "- type: table\n  name: Next\n");
+  expect(readYaml(output).views).toEqual([{type:"table", name, order:["file.name"]}, {type:"table", name:"Next"}]);
+ });
+ it(`replaces properties containing scalar text starting with ${space.charCodeAt(0)}`, () => {
+  const source = `properties:\n  status:\n    displayName: |-\n      ${name}\n    # Keep\n` + views;
+  const properties = {status:{displayName:"New"}};
+  const output = writeTop(source, "properties", properties);
+  expect(output).toBe("properties:\n  status:\n    displayName: New\n    # Keep\n" + views);
+  expect(readYaml(output)).toEqual({properties, views:readYaml(views).views});
+ });
+}

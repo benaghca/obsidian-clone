@@ -160,7 +160,8 @@ describe("Cinder .base corpus", () => {
   it("records the shapes Cinder reads and Grove does not take", () => {
     expect(() => baseModel(read("gap-string-groupby.base"))).toThrow(/groupBy requires a property/);
     expect(rewriteSame(read("gap-string-groupby.base"))).toBe(read("gap-string-groupby.base"));
-    expect(() => baseModel(read("gap-block-scalar.base"))).toThrow(/Unsupported YAML/);
+    // A gap until S1208 TD.
+    expect(() => baseModel(read("gap-block-scalar.base"))).not.toThrow();
     for (const name of ["gap-filter-bool.base", "gap-filter-list.base"]) {
       const model = baseModel(read(name));
       expect([...model.notices], name).toEqual(["Unsupported filter tree"]);

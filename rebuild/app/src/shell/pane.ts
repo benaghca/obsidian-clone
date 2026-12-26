@@ -22,6 +22,7 @@ import { editAt, readingMode } from "../editor/render";
 import { canPlayMedia, MEDIA_PLAY_FAIL, mediaFailText, NO_PLAYER } from "../media";
 import { fileName, isNoteFile, isUnder, noteName, parentDir, viewFileExt } from "../paths";
 import { createPdfFrame, showPdf } from "../pdfFrame";
+import { pdfAt } from "../pdfPlace";
 import { type Group, type Tab, tabTitle, type ViewType } from "../tabs";
 import type { Workspace } from "../workspace";
 import { dragPointer, fieldError, h, iconButton } from "./dom";
@@ -714,8 +715,9 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       shownPdf = null;
       pdfView.replaceChildren();
     }
-    function renderPdf(path: string | null) {
-      if (shownPdf?.path === path) return;
+    /** `page`: the page to open at. Without one the viewer goes back to where that file was left. */
+    function renderPdf(path: string | null, page?: number) {
+      if (shownPdf?.path === path && !page) return;
       stopPdf();
       if (!path) return;
       const show = (held: ReturnType<typeof ws.embeds.media>) => {
@@ -725,7 +727,8 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
             if (shownPdf?.held !== held) return;
             pdfFrame.title = fileName(path);
             pdfView.replaceChildren(pdfFrame);
-            showPdf(pdfFrame, url);
+            showPdf(pdfFrame, pdfAt(url, page));
+            page = undefined;
           },
           (err) => {
             if (shownPdf?.held !== held) return;
@@ -808,7 +811,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       pdfView.hidden = !pdfPath;
       renderImage(image);
       renderMedia(mediaPath, mediaKindNow);
-      renderPdf(pdfPath);
+      renderPdf(pdfPath, pdfPath ? ws.takePdfPage(tab) : undefined);
       for (const child of [...leaf.children]) if (child.classList.contains("graph-view") && child !== graph?.el) child.remove();
       if (graph && graph.el.parentElement !== leaf) leaf.append(graph.el);
       const pathChanged = path !== titlePath;

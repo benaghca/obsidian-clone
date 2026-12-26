@@ -11,6 +11,7 @@
 // local graph, file-recovery timing) stay in .grove. Free of the DOM so it
 // can be tested on its own.
 
+import { applyTreeOp, type BookmarkTreeOp, isTreeOp } from "./bookmarkTree";
 import { CORE_PLUGINS, type FileName } from "./schema";
 
 /** One of Grove's settings files that Obsidian has too (bookmarks.json, hotkeys.json and types.json included). */
@@ -97,7 +98,8 @@ export function readObsidian(file: SharedFile, parsed: unknown, groveKeys: reado
 export type BookmarkOp =
   | { op: "add"; item: { type: "file" | "folder"; ctime: number; path: string } }
   | { op: "remove"; path: string }
-  | { op: "move"; from: string; to: string };
+  | { op: "move"; from: string; to: string }
+  | BookmarkTreeOp;
 
 /** What Grove changed in one shared file since it was last written. */
 export interface Changes {
@@ -209,7 +211,8 @@ export function applyBookmarkOps(items: unknown[], ops: readonly BookmarkOp[]): 
       return [Array.isArray(item.items) ? { ...item, items: walk(item.items, fn) } : item];
     });
   for (const change of ops) {
-    if (change.op === "add") {
+    if (isTreeOp(change)) list = applyTreeOp(list, change);
+    else if (change.op === "add") {
       let found = false;
       walk(list, (item) => {
         if (plain(item, change.item.path)) found = true;

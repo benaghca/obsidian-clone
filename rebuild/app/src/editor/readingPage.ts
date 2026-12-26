@@ -1,4 +1,5 @@
-// Page Down / Page Up in Reading view page the note by a screen, as Obsidian's reading view does.
+// Page Down / Page Up in Reading view page the note by a screen, as Obsidian's reading view does,
+// and Ctrl+Home and Ctrl+End go to its ends.
 // The note scrolls in the view around the editor (the inline title scrolls with it), so
 // CodeMirror's page motion, which moves the caret by the window's height and then scrolls only
 // enough to show it, moved Reading view an unpredictable amount (+377px, then +753px, then
@@ -75,6 +76,14 @@ export const readingPaging = Prec.highest(
   ViewPlugin.fromClass(Paging, {
     eventHandlers: {
       keydown(event) {
+        // The very top, title and all, and the very end, footnotes too: moving the caret to the text's ends left them out of view.
+        if ((event.key === "Home" || event.key === "End") && event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+          this.stop();
+          const scroller = scrollerOf(this.view);
+          if (scroller) scroller.scrollTop = event.key === "Home" ? 0 : scroller.scrollHeight;
+          event.preventDefault();
+          return true;
+        }
         if ((event.key !== "PageDown" && event.key !== "PageUp") || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
         if (!this.page(event.key === "PageDown")) return false;
         event.preventDefault();

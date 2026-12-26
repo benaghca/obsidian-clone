@@ -36,6 +36,7 @@ import {
   type SettingsOf,
   type StoredHotkey,
 } from "./schema";
+import { isTreeOp } from "./bookmarkTree";
 import {
   applyBookmarkOps,
   type BookmarkOp,
@@ -427,7 +428,10 @@ export class SettingsStore {
   /** Add, remove or move bookmarks. The change is replayed onto the file as it is when written. */
   editBookmarks(ops: BookmarkOp[]) {
     if (!ops.length) return;
-    this.bookmarkList = applyBookmarkOps(this.bookmarkList, ops);
+    const next = applyBookmarkOps(this.bookmarkList, ops);
+    // Nothing could be done with the list as it is on screen: nothing to replay later either.
+    if (next === this.bookmarkList && ops.every(isTreeOp)) return;
+    this.bookmarkList = next;
     if (this.obsidian) this.stage("bookmarks.json", { values: new Map(), bookmarks: ops });
     this.share("bookmarks.json", "items", ops);
     this.changed("bookmarks.json", "items");
@@ -550,12 +554,24 @@ export class SettingsStore {
     if (result.ok) {
       if (!obsidianPending(source, shared)) {
         this.recordVersions(source, committed);
+        if (shared === "bookmarks.json" && result.text && source === (pageVault() || backendRoot())) this.adoptBookmarks(result.text);
         this.landed(file);
       } else this.retryLater(file);
       return;
     }
     // Shown by reportObsidian, which every write of the file reaches (a replay's too).
     this.retryLater(file);
+  }
+
+  /**
+   * The bookmarks as they were written: with what another window or Obsidian changed meanwhile, and without an
+   * edit that could not be made on that (bookmarkTree.ts), which would else look done until the next start.
+   */
+  private adoptBookmarks(text: string) {
+    const { items } = JSON.parse(text) as { items?: unknown };
+    if (!Array.isArray(items) || JSON.stringify(items) === JSON.stringify(this.bookmarkList)) return;
+    this.bookmarkList = items;
+    this.changes.emit("bookmarks.json", "items");
   }
 
   /**

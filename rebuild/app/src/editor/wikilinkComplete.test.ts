@@ -22,7 +22,7 @@ test("frontmatter is excluded from block choices", () => {
 test("standalone IDs navigate to and embed the whole quoted/code block, including blank code lines", () => {
   for (const block of ['> Quote\n> body', '```js\ncode\n\nmore code\n```']) {
     const text = `Intro.\n\n${block}\n\n^target\n\nAfter.`;
-    expect(headingPos(document(text), '^target')).toBe(text.indexOf(block));
+    expect(headingPos(EditorState.create({ doc: text }), '^target')).toBe(text.indexOf(block));
     expect(embedSection(text, '^target')?.text).toBe(block);
   }
 });
@@ -33,7 +33,7 @@ test("same-note heading links honor relative and Markdown link settings without 
 });
 
 test("an orphan standalone ID cannot crash navigation or embedding", () => {
-  expect(headingPos(document("^target"), "^target")).toBe(0);
+  expect(headingPos(EditorState.create({ doc: "^target" }), "^target")).toBe(0);
   expect(embedSection("^target", "^target")).toEqual({ text: "", line: 0 });
 });
 

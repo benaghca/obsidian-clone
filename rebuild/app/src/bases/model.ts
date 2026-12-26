@@ -1,12 +1,12 @@
 import type { FileEntry } from "../api";
-import type { Property } from "../editor/frontmatter";
+import { sameName, type Property } from "../editor/frontmatter";
 import { compareNames, isNoteFile, noteName, parentDir } from "../paths";
 import { parseDate } from "./dates";
-import { expression, isFormulaError, testExpression, type Context, type Expression, type Value } from "./expression";
+import { expression, isFormulaError, shownValue, testExpression, type Context, type Expression, type Value } from "./expression";
 import { mapping, readYaml, type Yaml } from "./yaml";
 import { parseGroupBy, sortWork } from "./groups";
 import { parseSummaryPlan } from "./summaries";
-export interface Row { file: FileEntry; props: Property[]; tags: string[]; hasLink(link: string): boolean; /** The note `this` reads: the one a base is embedded in, or the base file in its own tab. */ host?: Row }
+export interface Row { file: FileEntry; props: Property[]; /** The landing count `props` were read at (propertyIndex). */ readAt?: number; tags: string[]; hasLink(link: string): boolean; /** The note `this` reads: the one a base is embedded in, or the base file in its own tab. */ host?: Row }
 
 /** Files a Base lists: notes, `.md` in any case, that are not excluded. */
 export function baseNoteFiles(files: readonly FileEntry[], excluded: (path: string) => boolean): FileEntry[] {
@@ -15,6 +15,12 @@ export function baseNoteFiles(files: readonly FileEntry[], excluded: (path: stri
 const FILE_LABELS: Record<string, string> = {"file.name":"file name", "file.basename":"basename", "file.ctime":"created time", "file.mtime":"modified time", "file.ext":"file extension", "file.folder":"folder", "file.path":"file path", "file.size":"file size", "file.tags":"file tags"};
 export const propertyId = (key: string) => /^(file|formula)\./.test(key) ? key : `note.${noteKey(key)}`;
 export const noteKey = (key: string) => key.replace(/^note\./, "");
+/** A note's property by its own name, taken literally (`note.due` is a name too): in any case, as the Properties block's are; this spelling first. */
+export function propNamed(props: readonly Property[] | null | undefined, name: string): Property | undefined {
+  return props?.find(p => p.key === name) ?? props?.find(p => sameName(p.key, name));
+}
+/** A note's property for a column's ID, whose `note.` isn't part of the name. Never for a name: `note.due` would find `due`. */
+export const propOf = (props: readonly Property[] | null | undefined, id: string) => propNamed(props, noteKey(id));
 export const ROW_HEIGHTS:Record<string,number> = {"":30,medium:60,tall:120,extra:240};
 const canonicalKeys = new Map<string, string>();
 const canonical = (key: string) => {
@@ -46,7 +52,7 @@ interface SortKey { missing: boolean; value: Value; time?: number; dateLike: boo
 function sortKey(value: Value): SortKey {
   const missing = value === null || value === "" || Array.isArray(value) && !value.length;
   const dateLike = typeof value === "string" && DATE_LIKE.test(value);
-  return { missing, value, dateLike, time: dateLike ? parseDate(value as string)?.time : undefined, text: String(value ?? "") };
+  return { missing, value, dateLike, time: dateLike ? parseDate(value as string)?.time : undefined, text: shownValue(value ?? "") };
 }
 /** The table's order between two values that are both filled: numbers, ISO dates, then text by locale. */
 function compareKeys(a: SortKey, b: SortKey): number {
@@ -161,9 +167,8 @@ export function baseModel(source: string, viewIndex = 0) {
       } else if (key.startsWith("file.")) {
         value = fileFact(row, key);
       } else {
-        const name = noteKey(key);
         // CAS preserves the written key's case; read that same property after a move.
-        const p = row.props.find(p => p.key === name) ?? row.props.find(p => p.key.toLowerCase() === name.toLowerCase());
+        const p = propOf(row.props, key);
         if (p && p.type !== "unknown") value = p.type === "number" && p.value !== "" ? Number(p.value) : p.value;
       }
       values.set(key, value); return value;

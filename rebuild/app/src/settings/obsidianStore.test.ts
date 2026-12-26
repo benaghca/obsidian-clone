@@ -938,6 +938,95 @@ test("bookmarks: Obsidian's groups, searches and heading bookmarks survive an ad
   untouchedExcept("bookmarks.json");
 });
 
+test("bookmarks: a rename carries a note's heading bookmark too, when that is its only one (S1208 TG)", async () => {
+  await openVault();
+  let moved: (swap: (path: string) => string) => void = () => {};
+  new Bookmarks({ vault: { path: "/vault-a", files: [], entry: () => null }, onMove: (fn: typeof moved) => { moved = fn; } } as never);
+  moved((path) => (path === "People/Ada.md" ? "People/Ada Park.md" : path));
+  await settle();
+  const [, people] = JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  expect(people.items).toEqual([{ type: "folder", ctime: 1733600000002, path: "People" }, { type: "file", ctime: 1733600000003, path: "People/Ada Park.md", subpath: "#Notes" }]);
+});
+
+test("bookmarks: the view's tree has groups, titles, headings and searches, without what is gone", async () => {
+  await openVault();
+  const entry = (path: string) => (path === "People/Ada.md" ? { path, is_dir: false } : undefined);
+  const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry }, onMove: () => {} } as never);
+  bookmarks.load();
+  const named = (nodes: ReturnType<typeof bookmarks.tree>): unknown => nodes.map((n) => [n.kind, n.label, ...(n.children ? [named(n.children)] : [])]);
+  // The folder "People" and the note "Inbox/Start.md" are not in this vault: left out, and kept in the file.
+  expect(named(bookmarks.tree())).toEqual([["group", "People", [["heading", "Ada#Notes"]]], ["search", "tag:#todo"]]);
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "To do" });
+  await settle();
+  expect(named(bookmarks.tree())).toEqual([["group", "People", [["heading", "Ada#Notes"]]], ["search", "To do"]]);
+  expect(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items.map((i: { path?: string; title?: string }) => i.title ?? i.path)).toEqual(["Inbox/Start.md", "People", "To do"]);
+});
+
+test("bookmarks: what another app does to a group between an edit and its save is never lost with it (S1208 TG r1)", async () => {
+  const file = (path: string) => ({ type: "file", ctime: 7, path });
+  const open = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }));
+    await settings.load();
+    const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry: (path: string) => (path === "Gone.md" ? undefined : { path, is_dir: false }) }, onMove: () => {} } as never);
+    bookmarks.load();
+    return bookmarks;
+  };
+  const written = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }));
+    await settle();
+    return JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  };
+  await openVault();
+  const work = { type: "group", ctime: 1, title: "Work" };
+  // An empty group removed here, filled there.
+  let bookmarks = await open([file("A.md"), { ...work, items: [] }]);
+  expect(bookmarks.edit({ op: "drop", item: bookmarks.tree()[1].ref })).toBe(true);
+  const filled = [file("A.md"), { ...work, items: [file("New.md")] }];
+  expect(await written(filled)).toEqual(filled);
+  // And the view has it again.
+  expect(settings.bookmarks).toEqual(filled);
+  // An entry moved into a group here, which there can't be read any more.
+  bookmarks = await open([file("A.md"), { ...work, items: [] }]);
+  bookmarks.edit({ op: "place", item: bookmarks.tree()[0].ref, into: bookmarks.tree()[1].ref, before: null });
+  const broken = [file("A.md"), { ...work, items: "?" }];
+  expect(await written(broken)).toEqual(broken);
+  // A group says how much it holds, shown or not.
+  bookmarks = await open([{ ...work, items: [file("Gone.md"), { type: "plugin-thing" }, { type: "group", ctime: 2, title: "In", items: [file("A.md")] }] }]);
+  expect(bookmarks.tree()[0]).toMatchObject({ holds: 4, children: [{ holds: 1 }] });
+  expect(bookmarks.tree()[0].children).toHaveLength(1);
+});
+
+test("bookmarks: a new group named at once is made once when its edits are written twice; two made in the same moment stay two (S1208 TG r2)", async () => {
+  const storage = fakeStorage();
+  setBackendRoot("/vault-a");
+  await openVault();
+  disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ type: "file", ctime: 7, path: "A.md" }] }));
+  await settings.load();
+  const bookmarks = new Bookmarks({ vault: { path: "/vault-a", files: [], entry: (path: string) => ({ path, is_dir: false }) }, onMove: () => {} } as never);
+  bookmarks.load();
+  bookmarks.add({ type: "group", items: [], title: "New group" });
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "Work" });
+  bookmarks.edit({ op: "place", item: bookmarks.tree()[0].ref, into: bookmarks.tree()[1].ref, before: null });
+  // Grove's clock stands still here.
+  bookmarks.add({ type: "group", items: [], title: "New group" });
+  bookmarks.edit({ op: "title", item: bookmarks.tree()[1].ref, title: "Play" });
+  const left = handoffKeys(storage).map((key) => [key, storage.map.get(key)!] as const);
+  expect(left).toHaveLength(5);
+  await settle();
+  expect(handoffKeys(storage)).toEqual([]);
+  const text = disk.obsidian!.get("bookmarks.json")!;
+  const items = JSON.parse(text).items as { title: string; ctime: number; items: { path: string }[] }[];
+  expect(items.map((g) => [g.title, g.items.map((i) => i.path)])).toEqual([["Work", ["A.md"]], ["Play", []]]);
+  expect(items[0].ctime).not.toBe(items[1].ctime);
+  // As if Grove had stopped before it could note that they were written: the next start has the same edits again.
+  for (const [key, value] of left) storage.map.set(key, value);
+  restoreDurableHandoff();
+  await settings.load();
+  expect(settings.bookmarks).toEqual(items);
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.obsidian!.get("bookmarks.json")).toBe(text);
+});
+
 test("graph settings go to Obsidian's graph.json; the local graph's stay in .grove", async () => {
   await openVault();
   settings.set("graph.json", "showArrow", true);
