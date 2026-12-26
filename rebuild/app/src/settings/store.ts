@@ -137,10 +137,12 @@ export class SettingsStore {
    * share a path do not cancel each other. The path key still carries that placement, so an older
    * removal of the path loses to it. An identical snapshot records those floors too: the batches
    * stay, and without them an older removal replays first and the placement has nothing to move.
-   * A later sibling placed into the same group is part of that check, so the earlier place still
-   * floors. A placement into a removed group, including one nested inside the drop, is rejected
-   * as an insert is. So is an older placement that takes an entry out of that group, or out of a
-   * group inside it: replayed first, it changes what the drop held.
+   * Any later op the snapshot contains is part of that check, a place, an insert, an add or a
+   * title of what those added, so a sibling that landed after the place does not cost it the
+   * floor. A placement into a removed group, including one nested inside the drop, is rejected
+   * as an insert is. So is any older op that rewrites an entry the drop took, or the group's own
+   * title: replayed first, it changes what the drop held, or the entry the drop names, and the
+   * group comes back.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /** Changes heard before load() is done, to apply on top of what it reads. Null once it is. */
@@ -622,10 +624,11 @@ export class SettingsStore {
    * placement and the path floor that records it. Otherwise a delayed older insert into a dropped
    * group changes what the group holds, and the drop no longer applies; an older removal of a placed
    * path replays first and the placement has nothing left to move. A placement is contained when
-   * replaying it with the later placements into the same group leaves the snapshot as it is, so a
-   * sibling placed after it does not cost it that floor. A placement into a removed group, or into a
-   * group inside it, is rejected the same way as an insert. An older placement that takes an entry
-   * out of a removed group, directly or from a group inside it, is rejected too. A placement floor
+   * replaying it with every later op the snapshot contains leaves the snapshot as it is, so a
+   * sibling inserted, added or placed after it does not cost it that floor. A placement into a
+   * removed group, or into a group inside it, is rejected the same way as an insert. Any older op
+   * that rewrites an entry taken with that group, or renames the group, is rejected too: it would
+   * change what the drop held, or the entry the drop names. A placement floor
    * is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -634,7 +637,7 @@ export class SettingsStore {
     const before = JSON.stringify(this.bookmarkList);
     // The list on screen is already this snapshot, so the batches still rebuild it. Replaying them onto it would apply them twice.
     // A covered removal still leaves its absence floor, including every group inside a drop and each entry those groups held.
-    // A covered placement leaves its floor too, and the path floor, so an older removal cannot delete it. A later sibling place is part of that.
+    // A covered placement leaves its floor too, and the path floor, so an older removal cannot delete it. A later sibling op is part of that.
     if (before === JSON.stringify(items)) {
       this.noteCoveredBookmarkFloors(items, true);
       return;
@@ -667,10 +670,19 @@ export class SettingsStore {
     // Absence does not otherwise supersede a placement, so the destination check does that itself.
     const removal = destinationRemovalKey(op);
     if (removal !== null && blocked(removal, true)) return true;
-    // A place that takes an entry out of a removed group, or out of a group inside it, changes
-    // what that group held. Replayed before the drop, the drop's holds no longer match and the
-    // group comes back. The entry's own key does not carry that: absence there does not reject a placement.
-    return op.op === "place" && memberFloorKeys(op.item.sig).some((key) => blocked(key, true));
+    // Anything older that rewrites an entry a drop took changes what that group held, so the drop's
+    // holds no longer match and the group comes back. A title, a place, a removal, a move or a drop
+    // of the entry. The entry's own key does not carry that: absence there does not reject a placement.
+    // An insert is rejected by the destination check above: it changes the group by aiming at it.
+    // A title of the removed group itself changes the entry the drop names, and the drop misses it.
+    const olderAbsence = (key: string) => {
+      const floor = this.bookmarkFloor.get(key)?.get("absence");
+      return !!floor && bookmarkOrderBefore(order, floor);
+    };
+    if (descendantMutationKeys(op).some(olderAbsence)) return true;
+    if (op.op !== "title") return false;
+    const named = groupRemovalKey(itemFromSig(op.item.sig));
+    return named !== null && olderAbsence(named);
   }
 
   /** `change` without ops a covered effect already supersedes, or null when nothing is left. */
@@ -710,15 +722,15 @@ export class SettingsStore {
    * `absenceAndPlacementOnly` stores removals and placements, and nothing else. An identical snapshot
    * keeps its batches. Removal floors stop a delayed insert from undoing a drop. A placement floor,
    * and the path floor recorded with it, stop an older removal from deleting the bookmark that place
-   * landed. A later placement into the same group is counted with the earlier one, so the earlier
-   * floor is not lost when the snapshot has the sibling after it.
+   * landed. Every later op the snapshot contains is counted with the earlier place, so the earlier
+   * floor is not lost when a sibling insert, add or place lands after it.
    * Returns the ops the snapshot contains.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): Set<BookmarkOp> {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
     const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
     // The list the window held, so a covered op can be told from one that never applied.
-    // Uncovered batches are walked too: a later sibling place still explains an earlier one's position.
+    // Uncovered batches are walked too: a later op the snapshot contains still explains an earlier place.
     let memory = structuredClone(this.bookmarkBase) as unknown[];
     const steps: { change: SharedChange; op: BookmarkOp; index: number; before: unknown[]; after: unknown[]; covered: boolean }[] = [];
     for (const change of ordered) {
@@ -734,19 +746,18 @@ export class SettingsStore {
       }
       memory = cursor;
     }
-    const placeContained = placementsContainedWithSiblings(steps, snapshot);
+    const landedOps = effectsContained(steps, snapshot);
     const contained = new Set<BookmarkOp>();
     for (const step of steps) {
-      if (!step.covered) continue;
-      const landed = step.op.op === "place" ? placeContained.has(step.op) : bookmarkEffectContained(step.op, step.before, step.after, snapshot);
-      if (!landed) continue;
+      if (!step.covered || !landedOps.has(step.op)) continue;
       contained.add(step.op);
       // Placements too: an identical snapshot used to remember only removals, so an older removal
       // of the placed path replayed first and the placement lost its target.
       if (!absenceAndPlacementOnly || effectsOf(step.op).includes("absence") || step.op.op === "place") this.raiseBookmarkFloor(step.change, step.op, step.index);
       // The group is gone, and so is every group it held. An older insert into one of them would
       // otherwise land at the root, because the target is no longer there. Every entry inside is
-      // remembered too, so an older place cannot take one out and change what the drop held.
+      // remembered too, so an older edit cannot change what the drop held: a place, a title, a
+      // removal, a move or a drop of one of those entries.
       if (step.op.op === "drop") {
         const order = this.bookmarkOrder(step.change, step.op, step.index);
         this.raiseEffectFloor(descendantGroupKeys(step.before, step.op), ["absence"], order);
@@ -1034,7 +1045,8 @@ function groupRemovalKey(item: Record<string, unknown> | null): string | null {
  * Floor keys for every entry inside a dropped group, nested groups included.
  * A placement names the entry by creation time and every field but the title. The key is not the
  * entry's own: absence on that key does not reject a placement, and a removal of the entry itself
- * must not. These keys exist so an older place out of the removed group can be rejected.
+ * must not. A file or folder also records its path, so an older removal or move of that path can
+ * be rejected. These keys exist so an older edit cannot change what the drop held.
  */
 function removedGroupMemberKeys(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>): string[] {
   const identity = itemFromSig(op.item.sig);
@@ -1045,6 +1057,10 @@ function removedGroupMemberKeys(before: readonly unknown[], op: Extract<Bookmark
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
       keys.push(...memberFloorKeys(bookmarkSignature(item)));
+      if ((item.type === "file" || item.type === "folder") && typeof item.path === "string") {
+        keys.push(memberPathKey(item.path));
+        if (typeof item.subpath !== "string" || item.subpath === "") keys.push(memberPlainKey(item.path));
+      }
       if (Array.isArray(item.items)) collect(item.items);
     }
   };
@@ -1066,6 +1082,27 @@ function removedGroupMemberKeys(before: readonly unknown[], op: Extract<Bookmark
 /** An entry a drop took with its group, as a placement of that entry looks it up. */
 function memberFloorKeys(sig: string): string[] {
   return placementKeys(sig).map((key) => `member:${key}`);
+}
+
+/** Path of a file or folder a drop took. A move of that path rewrites the entry wherever it sits. */
+function memberPathKey(path: string): string {
+  return `member-path:${path}`;
+}
+
+/** Path of a plain file or folder a drop took. A removal matches that path and no heading. */
+function memberPlainKey(path: string): string {
+  return `member-plain:${path}`;
+}
+
+/**
+ * Keys of an entry a drop took, when `op` would rewrite that entry and so change what the group held.
+ * An insert is not one of these: it changes the group by naming it, which `destinationRemovalKey` checks.
+ */
+function descendantMutationKeys(op: BookmarkOp): string[] {
+  if (op.op === "title" || op.op === "drop" || op.op === "place") return memberFloorKeys(op.item.sig);
+  if (op.op === "remove") return [memberPlainKey(op.path)];
+  if (op.op === "move") return [memberPathKey(op.from)];
+  return [];
 }
 
 /** The dropped group and every group inside it in the list from before the drop. */
@@ -1241,53 +1278,122 @@ function insertedBookmarkPresent(items: readonly unknown[], item: Record<string,
  * replay finds those by every field but the title. The same list object means the entry or the group
  * could not be resolved, so the place did not land and has to stay.
  *
- * `subsequent` is every later placement into the same group that the snapshot also contains, in
- * replay order. Replaying this place alone appends it after those siblings. Replaying them after
- * it puts the snapshot back, which is what landed.
+ * `subsequent` is every later op the snapshot also contains, in replay order. Replaying this place
+ * alone appends it after siblings those ops added. Entries they introduced are taken out first, then
+ * the place and those ops are replayed, which puts the snapshot back when that is what landed.
  */
 function placedEffectContained(op: Extract<BookmarkOp, { op: "place" }>, snapshot: unknown[], subsequent: readonly BookmarkOp[] = []): boolean {
   const placed = applyBookmarkOps(snapshot, [op]);
   if (placed === snapshot) return false;
-  const projected = subsequent.length ? applyBookmarkOps(placed, subsequent) : placed;
-  return stableJson(projected) === stableJson(snapshot);
+  if (!subsequent.length || stableJson(placed) === stableJson(snapshot)) return stableJson(placed) === stableJson(snapshot);
+  const introduced = introducedBy(subsequent).filter((it) => !introducesPlacedItem(op, it));
+  const reduced = introduced.length ? withoutIntroduced(snapshot, introduced) : snapshot;
+  const again = reduced === snapshot ? placed : applyBookmarkOps(reduced, [op]);
+  if (again === reduced) return false;
+  return stableJson(applyBookmarkOps(again, subsequent)) === stableJson(snapshot);
 }
 
 /**
- * Placements the snapshot contains, once later placements into the same group are replayed with them.
- * A place that did not change the list the window held is not one of them, and is not a sibling either.
+ * Ops the snapshot contains. A place is judged with every later contained op, so an insert, an add
+ * or a title after it does not hide the place. An op that did not change the list the window held
+ * is not one of them.
  */
-function placementsContainedWithSiblings(
+function effectsContained(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   snapshot: unknown[],
 ): Set<BookmarkOp> {
-  const places = steps.filter((step): step is { op: Extract<BookmarkOp, { op: "place" }>; before: unknown[]; after: unknown[] } =>
-    step.op.op === "place" && stableJson(step.before) !== stableJson(step.after));
-  const byDest = new Map<string, typeof places>();
-  for (const step of places) {
-    const key = placementDestinationKey(step.op);
-    const list = byDest.get(key);
-    if (list) list.push(step);
-    else byDest.set(key, [step]);
-  }
+  const changed = steps.filter((step) => stableJson(step.before) !== stableJson(step.after));
   const contained = new Set<BookmarkOp>();
-  for (const group of byDest.values()) {
-    const later: BookmarkOp[] = [];
-    for (let i = group.length - 1; i >= 0; i--) {
-      const op = group[i].op;
-      if (placedEffectContained(op, snapshot, later)) {
-        contained.add(op);
-        later.unshift(op);
-      }
-    }
+  const later: BookmarkOp[] = [];
+  for (let i = changed.length - 1; i >= 0; i--) {
+    const step = changed[i];
+    const landed = step.op.op === "place"
+      ? placedEffectContained(step.op, snapshot, later)
+      : bookmarkEffectContained(step.op, step.before, step.after, snapshot);
+    if (!landed) continue;
+    contained.add(step.op);
+    later.unshift(step.op);
   }
   return contained;
 }
 
-/** The group a placement was aimed at. Null is the root. A group's creation time survives a rename. */
-function placementDestinationKey(op: Extract<BookmarkOp, { op: "place" }>): string {
-  if (!op.into) return "root";
-  const into = itemFromSig(op.into.sig);
-  return (into && groupRemovalKey(into)) || `sig:${op.into.sig}`;
+/** An entry a later insert or add put into the list, followed through a move of its path. */
+type Introduced = { kind: "tree"; item: Record<string, unknown> } | { kind: "plain"; path: string; ctime: number };
+
+function introducedBy(subsequent: readonly BookmarkOp[]): Introduced[] {
+  const items: Introduced[] = [];
+  for (const op of subsequent) {
+    if (op.op === "insert") items.push({ kind: "tree", item: { ...op.item } });
+    else if (op.op === "add") items.push({ kind: "plain", path: op.item.path, ctime: op.item.ctime });
+    else if (op.op === "move") {
+      for (const it of items) {
+        if (it.kind === "plain" && it.path === op.from) it.path = op.to;
+        else if (it.kind === "tree" && it.item.path === op.from && (it.item.type === "file" || it.item.type === "folder")) it.item = { ...it.item, path: op.to };
+      }
+    } else if (op.op === "remove") {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        const gone = it.kind === "plain" ? it.path === op.path : (it.item.type === "file" || it.item.type === "folder") && it.item.path === op.path && !it.item.subpath;
+        if (gone) items.splice(i, 1);
+      }
+    } else if (op.op === "drop") {
+      const ident = itemFromSig(op.item.sig);
+      if (!ident) continue;
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (it.kind === "tree" && treeItemMatches(it.item, ident)) items.splice(i, 1);
+      }
+    }
+  }
+  return items;
+}
+
+/** True when `it` is the bookmark `op` moves, so stripping it would leave the place with nothing to find. */
+function introducesPlacedItem(op: Extract<BookmarkOp, { op: "place" }>, it: Introduced): boolean {
+  const ident = itemFromSig(op.item.sig);
+  if (!ident) return false;
+  if (it.kind === "tree") return treeItemMatches(it.item, ident);
+  return ident.path === it.path && ident.ctime === it.ctime && !ident.subpath;
+}
+
+/** The same entry an insert would refuse to add again, creation time included when both name one. */
+function treeItemMatches(got: Record<string, unknown>, target: Record<string, unknown>): boolean {
+  if (bookmarkSignature(got) === bookmarkSignature(target)) return true;
+  if (!sameBookmark(got, target)) return false;
+  return got.ctime == null || target.ctime == null || got.ctime === target.ctime;
+}
+
+/** `snapshot` without entries `introduced` names, one each. The list itself when none of them are there. */
+function withoutIntroduced(snapshot: unknown[], introduced: readonly Introduced[]): unknown[] {
+  let list = snapshot;
+  for (const it of introduced) {
+    list = it.kind === "plain"
+      ? removeFirst(list, (item) => (item.type === "file" || item.type === "folder") && item.path === it.path && !item.subpath && item.ctime === it.ctime)
+      : removeFirst(list, (item) => treeItemMatches(item, it.item));
+  }
+  return list;
+}
+
+function removeFirst(items: readonly unknown[], match: (item: Record<string, unknown>) => boolean): unknown[] {
+  let removed = false;
+  const walk = (list: readonly unknown[]): unknown[] => {
+    const out: unknown[] = [];
+    for (const raw of list) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        out.push(raw);
+        continue;
+      }
+      const item = raw as Record<string, unknown>;
+      if (!removed && match(item)) {
+        removed = true;
+        continue;
+      }
+      out.push(Array.isArray(item.items) ? { ...item, items: walk(item.items) } : raw);
+    }
+    return out;
+  };
+  const next = walk(items);
+  return removed ? next : (items as unknown[]);
 }
 
 /**

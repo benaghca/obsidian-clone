@@ -201,3 +201,7 @@ An ordinary flush, where the written list is already the one on screen, also rec
 ## Reconciliation r9
 
 A placement keeps its floor when a later sibling is placed into the same group before the flush. The file holds both, in the order they were placed, and an older removal of the earlier one does not delete it. Dropping a group also rejects an older placement that would take an entry out of that group, or out of a group inside it. A newer placement, and an older one that does not touch the dropped group, still apply.
+
+## Reconciliation r10
+
+A landed placement keeps its floor when any later sibling op is in the same flush, not only a later placement. An insert into the group, an add at the end of the list, or a title of that new sibling is replayed with the place, so the file comes back as it was written and an older removal of the placed bookmark does not delete it. Dropping a group rejects every older edit that would change what the group held or the name the drop was aimed at: a title, a removal, a move or a drop of an entry inside it, directly or in a group inside it, a title of the group, and an insert aimed at it. A newer edit, and an older one outside the dropped group, still apply.
