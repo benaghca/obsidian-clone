@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6, r7, r8, r9, r10, r11).
+ * same as another. No link is written there (review r4, r5, r6, r7, r8, r9, r10, r11, r12).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -30,8 +30,9 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
  * given twice in one map, including one that `\U` spells in eight digits or `!!str` keeps as a string (`TrUe` is that
- * string, not true), a flow key has no colon, a key is an alias, a key's tag is not `!!str`, or two names are one once
- * a no-break space is kept (`Plan\u00A0` and `"Plan\u00A0"`).
+ * string, not true), a flow key has no colon, a key is an alias, a key's tag is not `!!str`, two names are one once
+ * a no-break space is kept (`Plan\u00A0` and `"Plan\u00A0"`), or an overflow is the same infinity (`1e400` and `+1e400`,
+ * or either and `.inf`). A hex or octal value that does not fit is refused.
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -60,7 +61,9 @@ function scan(lines: readonly string[]): Span[][] | null {
     const quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
     // Some plain names have more than one spelling: `~` and `Null`, `True` and `TRUE`, `1` and `1.0`. A string tag does not use those.
     // `TrUe`, `0X10` and `0b10` are not among them: they stay as written, the same as `!!str` keeps them (review r10).
-    const plain = asString ? text : coreKey(text);
+    // `1e400` is `.inf`, so it matches `+1e400` and `.inf`. A value that still does not fit is refused (review r12).
+    const plain = quoted || asString ? text : coreKey(text);
+    if (plain === null) { sure = false; return; }
     const name = quoted ? fromYaml(text.slice(1, -1), quoted) : plain;
     // No name on this line, one that is an alias, a list or a map, one given twice, or one with an escape that is not read here.
     if (/^(?:$|[*[{])/.test(text) || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;
@@ -237,21 +240,54 @@ const separated = (text: string) => text.replace(/^[ \t]+|[ \t]+$/g, "");
 /**
  * A plain key as the YAML 1.2 core schema reads it, so two spellings of one value compare.
  * Only the spellings the schema names. `Number` would also fold `0X10`, `0O10`, `0b10` and `0B10`, which are strings there,
- * and then `!!str` of the same letters would not match (review r10). A number this cannot hold stays as written.
+ * and then `!!str` of the same letters would not match (review r10).
+ * A decimal past the largest finite value is infinity. The sign is the spelling's, and the name is `.inf` or `-.inf`,
+ * the same as `.inf` / `+.inf` / `-.inf`. `String(Number("1e400"))` is `"Infinity"`, which would leave `1e400` and
+ * `+1e400` as different names, and neither would match `.inf` (review r12). `.nan` is not infinity. Null: a hex or
+ * octal value that does not fit, which is not read as `.inf`.
  */
 const CORE_NUMBER = /^(?:0x[0-9a-fA-F]+|0o[0-7]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?)$/;
-function coreKey(text: string): string {
+
+/**
+ * A decimal core number too large for a finite value. The order of magnitude is taken from the spelling.
+ * `1e308` is finite and `1e309` is not. Only the boundary, where the first digit sits at `1e308`, is checked with `Number`.
+ */
+function overflows(text: string): boolean {
+  const m = /^([-+]?)(\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE]([-+]?[0-9]+))?$/.exec(text);
+  if (!m) return false;
+  const digits = m[2].replace(/\./, "");
+  if (/^0+$/.test(digits)) return false;
+  let exp = 0;
+  if (m[3]) {
+    const body = m[3].replace(/^[+-]/, "").replace(/^0+/, "");
+    // More than four digits is past 1e9999. A negative one is left to `Number`: it underflows, unless a long mantissa carries it.
+    if (body.length > 4) return !m[3].startsWith("-");
+    exp = Number(m[3]);
+  }
+  const dot = m[2].indexOf(".");
+  const before = dot < 0 ? m[2].length : dot;
+  const exp10 = exp + before - 1 - digits.search(/[1-9]/);
+  if (exp10 > 308) return true;
+  if (exp10 < 308) return false;
+  const n = Number(text);
+  return n === Infinity || n === -Infinity;
+}
+
+function coreKey(text: string): string | null {
   if (/^(?:~|null|Null|NULL)$/.test(text)) return "null";
   if (/^(?:true|True|TRUE)$/.test(text)) return "true";
   if (/^(?:false|False|FALSE)$/.test(text)) return "false";
   const inf = /^([-+]?)(?:\.inf|\.Inf|\.INF)$/.exec(text);
   if (inf) return (inf[1] === "-" ? "-" : "") + ".inf";
   if (/^\.(?:nan|NaN|NAN)$/.test(text)) return ".nan";
-  if (CORE_NUMBER.test(text)) {
-    const n = Number(text);
-    if (isFinite(n)) return String(n);
-  }
-  return text;
+  if (!CORE_NUMBER.test(text)) return text;
+  if (overflows(text)) return (text.startsWith("-") ? "-" : "") + ".inf";
+  const n = Number(text);
+  if (Number.isFinite(n)) return String(n);
+  // A decimal that is still infinite (a long exponent the magnitude check left) is that infinity.
+  // A hex or octal value that does not fit is refused, not read as `.inf`. Anything else is not a number.
+  if (n === Infinity || n === -Infinity) return /^0[xo]/.test(text) ? null : (text.startsWith("-") ? "-" : "") + ".inf";
+  return null;
 }
 
 /** What may follow a backslash in double quotes. */

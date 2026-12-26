@@ -709,7 +709,22 @@ test.each([
   ["a no-break space, the plain key last", `${link}other: {"Plan\\u00A0": 1, Plan\u00A0: 2}\n`],
   ["a no-break space on its own line, the plain key first", `${link}Plan\u00A0: 1\n"Plan\\u00A0": 2\n`],
   ["a no-break space on its own line, the plain key last", `${link}"Plan\\u00A0": 1\nPlan\u00A0: 2\n`],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r11): %s", async (_, lines) => {
+  // `1e400` and `+1e400` are one infinity, in either order. So are `-1e400` and `-.inf`. `.nan` is not (review r12).
+  ["an overflow, the plain key first", `${link}other: {1e400: 1, +1e400: 2}\n`],
+  ["an overflow, the plain key last", `${link}other: {+1e400: 1, 1e400: 2}\n`],
+  ["an overflow on its own line, the plain key first", `${link}1e400: 1\n+1e400: 2\n`],
+  ["an overflow on its own line, the plain key last", `${link}+1e400: 1\n1e400: 2\n`],
+  ["a negative overflow, first", `${link}other: {-1e400: 1, -1e500: 2}\n`],
+  ["a negative overflow, last", `${link}other: {-1e500: 1, -1e400: 2}\n`],
+  ["an overflow and infinity, the number first", `${link}other: {1e400: 1, .inf: 2}\n`],
+  ["an overflow and infinity, the number last", `${link}other: {.inf: 1, 1e400: 2}\n`],
+  ["an overflow and +.inf, the number first", `${link}other: {+1e400: 1, +.inf: 2}\n`],
+  ["an overflow and +.inf, the number last", `${link}other: {+.INF: 1, 1e400: 2}\n`],
+  ["a negative overflow and -.inf, the number first", `${link}other: {-1e400: 1, -.inf: 2}\n`],
+  ["a negative overflow and -.inf, the number last", `${link}other: {-.INF: 1, -1e500: 2}\n`],
+  ["an overflow on the boundary and infinity", `${link}other: {2e308: 1, .inf: 2}\n`],
+  ["an overflow beside infinity on its own line", `${link}1e400: 1\n.inf: 2\n`],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r12): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
@@ -740,6 +755,38 @@ test("a mixed-case spelling the core schema leaves as a string is still followed
   expect((await collision("---\nother: {0X10: 1, 16: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {0X10: 1, 16: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
   vi.mocked(updateNoteText).mockClear();
   expect((await collision("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[Plan]]'\n---\n")).written).toBe("---\nother: {!!str 0b10: 1, 2: 2}\nrelated: '[[O''Brien/Plan]]'\n---\n");
+});
+
+test("an overflow that is not the same value is still followed (S1208 TI review r12)", async () => {
+  // `1e400` is not `-1e400` or `.nan`. `1e308` is finite. A string keeps its spelling, so it is not infinity.
+  const check = async (body: string) => {
+    vi.mocked(updateNoteText).mockClear();
+    const note = `---\n${body}related: '[[Plan]]'\n---\n`;
+    expect((await collision(note)).written, body).toBe(note.replace("[[Plan]]", "[[O''Brien/Plan]]"));
+  };
+  await check("other: {1e400: 1, -1e400: 2}\n");
+  await check("other: {-1e400: 1, 1e400: 2}\n");
+  await check("other: {1e400: 1, .nan: 2}\n");
+  await check("other: {.nan: 1, +1e400: 2}\n");
+  await check("other: {-1e400: 1, .inf: 2}\n");
+  await check("other: {.inf: 1, -1e500: 2}\n");
+  await check("other: {-.inf: 1, 1e400: 2}\n");
+  await check("other: {.nan: 1, .inf: 2}\n");
+  await check("other: {1e308: 1, .inf: 2}\n");
+  await check("other: {.inf: 1, 1e307: 2}\n");
+  await check("other: {1e2: 1, 1e3: 2}\n");
+  await check("other: {0e400: 1, 1: 2}\n");
+  await check("other: {1e-400: 1, .inf: 2}\n");
+  await check("other: {-1e-400: 1, -.inf: 2}\n");
+  await check("other: {1e-10000: 1, -.inf: 2}\n");
+  await check("other: {-1e10000: 1, .inf: 2}\n");
+  await check("other: {!!str 1e400: 1, \"+1e400\": 2}\n");
+  await check("other: {\"+1e400\": 1, !!str 1e400: 2}\n");
+  await check("other: {!!str 1e400: 1, 1e400: 2}\n");
+  await check("other: {1e400: 1, !!str +1e400: 2}\n");
+  await check("other: {\"1e400\": 1, \"+1e400\": 2}\n");
+  await check("other: {\"+1e400\": 1, 1e400: 2}\n");
+  await check("other: {1e400: 1, \"1e400\": 2}\n");
 });
 
 test("a no-break space in a different name is still followed (S1208 TI review r11)", async () => {

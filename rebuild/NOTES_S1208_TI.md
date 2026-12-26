@@ -409,3 +409,21 @@ Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are l
 | `vitest` on `yamlText.test.ts` and `update.test.ts` | 94 passed |
 
 Both orders of `{Plan\u00A0: 1, "Plan\u00A0": 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for the two keys on their own lines. `Plan\u00A0` beside `Plan` is still followed: they are different names. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
+
+## Review r12 fixes
+
+Review: `REVIEW_TI_r12.md` (NEEDS-FIX on bd828183).
+
+### What changed
+1. **A decimal overflow could hide a duplicate name (should-fix).** `Number("1e400")` is infinity, and the old code kept the spelling, so `1e400` and `+1e400` did not compare, nor either with `.inf`. The order of magnitude is read from the spelling. A decimal past the largest finite value is `.inf` or `-.inf`, the same name as `.inf` / `+.inf` / `-.inf`. `-1e400` and `-1e500` are `-.inf`. `.nan` is not infinity. `0e400` is zero, and `1e308` is still finite. A hex or octal value that does not fit is refused, so two spellings of it cannot pass as different names. A string keeps its spelling: `!!str 1e400` and `"1e400"` are not the number `1e400`.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 109 passed |
+
+Both orders of `{1e400: 1, +1e400: 2}` are no-write and named-skip cases, for folder `M` and for `O'Brien`. The same for the two keys on their own lines, for `-1e400` and `-1e500`, and for an overflow beside `.inf`, `+.inf`, or `-.inf`. `1e400` beside `-1e400`, beside `.nan`, and beside `1e308` is still followed. `!!str 1e400` beside `1e400` is still followed: one is the string. No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.
