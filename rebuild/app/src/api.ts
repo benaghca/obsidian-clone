@@ -267,8 +267,8 @@ export const api = {
   readClipboardText: () => call<{ text: string; html: string; files: boolean } | null>("read_clipboard_text"),
   /**
    * The files copied in a file manager, for `readOutsideFile` (S1208 TE: WebKitGTK gives such a
-   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window. `at` says
-   * which press this paste is of: its time, in milliseconds since 1970.
+   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window. `at` is
+   * the opaque native action ID for that key press.
    */
   clipboardFiles: (at: number) => call<Handed>("clipboard_files", { at }),
   /** One of the files of a paste or drop, once (any other is refused), at most 20 MB. Rejects with why not. */

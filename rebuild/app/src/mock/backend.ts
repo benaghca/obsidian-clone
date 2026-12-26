@@ -94,7 +94,7 @@ export function setMockSystemClipboard(copied: { text?: string; html?: string; f
 }
 let mockSystemClipboard: { text: string; html: string; files: boolean } | null = null;
 let mockSystemDelay = 0;
-/** The key each paste of copied files named, by its time. */
+/** The opaque native action ID supplied by each paste of copied files. */
 export const mockPastesAt: number[] = [];
 
 /** How many times the open mock has answered `read_clipboard_image` since it was armed. */

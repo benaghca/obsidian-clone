@@ -177,3 +177,32 @@ test("both blurs precede delivery in either direction", async () => {
   expect(copies()).toEqual([]);
   expect([a.notes.hasUnsaved(), b.notes.hasUnsaved()]).toEqual([false, false]);
 });
+
+test("a faster watcher cannot collapse equal insertions beside a different edit", async () => {
+  disk.set(PATH, "top\nunchanged\ntotal 1");
+  const a = await openWindow(), b = await openWindow();
+  lag = 40;
+  a.notes.change(PATH, { changes: { from: 0, to: 3, insert: "TOP" }, userEvent: "input.type" });
+  a.type("0");
+  a.leave();
+  b.type("0");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual(Array(3).fill("TOP\nunchanged\ntotal 100"));
+  expect(copies()).toEqual([]);
+});
+
+test("two local sends retain the parent of a concurrent reply", async () => {
+  const a = await openWindow(), b = await openWindow();
+  lag = 40;
+  a.type(" a");
+  a.leave();
+  await vi.advanceTimersByTimeAsync(1);
+  a.type(" b");
+  a.leave();
+  await vi.advanceTimersByTimeAsync(1);
+  b.type(" c");
+  b.leave();
+  await vi.advanceTimersByTimeAsync(2500);
+  expect([a.text(), b.text(), disk.get(PATH)]).toEqual(Array(3).fill("top\nzero a b c"));
+  expect(copies()).toEqual([]);
+});

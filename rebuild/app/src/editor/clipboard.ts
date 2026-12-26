@@ -9,6 +9,7 @@ import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, Facet } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { clipboardFiles, isClipboardImage, splitClipboardImage, URI_LIST } from "./attachments";
+import { dropInNote } from "./outsideFiles";
 import { frontmatterField } from "./frontmatter";
 import { editorHost, type Incoming } from "./host";
 import { heldRanges } from "./heldRange";
@@ -429,12 +430,7 @@ export const clipboard = [
       return true;
     },
     drop(event, view) {
-      const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
-      if (!files.length) return false;
-      if (view.state.readOnly) return true;
-      const at = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
-      void view.state.facet(editorHost)?.saveAttachments?.(view, files, at, true);
-      return true;
+      return !!event.dataTransfer && dropInNote(view, event.dataTransfer, event.clientX, event.clientY);
     },
   }),
 ];

@@ -17,6 +17,8 @@ export interface Merged {
   changes: ChangeSet;
   /** Hunks both sides changed differently. The local text was kept for each. */
   conflicts: number;
+  /** Includes equal hunks that could be independent peer insertions. */
+  overlaps: boolean;
 }
 
 interface Edit extends TextEdit {
@@ -49,7 +51,7 @@ export function merge3(base: string, local: string, remote: string): Merged {
   const edits = [...ours.map((e) => linesOf(doc, e, true)), ...theirs.map((e) => linesOf(doc, e, false))]
     .sort((a, b) => a.from - b.from || a.to - b.to || Number(b.mine) - Number(a.mine));
   const take: TextEdit[] = [];
-  let conflicts = 0;
+  let conflicts = 0, overlaps = false;
   for (let i = 0; i < edits.length;) {
     // One hunk: every edit whose lines touch the lines gathered so far.
     let last = edits[i].last, j = i + 1;
@@ -62,11 +64,12 @@ export function merge3(base: string, local: string, remote: string): Merged {
       take.push(...outside);
       continue;
     }
+    overlaps = true;
     const from = doc.line(hunk[0].first).from, to = doc.line(last).to;
     if (applied(base, from, to, mine) !== applied(base, from, to, outside)) conflicts++;
   }
   const typed = ChangeSet.of(ours, base.length);
-  return { changes: ChangeSet.of(take, base.length).map(typed), conflicts };
+  return { changes: ChangeSet.of(take, base.length).map(typed), conflicts, overlaps };
 }
 
 /**

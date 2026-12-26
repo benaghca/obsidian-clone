@@ -119,3 +119,52 @@ test("a surviving window cannot replay an older grid setting after the last writ
   await restart.load();
   expect(restart.get("canvas.json")).toMatchObject({ snapToGrid, snapToObjects: !snapToObjects });
 });
+
+test("a closed writer's bookmark removal survives startup replay and an unrelated add", async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+  const a = start(), b = start();
+  await Promise.all([a.loaded, b.loaded]);
+  const old = { type: "file" as const, path: "old.md", ctime: 1 };
+  a.store.editBookmarks([{ op: "add", item: old }]);
+  await a.store.flush();
+  await heard();
+  expect(b.store.bookmarks).toEqual([old]);
+  b.store.editBookmarks([{ op: "remove", path: old.path }]);
+  await b.store.flush();
+  b.store.leaveWindows();
+  await heard();
+  const c = start();
+  await c.loaded;
+  await heard();
+  expect(c.store.bookmarks).toEqual([]);
+  const item = { ...old, path: "new.md" };
+  c.store.editBookmarks([{ op: "add", item }]);
+  await c.store.flush();
+  a.store.leaveWindows();
+  c.store.leaveWindows();
+  const restart = new SettingsStore();
+  await restart.load();
+  expect(restart.bookmarks).toEqual([item]);
+});
+
+test("independent pending bookmark batches can have the same timestamp", async () => {
+  const a = start(), b = start();
+  await Promise.all([a.loaded, b.loaded]);
+  const first = { type: "file" as const, path: "a.md", ctime: 1 };
+  const second = { ...first, path: "b.md" };
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    a.store.editBookmarks([{ op: "add", item: first }]);
+    b.store.editBookmarks([{ op: "add", item: second }]);
+  } finally {
+    now.mockRestore();
+  }
+  const c = start();
+  await c.loaded;
+  await heard();
+  expect(c.store.bookmarks).toHaveLength(2);
+  expect(c.store.bookmarks).toEqual(expect.arrayContaining([first, second]));
+  await a.store.flush();
+  await b.store.flush();
+});

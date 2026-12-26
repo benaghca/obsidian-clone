@@ -61,6 +61,7 @@ const WRITE_DELAY = 500;
 
 /** A change as one window tells the others: a key's new value (undefined removes a hotkey or a type), or bookmark edits. */
 interface SharedChange {
+  writer?: string;
   file: SettingsFile;
   key: string;
   value: unknown;
@@ -102,6 +103,7 @@ export class SettingsStore {
 
   /** Grove's other windows on this machine; null until shareWithWindows. */
   private windows: BroadcastChannel | null = null;
+  private bookmarkWriter?: string;
   /** Changes made here that lately() picks from. */
   private told: SharedChange[] = [];
   /** When each setting changed last, here or in another window, by file and key. */
@@ -315,9 +317,13 @@ export class SettingsStore {
 
   /** Note a change made here, and tell the others. */
   private share(file: SettingsFile, key: string, value: unknown) {
-    const at = Math.max(Date.now(), (this.newest.get(`${file}/${key}`) ?? 0) + 1);
-    const change: SharedChange = { file, key, value: structuredClone(value), at };
-    this.newest.set(`${file}/${key}`, change.at);
+    // Bookmark batches are ordered within a sender only. A saved batch from
+    // another window says nothing about this window's pending edits.
+    const writer = this.windows && file === "bookmarks.json" ? (this.bookmarkWriter ??= crypto.randomUUID()) : undefined;
+    const version = `${file}/${writer ?? key}`;
+    const at = Math.max(Date.now(), (this.newest.get(version) ?? 0) + 1);
+    const change: SharedChange = { file, key, value: structuredClone(value), at, writer };
+    this.newest.set(version, at);
     if (!this.windows) return;
     this.told = this.lately().filter((old) => file === "bookmarks.json" || old.file !== file || old.key !== key);
     this.told.push(change);
@@ -331,13 +337,14 @@ export class SettingsStore {
   }
 
   /** Take another window's change. False when this one has a newer value. */
-  private hear({ file, key, value, at }: SharedChange): boolean {
+  private hear({ file, key, value, at, writer }: SharedChange): boolean {
+    const version = `${file}/${writer ?? key}`;
+    if (at <= (this.newest.get(version) ?? 0)) return false;
+    this.newest.set(version, at);
     if (file === "bookmarks.json") {
       this.bookmarkList = applyBookmarkOps(this.bookmarkList, value as BookmarkOp[]);
       return true;
     }
-    if (at <= (this.newest.get(`${file}/${key}`) ?? 0)) return false;
-    this.newest.set(`${file}/${key}`, at);
     this.told = this.told.filter((old) => old.file !== file || old.key !== key);
     if (file === "hotkeys.json") this.hotkeyMap = withEntry(this.hotkeyMap, key, (value as StoredHotkey[] | undefined) ?? null);
     else if (file === "types.json") this.typeMap = withEntry(this.typeMap, key, (value as string | undefined) ?? null);
@@ -488,6 +495,7 @@ export class SettingsStore {
 
   /** One attempt at an .obsidian file: its whole lane, oldest edit first, or kept for later. */
   private async writeObsidian(file: Target, shared: SharedFile, source: string): Promise<void> {
+    const committed = shared === "bookmarks.json" ? [...this.newest].filter(([key]) => key.startsWith("bookmarks.json/")) : [];
     const result = await commitObsidianLane(source, shared);
     if (result === "queued") {
       // This page can't write that vault now; the edits wait in the durable record for it.
@@ -496,8 +504,10 @@ export class SettingsStore {
       return;
     }
     if (result.ok) {
-      if (!obsidianPending(source, shared)) this.landed(file);
-      else this.retryLater(file);
+      if (!obsidianPending(source, shared)) {
+        this.recordVersions(source, committed);
+        this.landed(file);
+      } else this.retryLater(file);
       return;
     }
     // Shown by reportObsidian, which every write of the file reaches (a replay's too).
@@ -607,6 +617,11 @@ export class SettingsStore {
       this.retryTimers.set(file, window.setTimeout(() => { void this.write(file); }, retryDelay(n)));
       return;
     }
+    this.recordVersions(source, committed);
+    this.settled(file, gen);
+  }
+
+  private recordVersions(source: string, committed: [string, number][]) {
     if (this.windows && committed.length) {
       try {
         const key = `grove-settings-versions:${source}`;
@@ -615,7 +630,6 @@ export class SettingsStore {
         localStorage.setItem(key, JSON.stringify(versions));
       } catch { /* The vault was saved even if webview storage is unavailable. */ }
     }
-    this.settled(file, gen);
   }
 
   /** The newest text is on disk (unless a newer change came in meanwhile). */

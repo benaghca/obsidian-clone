@@ -289,14 +289,35 @@ await withBrowser(async ({ send, evaluate, run, press, click, move, open, double
     await outside({ '/home/me/Both.svg': svg });
     await dropAt([`${fixture.url}b`, '/home/me/Both.svg'], at.x - 300, at.y);
     check(await until(async () => (await links()).join() === `${fixture.url}b` && (await nodes(path)).some((n) => n.file === 'TJ/files/Both.svg')), `a drag of a link and a file gives both (${JSON.stringify(await nodes(path))})`);
-    // In a note as well.
-    await make({ 'TJ/Mixed.md': 'x\n' });
-    await run(() => ws.open('TJ/Mixed.md'));
-    await sleep(400);
-    const end = await run(() => { const r = ws.view.coordsAtPos(1); return { x: r.left + 20, y: (r.top + r.bottom) / 2 }; });
-    await outside({ '/home/me/Note.svg': svg });
-    await dropAt([`${fixture.url}c`, '/home/me/Note.svg'], end.x, end.y);
-    check(await until(async () => (await doc()) === `x${fixture.url}c![[Note.svg]]\n`), `and in a note (${JSON.stringify(await doc())})`);
+    for (const order of ['page', 'page-first', 'native-first', 'native']) {
+      const path = `TJ/Mixed-${order}.md`, name = `Mixed-${order}.pdf`, url = fixture.url + order;
+      await make({ [path]: 'x\n' });
+      await run((path) => ws.open(path), path);
+      await sleep(400);
+      const { x, y } = await run(() => {
+        const r = ws.view.coordsAtPos(1);
+        return { x: Math.round(r.left + 20), y: Math.round((r.top + r.bottom) / 2) };
+      });
+      const before = (await files()).filter((p) => p.startsWith('TJ/files/')).length;
+      await outside({ [`/home/me/${name}`]: 'PDF' });
+      const native = () => dropAt([url, `/home/me/${name}`], x, y);
+      if (order === 'native-first' || order === 'native') await native();
+      if (order !== 'native') await run((name, url, x, y) => {
+        const data = new DataTransfer();
+        data.items.add(new File(['PDF'], name, { type: 'application/pdf' }));
+        data.setData('text/uri-list', `file:///home/me/${name}\r\n${url}`);
+        ws.view.contentDOM.dispatchEvent(new DragEvent('drop', {
+          dataTransfer: data, clientX: x, clientY: y, bubbles: true, cancelable: true,
+        }));
+      }, name, url, x, y);
+      if (order === 'page-first') await native();
+      const expected = `x${url}![[${name}]]\n`;
+      await until(async () => (await doc()) === expected);
+      await sleep(400);
+      const attachments = (await files()).filter((p) => p.startsWith('TJ/files/'));
+      check((await doc()) === expected && attachments.length === before + 1 && attachments.includes(`TJ/files/${name}`),
+        `mixed note drop ${order} writes one file, one embed and one URL (${JSON.stringify(await doc())})`);
+    }
   });
   await part('drawing', async () => {
     const path = 'TJ/Sketch.excalidraw';

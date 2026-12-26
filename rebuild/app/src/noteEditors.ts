@@ -163,11 +163,11 @@ export class NoteEditors {
    * window's save was first (S1208 TJ review r1).
    */
   private told = new Map<string, string[]>();
-  // Keep the latest local branch even after a fast save. A concurrent blur can still be in transit.
-  private sent = new Map<string, NoteVersion>();
+  // Keep consecutive local branches even after a fast save. A concurrent blur can still be in transit.
+  private sent = new Map<string, (NoteVersion & { peerFirst?: boolean })[]>();
   private seen = new Set<string>();
   // absorb() serializes reads per path, so only one can be waiting for its message.
-  private awaitingVersion = new Map<string, () => void>();
+  private awaitingVersion = new Map<string, (text: string) => void>();
   /** Tell the other windows of a version; false when there are none. */
   tell: ((version: NoteVersion) => boolean) | null = null;
   /** One merge of an outside version at a time per note, so two cannot both keep a copy of it. */
@@ -577,7 +577,9 @@ export class NoteEditors {
     if (!this.tell || base === undefined || text === undefined || text === base) return;
     const version = { path, base, text, id: crypto.randomUUID(), at: performance.timeOrigin + performance.now() };
     if (!this.tell(version)) return;
-    this.sent.set(path, version);
+    const history = this.sent.get(path) ?? [];
+    // Only a contiguous chain can share a parent. Bound retention of whole note texts.
+    this.sent.set(path, history.at(-1)?.text === base ? [...history.slice(-15), version] : [version]);
     this.told.set(path, [...(this.told.get(path) ?? []), text]);
   }
 
@@ -591,10 +593,10 @@ export class NoteEditors {
     const doc = this.doc(path);
     if (!doc || !pageOwnsDisk() || editsFrozen() || this.seen.has(id)) return;
     const origin = this.origin(path), sent = this.sent.get(path);
-    const concurrent = sent?.base === base && sent.text === origin ? sent : undefined;
+    const concurrent = sent && sent.at(-1)?.text === origin ? sent.find((v) => v.base === base) : undefined;
     if (origin !== base && !concurrent) return;
     const local = doc.toString();
-    const before = !concurrent || at < concurrent.at || at === concurrent.at && id < concurrent.id;
+    const before = concurrent?.peerFirst ?? (!concurrent || at < concurrent.at || at === concurrent.at && id < concurrent.id);
     const changes = local === base ? ChangeSet.of(minimalChanges(base, text, () => this.places(path)), base.length)
       : mergeTyped(base, local, text, before);
     if (!changes) return;
@@ -604,12 +606,16 @@ export class NoteEditors {
     const versions = [...(this.told.get(path) ?? []), text];
     if (concurrent) {
       // Record the common result as the next parent so neither save rebroadcasts the other insertion.
-      versions.push(changes.apply(doc).toString());
+      const merged = changes.apply(doc).toString();
+      versions.push(merged);
+      // A second send from the peer extends its first text. Keep the local
+      // contribution relative to that parent, with the original tie breaker.
+      this.sent.set(path, [{ ...concurrent, base: text, text: merged, peerFirst: before }]);
       this.noteEdited(path);
     }
     this.told.set(path, versions);
     if (!changes.empty) this.applyOutside(path, changes);
-    this.awaitingVersion.get(path)?.();
+    this.awaitingVersion.get(path)?.(text);
     // That window may be gone by then, or have dropped it: nothing on screen here stays unsaved without a word.
     window.setTimeout(() => {
       if (this.told.get(path)?.includes(text) && !this.unsaved(path)) this.scheduleSave(path);
@@ -856,14 +862,14 @@ export class NoteEditors {
     const ours = () => !!this.told.get(path)?.includes(text);
     const conflicts = () => !ours() && merge3(base, this.doc(path)!.toString(), text).conflicts > 0;
     // It may be another window's of Grove, with word of it still on its way.
-    if (this.tell && conflicts()) await new Promise<void>((resolve) => {
+    if (this.tell && !ours() && merge3(base, this.doc(path)!.toString(), text).overlaps) await new Promise<void>((resolve) => {
       const done = () => {
         clearTimeout(timer);
         this.awaitingVersion.delete(path);
         resolve();
       };
       const timer = setTimeout(done, TOLD_MS);
-      this.awaitingVersion.set(path, done);
+      this.awaitingVersion.set(path, (received) => { if (received === text) done(); });
     });
     if (ours()) return this.nowOnDisk(path, text);
     if (!this.doc(path) || this.disk.get(path) !== undefined && this.disk.get(path) !== base) return;

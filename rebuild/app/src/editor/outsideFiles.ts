@@ -62,22 +62,58 @@ const webLinks = (items: string[]) => items.filter((item) => /^https?:/i.test(it
 // The webview and native delivery can each omit part of a drop. Pair each component
 // with one opposite-source delivery on the same target, preserving repeated filenames.
 type Delivery = "page" | "window";
-const recent = new WeakMap<DropTaker, { from: Delivery; key: string; at: number }[]>();
-function takeComponents<T>(taker: DropTaker, from: Delivery, files: T[], name: (file: T) => string, links: string[],
+// A new dragover starts another gesture, even at the same point. Also
+// distinguish positions when the platform delivers no drag events.
+let gesture = 0;
+globalThis.document?.addEventListener?.("dragover", () => { gesture++; }, true);
+const recent = new WeakMap<DropTaker | EditorView, {
+  from: Delivery; keys: string[]; at: number; x: number; y: number; gesture: number;
+}>();
+
+function takeComponents<T>(target: DropTaker | EditorView, from: Delivery, files: T[], name: (file: T) => string, links: string[],
   incoming: (files: T[]) => Incoming | Promise<Incoming>, x: number, y: number) {
-  const at = performance.now();
-  const pending = (recent.get(taker) ?? []).filter((item) => at - item.at < 1000);
+  const at = performance.now(), previous = recent.get(target);
+  const paired = previous && previous.from !== from && previous.gesture === gesture && at - previous.at < 1000
+    && Math.round(previous.x) === Math.round(x) && Math.round(previous.y) === Math.round(y);
+  const keys: string[] = [];
   const take = (key: string) => {
-    const match = pending.findIndex((item) => item.from !== from && item.key === key);
-    if (match >= 0) { pending.splice(match, 1); return false; }
-    pending.push({ from, key, at });
-    return true;
+    keys.push(key);
+    if (!paired) return true;
+    const index = previous.keys.indexOf(key);
+    if (index < 0) return true;
+    previous.keys.splice(index, 1);
+    return false;
   };
-  const pages = links.filter((url) => take(url));
+  const pages = links.filter(take);
   const attachments = files.filter((file) => take(`file:${safeName(name(file))}`));
-  recent.set(taker, pending);
-  if (pages.length) taker.links?.(pages, x, y);
-  if (attachments.length) taker.files(incoming(attachments), x, links.length && taker.links ? y + 160 : y);
+  if (paired) recent.delete(target);
+  else recent.set(target, { from, keys, at, x, y, gesture });
+  if (!pages.length && !attachments.length) return;
+  if ("ready" in target) {
+    if (pages.length) target.links?.(pages, x, y);
+    if (attachments.length) target.files(incoming(attachments), x, links.length && target.links ? y + 160 : y);
+    return;
+  }
+  let pos = target.posAtCoords({ x, y }, false);
+  target.focus();
+  if (pages.length) {
+    const insert = pages.join("\n");
+    target.dispatch({ changes: { from: pos, insert }, selection: { anchor: pos + insert.length }, userEvent: "input.drop", scrollIntoView: true });
+    pos += insert.length;
+  }
+  if (attachments.length) void target.state.facet(editorHost)?.saveAttachments?.(target, incoming(attachments), pos, true);
+}
+
+const noteLinks = (items: string[]) => items.filter((item) => /^(?:https?|mailto):/i.test(item));
+
+export function dropInNote(view: EditorView, data: DataTransfer, x: number, y: number): boolean {
+  if (own) return false;
+  const files = [...data.files], links = noteLinks(data.getData(URI_LIST).split(/\r?\n/));
+  const text = data.getData("text/plain").trim();
+  if (!links.length && files.length && /^https?:\/\/\S+$/i.test(text)) links.push(text);
+  if (!files.length && !links.length) return false;
+  if (!view.state.readOnly) takeComponents(view, "page", files, (file) => file.name, links, (batch) => batch, x, y);
+  return true;
 }
 
 /** A drag that began on this page (text of a note, a link in a card) is not from outside. */
@@ -132,23 +168,12 @@ export function dropOutside(handed: Handed, x: number, y: number) {
   if (!items.length) return;
   const view = noteAt(x, y);
   // A drag can carry both: a browser's, of a page and a file.
-  const links = items.filter((item) => /^(?:https?|mailto):/i.test(item)), paths = items.filter((item) => !links.includes(item));
-  const files = (batch = paths) => new Promise<Incoming>((resolve) => waiting.set(handed.grant, () => resolve(readOutside({ grant: handed.grant, paths: batch }))));
-  const taker = view ? null : takerAt(x, y);
-  if (taker) {
-    takeComponents(taker, "window", paths, (path) => path, webLinks(links), files, x, y);
-    return;
-  }
-  if (!view || view.state.readOnly) return;
-  let at = view.posAtCoords({ x, y }, false);
-  view.focus();
-  if (links.length) {
-    const insert = links.join(view.state.lineBreak);
-    view.dispatch({ changes: { from: at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.drop", scrollIntoView: true });
-    at += insert.length;
-  }
-  if (!paths.length) return;
-  void view.state.facet(editorHost)!.saveAttachments!(view, files(), at, true);
+  const links = noteLinks(items), paths = items.filter((item) => !links.includes(item));
+  const target = view ?? takerAt(x, y);
+  if (!target || view?.state.readOnly) return;
+  const files = (batch: string[]) => new Promise<Incoming>((resolve) =>
+    waiting.set(handed.grant, () => resolve(readOutside({ grant: handed.grant, paths: batch }))));
+  takeComponents(target, "window", paths, (path) => path, view ? links : webLinks(links), files, x, y);
 }
 
 /** The files of a drop may be read now. */
