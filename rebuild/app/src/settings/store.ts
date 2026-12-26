@@ -73,19 +73,28 @@ interface SharedChange {
 const LATELY = 10_000;
 
 /**
- * A covered drop removed from the replay while a rename that remembers one of its bookmarks is
- * still open. `taken` is those rename identities, at the path each rename recorded. The drop
- * itself is not replayed. A later snapshot uses this to account for a bookmark the drop took.
- * A file at another path does not count, even with the same creation time or with none. It is
- * forgotten once every such rename is retired, or once the dropped group or that bookmark is
- * back on a path those renames tracked, in the order they happened. An unrelated file with the
- * same creation time, or with none, does not count as that return. An earlier rename that only
- * reused one of those paths does not either.
+ * One rename that carried a covered bookmark. `op` is that move in the replay batch, so another
+ * arrival on the same path is a different op and is not this chain. Steps are in chain order.
  */
-type CoveredRemoval = { op: Extract<BookmarkOp, { op: "drop" }>; taken: readonly Record<string, unknown>[] };
+type CoveredStep = { op: Extract<BookmarkOp, { op: "move" }>; from: string; to: string };
 
-/** One rename still in the replay, the bookmarks it remembers, and its place in replay order. */
-type TrackedRename = { from: string; to: string; known: readonly Record<string, unknown>[]; order: number };
+/**
+ * A bookmark a covered drop took. `item` is what the originating rename recorded, path included.
+ * `lineage` is the moves that carried it, fixed when the drop was covered.
+ */
+type CoveredIdentity = { item: Record<string, unknown>; lineage: readonly CoveredStep[] };
+
+/**
+ * A covered drop removed from the replay while a rename that remembers one of its bookmarks is
+ * still open. `taken` ties each bookmark to the moves that carried it. The drop itself is not
+ * replayed. A later snapshot accounts for a bookmark only through that recorded chain, not by
+ * walking paths. Another arrival on one of those paths is not part of it. A file the drop took
+ * at another path does not count, even when the creation time is the same or both are missing.
+ * The evidence is forgotten once every such rename is retired, or once the dropped group or that
+ * bookmark is back on a path its own chain recorded. An unrelated file with the same creation
+ * time, or with none, does not count as that return.
+ */
+type CoveredRemoval = { op: Extract<BookmarkOp, { op: "drop" }>; taken: readonly CoveredIdentity[] };
 
 export class SettingsStore {
   private values = new Map<FileName, Record<string, unknown>>();
@@ -153,8 +162,9 @@ export class SettingsStore {
    * have arrived. The drop is not applied again. A group or bookmark that has come back is
    * not in here, including after an identical snapshot, so a later disappearance is not
    * blamed on the old drop, and a survivor still short of the rename keeps it.
-   * A file counts as back only on a path its renames tracked. One on another path, with the
-   * same creation time or with none, does not clear the evidence.
+   * A file counts as back only on a path its own recorded chain named. One on another path, with the
+   * same creation time or with none, does not clear the evidence. A chain recorded for another
+   * arrival at the same path does not either.
    */
   private coveredRemovals: CoveredRemoval[] = [];
   /**
@@ -715,11 +725,12 @@ export class SettingsStore {
    * consumed still counts, so the earlier one is retired once every bookmark it remembers
    * reached that later destination or was taken by the drop. A survivor the later rename
    * has not contained keeps the earlier one. A covered drop that leaves the replay while
-   * that rename is still open is remembered by the rename identities it took, at the path
-   * each rename recorded, so a later snapshot can still account for them. A file the drop
+   * that rename is still open is remembered by the move that carried each bookmark, so a
+   * later snapshot can still account for that op. The chain is fixed then. It is not rebuilt
+   * from paths, so another arrival at the same path is not part of it. A file the drop
    * took at another path does not, even when the creation time is the same or both are
    * missing. The drop is not replayed. It is forgotten once the rename is retired, or once
-   * the dropped group or that bookmark is back on a path those renames tracked, and an
+   * the dropped group or that bookmark is back on a path its own chain recorded, and an
    * identical snapshot forgets it too. A different file with the same creation time, or with
    * none, is not that return. A placement
    * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
@@ -835,9 +846,9 @@ export class SettingsStore {
    * the bookmarks does not retire it while another remembered bookmark is still unaccounted for.
    * A chain is judged from its last rename back, so an earlier rename follows one a covered
    * drop already consumed. A survivor that later rename has not contained keeps the earlier one.
-   * A covered drop this snapshot contains is returned as well, tied to the rename identities
-   * it took and the path each of those renames recorded, so the caller can remember them
-   * after the drop leaves the replay list.
+   * A covered drop this snapshot contains is returned as well, each bookmark tied to the
+   * move ops that carried it, in chain order, so the caller can remember that lineage
+   * after the drop leaves the replay list. A later pass does not derive the chain again.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[] } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -897,50 +908,41 @@ export class SettingsStore {
         for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
       }
     }
-    const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, this.coveredRemovals);
     const coveredDrops: CoveredRemoval[] = [];
     for (let index = 0; index < steps.length; index++) {
       const step = steps[index];
       if (step.op.op !== "drop" || !contained.has(step.op)) continue;
       coveredDrops.push({ op: step.op, taken: identitiesCoveredByDrop(steps, index, identities) });
     }
+    // The lineage just recorded is evidence in this pass too. Consumption matches those ops
+    // and does not search the step list for another rename that ended on the same path.
+    const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, [...this.coveredRemovals, ...coveredDrops]);
     return { contained, consumed, coveredDrops };
   }
 
   /**
    * Keep a covered drop's bookmarks while a rename that still replays remembers one of them.
-   * The drop is already out of the replay list, or is about to leave it. The bookmark it
-   * explains is that rename's identity, path included. A bookmark or group that is back in
-   * `snapshot` is not kept: the removal no longer explains it. A file is back only on a path
-   * its renames tracked, in the order those renames happened, so a different file with the
-   * same creation time, or with none, does not clear it. An earlier rename that only reused
-   * a path along the way is not that chain. An identical snapshot calls this too, so a group
-   * that has come back does not stay on record. With no rename left that needs it, the
-   * evidence goes too, so it cannot retire a later chain.
+   * The drop is already out of the replay list, or is about to leave it. The rename it explains
+   * is one the recorded chain names, the same move op, not a path that another file also used.
+   * A bookmark or group that is back in `snapshot` is not kept: the removal no longer explains
+   * it. A file is back only on a path its own chain recorded, so a different file with the same
+   * creation time, or with none, does not clear it. An earlier or later rename that only reused
+   * a path is not that chain. An identical snapshot calls this too, so a group that has come
+   * back does not stay on record. With no recorded rename left that needs it, the evidence goes
+   * too, so it cannot retire a later chain.
    */
   private retainCoveredRemovals(snapshot: unknown[], keptOps: ReadonlySet<BookmarkOp>, coveredDrops: readonly CoveredRemoval[]) {
-    const renames: TrackedRename[] = [];
-    const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
-    let order = 0;
-    for (const change of ordered) {
-      for (const op of bookmarkOps(change)) {
-        const at = order;
-        order += 1;
-        if (op.op !== "move") continue;
-        renames.push({ from: op.from, to: op.to, known: this.movedAs.get(op) ?? [], order: at });
-      }
-    }
     const seen = new Set<BookmarkOp>();
     const next: CoveredRemoval[] = [];
     for (const drop of [...this.coveredRemovals, ...coveredDrops]) {
       if (seen.has(drop.op)) continue;
       seen.add(drop.op);
-      const taken = liveRemovalIdentities(drop, snapshot, renames);
+      const taken = liveRemovalIdentities(drop, snapshot);
       if (!taken.length) continue;
-      const explains = taken.some((member) => [...keptOps].some((op) => {
-        if (op.op !== "move") return false;
-        const known = this.movedAs.get(op);
-        return known?.some((item) => !identityInList(snapshot, item, renames) && sameCoveredIdentity(member, item));
+      const explains = taken.some((member) => member.lineage.some((step) => {
+        if (!keptOps.has(step.op)) return false;
+        const known = this.movedAs.get(step.op);
+        return known?.some((item) => sameCreatedBookmark(member.item, item));
       }));
       if (explains) next.push({ op: drop.op, taken });
     }
@@ -960,8 +962,9 @@ export class SettingsStore {
    * a chain is dropped the same way once a later consumed rename carried every survivor to
    * its destination, or the drop took them. One that later rename has not contained stays.
    * A covered drop removed here while such a rename stays is remembered by the bookmarks it
-   * took. A later snapshot can still account for those bookmarks. The drop is not replayed,
-   * and the memory is dropped once the rename is retired or the bookmark or its group is back.
+   * took and the move ops that carried them. A later snapshot accounts for those ops only.
+   * The drop is not replayed, and the memory is dropped once the rename is retired or the
+   * bookmark or its group is back on a path that chain recorded.
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -1502,13 +1505,98 @@ function sameIdentityAt(items: readonly unknown[], path: string, moved: Record<s
   return itemsWithPath(items, path).some((candidate) => sameMovedMember(candidate, moved, path));
 }
 
+type ReplayStep = { op: BookmarkOp; before: unknown[]; after: unknown[] };
+
+/** Bookmarks matching `item` that sit at `path`. The path is the one this step put them on. */
+function matchingAt(items: readonly unknown[], path: string, item: Record<string, unknown>): Record<string, unknown>[] {
+  if (!path) return [];
+  return itemsWithPath(items, path).filter((got) => sameMovedMember(got, item, path));
+}
+
 /**
- * `item` is back on a path its renames tracked. Type, creation time and heading still have to
- * match. With no renames recorded, only the path on `item` counts. A file at another path does
- * not, even when the creation time is the same or both are missing.
+ * The moves that carried `item` through the rename at `origin`, earliest first.
+ * The walk follows each step's list. A move joins only when this bookmark is the one
+ * that arrived or left. A file with the same creation time, or with none, that used the
+ * path at another time does not. A gap, where this bookmark was not on the path, stops
+ * the walk, so an earlier arrival is not picked up later.
  */
-function identityInList(items: readonly unknown[], item: Record<string, unknown>, renames: readonly TrackedRename[] = []): boolean {
-  const paths = trackedRenamePaths(item, renames);
+function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>): CoveredStep[] {
+  const move = steps[origin]?.op;
+  if (!move || move.op !== "move") return [];
+  const back: CoveredStep[] = [];
+  let path = move.from;
+  for (let index = origin - 1; index >= 0; index--) {
+    const step = steps[index];
+    if (!matchingAt(step.after, path, item).length) break;
+    if (step.op.op === "move" && step.op.to === path) {
+      const already = matchingAt(step.before, path, item).length;
+      const fromCount = matchingAt(step.before, step.op.from, item).length;
+      // This move brought the bookmark onto the path. One already sitting there is a
+      // different arrival that shares a creation time, or shares having none: stop,
+      // so that arrival's history is not appended.
+      if (already > 0 && fromCount > 0) break;
+      if (already === 0 && fromCount > 0) {
+        back.push({ op: step.op, from: step.op.from, to: step.op.to });
+        path = step.op.from;
+        continue;
+      }
+    }
+    if (!matchingAt(step.before, path, item).length) break;
+  }
+  back.reverse();
+  const forward: CoveredStep[] = [{ op: move, from: move.from, to: move.to }];
+  path = move.to;
+  for (let index = origin + 1; index < steps.length; index++) {
+    const step = steps[index];
+    if (!matchingAt(step.before, path, item).length) break;
+    if (step.op.op === "move" && step.op.from === path) {
+      const stayed = matchingAt(step.after, path, item).length;
+      const arrived = matchingAt(step.after, step.op.to, item).length;
+      // Everyone matching left. A match that stayed may be this bookmark, so the
+      // move is not assumed to be its next step.
+      if (stayed === 0 && arrived > 0) {
+        forward.push({ op: step.op, from: step.op.from, to: step.op.to });
+        path = step.op.to;
+        continue;
+      }
+      if (stayed > 0 && arrived > 0) break;
+    }
+    if (!matchingAt(step.after, path, item).length) break;
+  }
+  return [...back, ...forward];
+}
+
+/** Paths the recorded chain named, including the path stored on `item`. */
+function lineagePaths(lineage: readonly CoveredStep[], item: Record<string, unknown>): Set<string> {
+  const paths = new Set<string>();
+  if (typeof item.path === "string" && item.path) paths.add(item.path);
+  for (const step of lineage) {
+    if (step.from) paths.add(step.from);
+    if (step.to) paths.add(step.to);
+  }
+  return paths;
+}
+
+/**
+ * Paths that count as this bookmark coming back. Records that share a move are one chain,
+ * so a later step's record still includes the path the earliest rename left.
+ */
+function chainPaths(drop: CoveredRemoval, member: CoveredIdentity): Set<string> {
+  const paths = new Set<string>();
+  for (const other of drop.taken) {
+    const related = sameCreatedBookmark(other.item, member.item)
+      && other.lineage.some((step) => member.lineage.some((own) => own.op === step.op));
+    if (!related && other !== member) continue;
+    for (const path of lineagePaths(other.lineage, other.item)) paths.add(path);
+  }
+  if (!paths.size) {
+    for (const path of lineagePaths(member.lineage, member.item)) paths.add(path);
+  }
+  return paths;
+}
+
+/** `item` sits on one of `paths`. Type, creation time and heading still have to match. */
+function bookmarkOnPaths(items: readonly unknown[], item: Record<string, unknown>, paths: ReadonlySet<string>): boolean {
   let found = false;
   walkBookmarkItems(items, (got) => {
     const path = typeof got.path === "string" ? got.path : "";
@@ -1518,80 +1606,29 @@ function identityInList(items: readonly unknown[], item: Record<string, unknown>
   return found;
 }
 
-/**
- * Paths a bookmark's renames put it on, including each path they left. The walk starts at the
- * path the identity records. A move extends that chain only when it remembers the same bookmark
- * and it happened after the previous step. An earlier rename that only shares an endpoint is
- * not part of the chain, so a file it left behind is not this bookmark coming back.
- */
-function trackedRenamePaths(item: Record<string, unknown>, renames: readonly TrackedRename[]): Set<string> {
-  const paths = new Set<string>();
-  const start = typeof item.path === "string" ? item.path : "";
-  if (start) paths.add(start);
-  const mine = renames
-    .map((move, index) => ({ move, order: Number.isFinite(move.order) ? move.order : index }))
-    .filter(({ move }) => move.known.some((other) => sameCreatedBookmark(other, item)))
-    .sort((a, b) => a.order - b.order);
-  const seeds = mine.filter(({ move }) =>
-    move.to === start || move.known.some((other) => other.path === start && sameCreatedBookmark(other, item)));
-  const included = new Set<number>();
-  for (const seed of seeds) {
-    included.add(seed.order);
-    let from = seed.move.from;
-    let order = seed.order;
-    for (;;) {
-      let best: (typeof mine)[number] | null = null;
-      for (const step of mine) {
-        if (included.has(step.order) || step.order >= order || step.move.to !== from) continue;
-        if (!best || step.order > best.order) best = step;
-      }
-      if (!best) break;
-      included.add(best.order);
-      from = best.move.from;
-      order = best.order;
-    }
-    let to = seed.move.to;
-    order = seed.order;
-    for (;;) {
-      let best: (typeof mine)[number] | null = null;
-      for (const step of mine) {
-        if (included.has(step.order) || step.order <= order || step.move.from !== to) continue;
-        if (!best || step.order < best.order) best = step;
-      }
-      if (!best) break;
-      included.add(best.order);
-      to = best.move.to;
-      order = best.order;
+/** The recorded chain for this move and bookmark, when a covered drop has one. */
+function recordedLineage(prior: readonly CoveredRemoval[] | undefined, move: BookmarkOp, item: Record<string, unknown>): readonly CoveredStep[] | null {
+  if (!prior) return null;
+  for (const drop of prior) {
+    for (const member of drop.taken) {
+      if (!sameCreatedBookmark(member.item, item)) continue;
+      if (member.lineage.some((step) => step.op === move)) return member.lineage;
     }
   }
-  for (const step of mine) {
-    if (!included.has(step.order)) continue;
-    if (step.move.from) paths.add(step.move.from);
-    if (step.move.to) paths.add(step.move.to);
-    for (const other of step.move.known) {
-      if (typeof other.path === "string" && other.path && sameCreatedBookmark(other, item)) paths.add(other.path);
-    }
-  }
-  return paths;
+  return null;
 }
 
-/** Renames in `steps`, with the bookmarks each one remembers, in that list's order. */
-function renamesInSteps(
-  steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
-  remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
-): TrackedRename[] {
-  const renames: TrackedRename[] = [];
-  for (let index = 0; index < steps.length; index++) {
-    const step = steps[index];
-    if (step.op.op !== "move") continue;
-    renames.push({
-      from: step.op.from,
-      to: step.op.to,
-      known: remembered?.get(step.op) ?? createdByMove(step.before, step.after, step.op),
-      order: index,
-    });
+/** True when `item` is back on a path the covered chain recorded for `move`. */
+function returnedOnRecord(prior: readonly CoveredRemoval[] | undefined, move: BookmarkOp, item: Record<string, unknown>, snapshot: readonly unknown[]): boolean {
+  if (!prior) return false;
+  for (const drop of prior) {
+    for (const member of drop.taken) {
+      if (!sameCreatedBookmark(member.item, item)) continue;
+      if (!member.lineage.some((step) => step.op === move)) continue;
+      if (bookmarkOnPaths(snapshot, item, chainPaths(drop, member))) return true;
+    }
   }
-  return renames;
+  return false;
 }
 
 /**
@@ -1647,21 +1684,19 @@ function identitiesAccountedAtDestination(
  * Judged from the last rename back. A later rename this pass already consumed is followed,
  * so an earlier one in the chain is consumed once every bookmark it remembers reached that
  * later destination or was taken by the drop. A survivor a later rename has not contained,
- * still short of that rename, keeps the earlier one. A drop an earlier adoption already
- * removed from the replay still counts, matched to the rename identity and the path that
- * rename recorded, while the dropped group stays gone and the bookmark has not come back.
- * Come back means on a path the renames tracked. A different file, creation time matching or
- * both missing, does not.
+ * still short of that rename, keeps the earlier one. A drop accounts for a bookmark only when
+ * the move is in the chain recorded for that drop. Come back means on a path that chain
+ * recorded. A different file, creation time matching or both missing, does not, and neither
+ * does a file whose own rename only shared a path.
  */
 function movesConsumedByCoveredRemoval(
-  steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
+  steps: readonly ReplayStep[],
   landed: Set<BookmarkOp>,
   snapshot: unknown[],
   remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
   priorRemovals?: readonly CoveredRemoval[],
 ): Set<BookmarkOp> {
   const consumed = new Set<BookmarkOp>();
-  const renames = renamesInSteps(steps, remembered);
   for (let index = steps.length - 1; index >= 0; index--) {
     const step = steps[index];
     const op = step.op;
@@ -1673,23 +1708,11 @@ function movesConsumedByCoveredRemoval(
       // At the destination, followed through later renames this pass already resolved.
       // One of those that is still open would move this survivor again, so this rename stays.
       if (identitiesAccountedAtDestination([item], op, snapshot, subsequent)) {
-        const followed = followTreePath(item, subsequent);
-        const path = typeof followed.path === "string" ? followed.path : "";
-        return !unresolvedMoveRenames(steps, index, path, item, landed, consumed, remembered);
+        return !unresolvedCarry(steps, index, item, landed, consumed, priorRemovals);
       }
-      // Back on a path this rename tracked. Another file's creation time is not this bookmark.
-      if (identityInList(snapshot, item, renames)) return false;
-      let tracked: Record<string, unknown> = { ...item };
-      for (let later = index + 1; later < steps.length; later++) {
-        const next = steps[later];
-        if (next.op.op === "move" && tracked.path === next.op.from) {
-          tracked = { ...tracked, path: next.op.to };
-          continue;
-        }
-        if (!landed.has(next.op) || next.op.op !== "drop") continue;
-        if (removalTakes(next.before, next.op, tracked)) return true;
-      }
-      return removalEvidenceTakes(priorRemovals, snapshot, item, renames);
+      // Back on a path this bookmark's own chain recorded. Another file is not this one.
+      if (returnedOnRecord(priorRemovals, op, item, snapshot)) return false;
+      return removalEvidenceTakes(priorRemovals, snapshot, item, op);
     });
     if (taken) consumed.add(step.op);
   }
@@ -1715,25 +1738,24 @@ function laterContainedOps(
 }
 
 /**
- * A later rename that has not landed or been consumed still moves `item` from `path`.
- * The earlier rename stays: that survivor is not contained yet. Creation time tells it
- * from a different bookmark that reused the path.
+ * A later rename in this bookmark's own chain has not landed or been consumed.
+ * The earlier rename stays: that survivor is not contained yet. A move that only
+ * reused the path is not in the chain, so it does not keep this one open.
  */
-function unresolvedMoveRenames(
-  steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
+function unresolvedCarry(
+  steps: readonly ReplayStep[],
   index: number,
-  path: string,
   item: Record<string, unknown>,
   landed: Set<BookmarkOp>,
   consumed: Set<BookmarkOp>,
-  remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+  prior: readonly CoveredRemoval[] | undefined,
 ): boolean {
+  const op = steps[index]?.op;
+  const lineage = op && op.op === "move" ? recordedLineage(prior, op, item) ?? carryLineage(steps, index, item) : carryLineage(steps, index, item);
   for (let later = index + 1; later < steps.length; later++) {
     const next = steps[later];
     if (next.op.op !== "move" || landed.has(next.op) || consumed.has(next.op)) continue;
-    if (next.op.from !== path) continue;
-    const known = remembered?.get(next.op) ?? createdByMove(next.before, next.after, next.op);
-    if (known.some((other) => sameCreatedBookmark(other, item))) return true;
+    if (lineage.some((step) => step.op === next.op)) return true;
   }
   return false;
 }
@@ -1746,15 +1768,6 @@ function sameCreatedBookmark(a: Record<string, unknown>, b: Record<string, unkno
   return a.ctime === b.ctime;
 }
 
-/**
- * A covered drop's remembered bookmark and the rename identity it accounts for.
- * The path is the one that rename recorded, so a file the drop took somewhere else does not match,
- * even when the creation time is the same or both are missing.
- */
-function sameCoveredIdentity(kept: Record<string, unknown>, item: Record<string, unknown>): boolean {
-  return sameMovedMember(kept, item, typeof item.path === "string" ? item.path : "");
-}
-
 /** True when `drop` removed `tracked`, the dropped entry itself or a descendant, nested groups included. */
 function removalTakes(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>, tracked: Record<string, unknown>): boolean {
   const ident = itemFromSig(op.item.sig);
@@ -1763,65 +1776,95 @@ function removalTakes(before: readonly unknown[], op: Extract<BookmarkOp, { op: 
   return descendantMembers(before, op).some((member) => sameMovedMember(member, tracked, path));
 }
 
+/** Where `origin` left `item` by the time of the drop, following only later moves in `lineage`. */
+function pathAtDrop(lineage: readonly CoveredStep[], origin: Extract<BookmarkOp, { op: "move" }>, steps: readonly ReplayStep[], dropAt: number): string {
+  let path = origin.to;
+  const originAt = steps.findIndex((candidate) => candidate.op === origin);
+  for (const step of lineage) {
+    if (step.op === origin) continue;
+    const at = steps.findIndex((candidate) => candidate.op === step.op);
+    if (at <= originAt || at >= dropAt) continue;
+    if (step.from === path) path = step.to;
+  }
+  return path;
+}
+
+function coveredCopy(item: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { type: item.type, path: item.path };
+  if (item.ctime != null) copy.ctime = item.ctime;
+  if (typeof item.subpath === "string" && item.subpath) copy.subpath = item.subpath;
+  return copy;
+}
+
 /**
- * Rename identities the drop at `dropAt` took. The path stored on each one is the path that
- * rename recorded. Later renames are followed to the drop, and the drop has to take the bookmark
- * at that tracked path. A file inside the group at another path is not one of them, even when
- * its creation time matches or both are missing.
+ * Bookmarks the drop at `dropAt` took, each with the moves that carried it.
+ * The lineage is decided from the lists at this moment and then kept. A file inside
+ * the group at another path is not one of them, even when the creation time matches
+ * or both are missing. A rename that only shared an endpoint is not in the lineage.
  */
 function identitiesCoveredByDrop(
-  steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
+  steps: readonly ReplayStep[],
   dropAt: number,
   identities: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
-): Record<string, unknown>[] {
+): CoveredIdentity[] {
   const current = steps[dropAt];
   if (!current || current.op.op !== "drop") return [];
   const drop = current.op;
-  const found: Record<string, unknown>[] = [];
+  const found: CoveredIdentity[] = [];
   for (let index = 0; index < dropAt; index++) {
     const step = steps[index];
     if (step.op.op !== "move") continue;
     const known = identities.get(step.op) ?? createdByMove(step.before, step.after, step.op);
     for (const item of known) {
       if ((item.type !== "file" && item.type !== "folder") || typeof item.path !== "string") continue;
-      let tracked: Record<string, unknown> = { ...item };
-      for (let later = index + 1; later < dropAt; later++) {
-        const next = steps[later];
-        if (next.op.op === "move" && tracked.path === next.op.from) tracked = { ...tracked, path: next.op.to };
-      }
+      const lineage = carryLineage(steps, index, item);
+      const tracked = { ...item, path: pathAtDrop(lineage, step.op, steps, dropAt) };
       if (!removalTakes(current.before, drop, tracked)) continue;
-      if (found.some((got) => sameCoveredIdentity(got, item))) continue;
-      const copy: Record<string, unknown> = { type: item.type, path: item.path };
-      if (item.ctime != null) copy.ctime = item.ctime;
-      if (typeof item.subpath === "string" && item.subpath) copy.subpath = item.subpath;
-      found.push(copy);
+      const copy = coveredCopy(item);
+      const sameChain = (got: CoveredIdentity) => sameCreatedBookmark(got.item, copy)
+        && got.lineage.length === lineage.length
+        && got.lineage.every((entry, at) => entry.op === lineage[at]?.op);
+      if (found.some(sameChain)) continue;
+      found.push({ item: copy, lineage });
     }
   }
   return found;
 }
 
-/** The drop's own bookmark is back, so the removal no longer explains who it took. A group matches on creation time. A file matches on a path its renames tracked, not on creation time alone. */
-function removalTargetReturned(drop: CoveredRemoval, snapshot: unknown[], renames: readonly TrackedRename[]): boolean {
+/** The drop's own bookmark is back, so the removal no longer explains who it took. A group matches on creation time. A file matches on a path its recorded chain named, not on creation time alone. */
+function removalTargetReturned(drop: CoveredRemoval, snapshot: unknown[]): boolean {
   const ident = itemFromSig(drop.op.item.sig);
   if (!ident) return bookmarkIdentityPresent(snapshot, drop.op.item.sig);
   if (ident.type === "group") return bookmarkIdentityPresent(snapshot, drop.op.item.sig);
-  return identityInList(snapshot, ident, renames);
+  const paths = new Set<string>();
+  if (typeof ident.path === "string" && ident.path) paths.add(ident.path);
+  for (const member of drop.taken) {
+    if (!sameCreatedBookmark(member.item, ident)) continue;
+    for (const path of chainPaths(drop, member)) paths.add(path);
+  }
+  return bookmarkOnPaths(snapshot, ident, paths);
 }
 
-/** Bookmarks `drop` still accounts for. The group is gone, and so is the bookmark. One back on a path its renames tracked is left out. A different file is not that return. */
-function liveRemovalIdentities(drop: CoveredRemoval, snapshot: unknown[], renames: readonly TrackedRename[]): Record<string, unknown>[] {
-  if (removalTargetReturned(drop, snapshot, renames)) return [];
-  return drop.taken.filter((member) => !identityInList(snapshot, member, renames));
+/** Bookmarks `drop` still accounts for. The group is gone, and so is the bookmark. One back on a path its chain recorded is left out. A different file is not that return. */
+function liveRemovalIdentities(drop: CoveredRemoval, snapshot: unknown[]): CoveredIdentity[] {
+  if (removalTargetReturned(drop, snapshot)) return [];
+  return drop.taken.filter((member) => !bookmarkOnPaths(snapshot, member.item, chainPaths(drop, member)));
 }
 
 /**
- * A drop an earlier adoption removed from the replay took `item`: the same rename identity,
- * path included. A file the drop took at another path does not count, even when the creation
- * time is the same or both are missing. A group or bookmark that has since come back does not count.
+ * A covered drop took `item` by `move`: that move is in the chain recorded for the drop.
+ * A file the drop took on another chain does not count, even when the path and the creation
+ * time match, or both creation times are missing. A group or bookmark that has since come
+ * back does not count.
  */
-function removalEvidenceTakes(prior: readonly CoveredRemoval[] | undefined, snapshot: unknown[], item: Record<string, unknown>, renames: readonly TrackedRename[]): boolean {
+function removalEvidenceTakes(prior: readonly CoveredRemoval[] | undefined, snapshot: unknown[], item: Record<string, unknown>, move: Extract<BookmarkOp, { op: "move" }>): boolean {
   if (!prior?.length) return false;
-  return prior.some((drop) => !removalTargetReturned(drop, snapshot, renames) && drop.taken.some((member) => sameCoveredIdentity(member, item)));
+  return prior.some((drop) => {
+    if (removalTargetReturned(drop, snapshot)) return false;
+    return drop.taken.some((member) => member.lineage.some((step) => step.op === move)
+      && sameCreatedBookmark(member.item, item)
+      && !bookmarkOnPaths(snapshot, item, chainPaths(drop, member)));
+  });
 }
 
 /** As bookmarkTree's `signature`: every field but a group's contents, keys sorted. */

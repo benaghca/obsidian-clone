@@ -40,10 +40,11 @@ class CountingBroadcastChannel extends realBroadcastChannel {
     return super.onmessage;
   }
 }
-/** Wait until a settings broadcast already posted has been delivered, then one quiet turn. */
+/** Wait until posted settings broadcasts have been delivered. A post made in this timer phase arrives after the turn that posted it, so the first quiet turn can miss it. Two quiet turns in a row are the drain. A delivery starts that wait over. */
 function heard(): Promise<void> {
   const started = Date.now();
   let seen = broadcastDeliveries;
+  let quiet = 0;
   return new Promise((resolve, reject) => {
     const turn = () => {
       if (Date.now() - started > 1000) {
@@ -52,6 +53,12 @@ function heard(): Promise<void> {
       }
       if (broadcastDeliveries !== seen) {
         seen = broadcastDeliveries;
+        quiet = 0;
+        setTimeout(turn, 0);
+        return;
+      }
+      quiet += 1;
+      if (quiet < 2) {
         setTimeout(turn, 0);
         return;
       }
