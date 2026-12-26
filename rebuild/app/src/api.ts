@@ -345,7 +345,16 @@ export const api = {
    * which Chromium and WebView2 offer as the file name.
    */
   printPdf: async (name: string) => {
-    if (isTauri && (await call<boolean>("print_pdf", { name }))) return;
+    if (isTauri) {
+      // Only WebKitGTK prints inside this call. Drop its heading spacing before
+      // the window.print() fallback, where Chromium counts pages too early.
+      document.body.classList.add("print-webkitgtk");
+      try {
+        if (await call<boolean>("print_pdf", { name })) return;
+      } finally {
+        document.body.classList.remove("print-webkitgtk");
+      }
+    }
     const title = document.title;
     document.title = name;
     try {

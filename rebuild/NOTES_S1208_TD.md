@@ -32,7 +32,7 @@ No file of SY, SX, RY, TB or TC was edited. No new crates or packages, and no Ru
 ## Known gaps
 
 - The wheel fix is for WebKit's clamp, which Chromium does not have. The test checks its two causes (the height held, the heading's look kept); the distances were measured in the real app.
-- **Chromium cuts off the end of a long PDF.** It counts the pages before CodeMirror draws the rest of the note, and leaves out what comes after them: in a 70-section note, 11 sections without this round's heading rule and 13 with it, both cut at page 11. A heading that moves on with its text takes room, so the rule costs two more there. The Linux app prints with WebKit and is not affected; the Windows build prints through `window.print()` in WebView2, so it probably is. Not checked on Windows, and not fixed.
+- **Chromium can truncate long PDFs.** Before r18 the 70-section fixture lost 11 trailing sections without heading spacing and 13 with it. The r18 fix excludes that spacing from browser and WebView2 printing. The underlying truncation and possible isolated headings remain. Windows is unverified.
 - "Copy to clipboard" in a base's results menu (`bases/results.ts`) still says "Copied" whatever the clipboard answers, as it did before the round.
 - The rest is under "Logged, not fixed" in the findings.
 
@@ -339,3 +339,11 @@ Through `gheavy`, `tsc --noEmit` and `npm run audit:offline` passed. Vitest pass
 The YAML scanner now opens quotes only at scalar starts. An apostrophe in a plain display name such as `The '90s` no longer hides a comment like `# Bob's shelf`. The sibling rename tests compare the complete saved file and reopen all three labels, including a quoted label with a literal #. All three cases failed on 85a3da84 and passed with the fix.
 
 Through `gheavy`, `tsc --noEmit`, Vitest with four workers (2449 tests), and `npm run audit:offline` passed. A temporary adapter opened the existing shared lock read-only for exclusive locking, and local links allowed writable Vite caches. The sandbox blocked the browser test listener on 127.0.0.1 (EPERM) and the approval request failed, so browser behavior remains unverified.
+
+## r18 fix
+
+Only the native Linux WebKitGTK print command uses the 80 px heading reservation. The API removes the class in a finally block before any window.print() fallback, including on Windows. The unit tests check the class during native printing, at fallback, and after success or failure.
+
+The browser test prints each fresh note once. It compares all 70 heading markers and 70 body markers in the first PDF against a fresh control with the heading rule disabled. Any additional missing marker fails, even if another reappears. This guards against added omissions while Chromium still counts pages before CodeMirror finishes drawing the note.
+
+The sandbox blocked gheavy from opening the shared lock for writing and the approval request failed. No builds or tests ran for this fix.

@@ -155,10 +155,10 @@ body {
   }
   /* A heading stays with the text under it. WebKit knows no break-after: avoid, but keeps a box whole:
      the heading's holds room for the next lines, given back below it. */
-  .is-printing .print-target .cm-h {
+  .is-printing.print-webkitgtk .print-target .cm-h {
     break-inside: avoid;
   }
-  .is-printing .print-target .cm-h::after {
+  .is-printing.print-webkitgtk .print-target .cm-h::after {
     content: "";
     display: block;
     height: 80px;
