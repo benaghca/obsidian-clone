@@ -187,6 +187,10 @@ export abstract class BlockWidget extends DrawnWidget {
     this.fnKey = fnKey;
     Object.defineProperty(this, "origin", { value: origin, writable: true, enumerable: false, configurable: true });
   }
+  /** The text first: CodeMirror asks many times per change, and writing out a long table for each took most of its time (S1208 TH review r3). */
+  eq(other: WidgetType) {
+    return other instanceof BlockWidget && other.text === this.text && super.eq(other);
+  }
   /**
    * Its box, with "Edit this block": a click on it (not on a link, nor one
    * `own` takes) puts the caret in its source at `pos`, outside Reading view.
@@ -243,12 +247,33 @@ export function sourceSpan(view: EditorView, dom: HTMLElement, length: number): 
   return toNote(dom, 0, length, (el) => view.posAtDOM(el));
 }
 
+/**
+ * The place in `view`'s note of what `dom` is drawn in: its own, or that of the nearest thing around it which is the
+ * note's (the embed, for what another file's text drew). The editor alone would give the start of the block it drew
+ * itself: a callout's first line, for an embed in it (S1208 TH review r7).
+ */
+export function hostPos(view: EditorView, dom: HTMLElement): number {
+  for (let el: HTMLElement | null = dom; el && el !== view.contentDOM; el = el.parentElement) {
+    const span = paintedAt.has(el) ? sourceSpan(view, el, 0) : null;
+    if (span) return span.from;
+  }
+  return view.posAtDOM(dom);
+}
+
 /** Where a run of painted text is in `view`'s note, as `sourceSpan`. `start` gives a widget's place in the note. */
 export function textSpan(node: Text, start: (dom: HTMLElement) => number): { from: number; to: number } | null {
   const run = textAt.get(node);
   const from = run?.p.home?.at(run.at);
   // A run is within one line, so it is as long in the text around it.
   return from == null ? null : toNote(run!.p.home!.dom, from, from + node.length, start);
+}
+
+/** Where in `view`'s note the painted character at these coordinates is; null when no painted text of the note is there. */
+export function textPosAt(view: EditorView, x: number, y: number): number | null {
+  const at = document.caretRangeFromPoint(x, y);
+  if (!(at?.startContainer instanceof Text)) return null;
+  const span = textSpan(at.startContainer, (dom) => view.posAtDOM(dom));
+  return span && Math.min(span.from + at.startOffset, span.to);
 }
 
 /** `from`–`to` in the text of the widget `el`, through each painter it sits in, in the note. */
