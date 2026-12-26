@@ -15,10 +15,21 @@ import { settings } from "./settings/store";
 import { backendRoot, pageVault } from "./vaultRoot";
 import { flushHandoff, handoffInFlight, preserveAccepted } from "./vaultWrite";
 
-import { cancelGestures, freezeEdits, freezeInSteps, workPending, workSettled } from "./editGate";
+import { cancelGestures, failedSaves, freezeEdits, freezeInSteps, pendingWork, retryFailedSaves, workPending, workSettled } from "./editGate";
 
-export { editsFrozen, freezeEdits, freezeInSteps, installInputGuard, pendingWork, trackWork, workPending } from "./editGate";
+export { editsFrozen, failedSaves, freezeEdits, freezeInSteps, installInputGuard, pendingWork, trackWork, workPending } from "./editGate";
 export { handoffInFlight } from "./vaultWrite";
+
+/**
+ * The close's warning about accepted work still running, each kind with its consequence: a rename's
+ * (its link updates, tabs and bookmarks; S1208 RA review r9) can leave the old name, and a save of an
+ * edit (a Bases cell's write; S1208 RY review r24) can be lost. Empty when none runs.
+ */
+export function stillRunning(): string {
+  const renames = pendingWork("rename"), saves = pendingWork("save");
+  return (renames.length ? `Grove is still updating ${renames.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "")
+    + (saves.length ? `Grove is still saving ${saves.join(", ")}; closing now can lose those changes. ` : "");
+}
 
 /**
  * Editing stops while a closing window waits for its native destruction (S1208 RA review r7, r8).
@@ -62,12 +73,14 @@ export async function flushOpenSaves(notes: () => Promise<unknown>): Promise<boo
  * every save, including what that work wrote. False while tracked work is still running
  * (S1208 RA review r9), or while a replay an earlier flush sent is still waiting for the backend
  * (review r15): this flush did not see it, so its clean result does not cover it. The close's
- * deadline bounds the wait.
+ * deadline bounds the wait. A failed save that nothing else holds (a Bases cell's) is tried again
+ * first, and the flush isn't clean while one is left (S1208 RY integration review int3).
  */
 export async function flushForClose(notes: () => Promise<unknown>): Promise<boolean> {
   await workSettled();
+  await retryFailedSaves();
   const ok = await flushOpenSaves(notes);
-  return ok && !workPending() && !handoffInFlight();
+  return ok && !workPending() && !handoffInFlight() && !failedSaves().length;
 }
 
 export interface CloseWindow {
@@ -142,8 +155,9 @@ export async function bindCloseFlush(
         thaw = frozen.thaw;
         if (!frozen.ok) clean = false;
         // A replay still waiting for the backend is pending too, whatever the caller counts: a
-        // later flush can finish clean without it (S1208 RA review r15).
-        const pending = () => (stillPending?.() ?? false) || handoffInFlight();
+        // later flush can finish clean without it (S1208 RA review r15). So is a failed save nothing
+        // else holds (S1208 RY integration review int3).
+        const pending = () => (stillPending?.() ?? false) || handoffInFlight() || failedSaves().length > 0;
         for (let round = 0; clean && pending() && round < 3; round++) clean = await flushUntilClean(flush, deadline);
         if (clean && pending()) clean = false;
         // Local main (0163ba8): what is still unsaved goes in the durable handoff record and is
@@ -176,7 +190,8 @@ export async function bindCloseFlush(
         // one's key names the older (review r21). Where storage refused the newer record and
         // nothing landed, the older record stays, with its old path or bytes, and the keep
         // reports that it could not keep the newer one; in each case the close asks.
-        if (!clean && frozen.ok && !workPending() && tryPreserve(preserve)) clean = true;
+        // A failed save the record can't hold is never claimed kept either (S1208 RY int3): asked about.
+        if (!clean && frozen.ok && !workPending() && !failedSaves().length && tryPreserve(preserve)) clean = true;
         if (!clean && !confirmUnsaved) {
           // Not kept and no one to ask: the window stays, with the edits, and can be closed again.
           thaw();

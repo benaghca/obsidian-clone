@@ -7,8 +7,11 @@
 
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
-import { commitVaultSwitch, savesPending } from "../vaultSwitch";
+import { leaveDate } from "../editor/properties";
+import { freezeForClose } from "../quitFlush";
+import { commitVaultSwitch, type SaveBarrier, savesPending } from "../vaultSwitch";
 import type { Workspace } from "../workspace";
+import { confirmDialog } from "./confirm";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
@@ -226,6 +229,41 @@ export function switchProblem(message: string, err?: unknown): string {
   return `${message}: ${reason}${/[.!?]$/.test(reason) ? "" : "."}`;
 }
 
+/** This window's part in a vault switch, started here or in another window (main.ts). */
+export function saveBarrier(ws: Workspace): SaveBarrier {
+  return {
+    flushNotes: () => ws.editors.flush(),
+    dirty: () => savesPending(ws.editors),
+    reload: () => location.reload(),
+    warn: (message, err) => {
+      console.warn(message, err ?? "");
+      notice([switchProblem(message, err)], 0);
+    },
+    finishDates: () => leaveDate(),
+    // As for a close. A switch refused after all gives the keyboard back.
+    freeze: () => {
+      const from = document.activeElement as HTMLElement | null;
+      const thaw = freezeForClose();
+      return () => {
+        thaw();
+        if (from?.isConnected && (!document.activeElement || document.activeElement === document.body)) from.focus({ preventScroll: true });
+      };
+    },
+  };
+}
+
+/** Failed saves a switch would lose (a Bases cell's, S1208 RY integration review int4): the user's to give up. */
+export async function askDiscard(problems: string[]): Promise<boolean> {
+  const { ok } = await confirmDialog({
+    title: "Switch vault without saving?",
+    message: `${problems.join(". ")}. If you switch now, your change is lost; the note keeps what it has. Stay in this vault to set it again.`,
+    confirm: "Switch without saving",
+    cancel: "Stay in this vault",
+    warning: true,
+  });
+  return ok;
+}
+
 /**
  * `exact`: open `path` as given (browsed or recent), never a trimmed sibling. `again`: when the
  * backend refuses the path, it is called with the reason after the switch has given up (the
@@ -236,10 +274,9 @@ async function useVault(ws: Workspace, path: string, create: boolean, exact: boo
   let refusal: { err: unknown } | null = null;
   let retry = "";
   await commitVaultSwitch(path, create, {
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
+    ...saveBarrier(ws),
     vault: () => ws.vault.path ?? "",
-    reload: () => location.reload(),
+    discard: askDiscard,
     // The switch did not happen: say why where the user can see it (S1208 RA review r10), with
     // the backend's reason when it gave one (S1208 SI review r10: for a refused Create it says
     // where the path now resolves and what may have been left there).

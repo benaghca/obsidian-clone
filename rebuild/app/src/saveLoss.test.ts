@@ -11,7 +11,7 @@ import { deleteFile, mergeNote, renameFile, updateNoteText } from "./fileOps";
 import { updateLinks } from "./links/update";
 import { fileSave } from "./fileSave";
 import { NoteEditors } from "./noteEditors";
-import { resetEditGateForTests } from "./editGate";
+import { pendingWork, resetEditGateForTests, trackWork } from "./editGate";
 import * as close from "./quitFlush";
 import { bindCloseFlush, editsFrozen, flushOpenSaves, freezeEdits, freezeForClose, freezeInSteps, installInputGuard, QUIT_FLUSH_MS, requestClose } from "./quitFlush";
 import { unsealWrites, writesSealed } from "./saveSeal";
@@ -1273,4 +1273,25 @@ test("a close that can neither save nor keep, with no one to ask, leaves the win
   expect(destroy).not.toHaveBeenCalled();
   expect(editsFrozen()).toBe(false);
   expect(notes.unsavedPaths()).toEqual(["Note.md"]);
+});
+
+test("the close's warning names a pending cell save as a save, and keeps the rename warning for renames (S1208 RY review r24, r25)", () => {
+  const RENAME = "Grove is still updating the links to “New”; closing now can leave links, tabs or bookmarks with the old name. ";
+  const SAVE = "Grove is still saving “due” in Note.md; closing now can lose those changes. ";
+  expect(close.stillRunning()).toBe("");
+  // Save only.
+  const save = trackWork("“due” in Note.md", "save");
+  expect(pendingWork("rename")).toEqual([]);
+  expect(close.stillRunning()).toBe(SAVE);
+  // Both.
+  const rename = trackWork("the links to “New”");
+  expect(pendingWork()).toEqual(["“due” in Note.md", "the links to “New”"]);
+  expect(close.stillRunning()).toBe(RENAME + SAVE);
+  // Rename only.
+  save();
+  expect(close.stillRunning()).toBe(RENAME);
+  rename();
+  expect(close.stillRunning()).toBe("");
+  // The dialog shows it first.
+  expect(mainSource).toMatch(/async function confirmCloseUnsaved\(\)[\s\S]{0,400}const still = stillRunning\(\);[\s\S]{0,200}message: `\$\{still\}/);
 });
