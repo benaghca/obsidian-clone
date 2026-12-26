@@ -34,13 +34,13 @@ test("tells what each place in a note's properties is part of (S1208 TI review r
     ["m:"],
     ["  '@'", "single"],
     // A value right after the colon, which brackets allow after a quoted name (review r4).
-    ["n: {\"k\":'@', 'l' :\"@\", [m]:'@', a:'@'}", "single", "double", "single", "flow"],
+    ["n: {\"k\":'@', 'l' :\"@\", a: '@'}", "single", "double", "single"],
     ["o: ["],
     ["  \"k\" :'@', it's", "single"],
     ["  '@']", "flow"],
     // A name is not written to (review r6).
     ["'@': '@'", "unsure", "single"],
-    ["r: {'@': '@', b@: @, [[@]]: @}", "unsure", "single", "unsure", "flow", "unsure", "flow"],
+    ["r: {'@': '@', b@: @}", "unsure", "single", "unsure", "flow"],
     ["p:"],
     ["  goes"],
     ["  'on @'", "plain"],
@@ -66,19 +66,22 @@ test("text goes into YAML and comes back the same, or not at all (S1208 TI revie
   expect(fromYaml('\\u00e9\\x41\\/\\n', "double")).toBe("\u00e9A/\\n");
 });
 
-test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r6)", () => {
+test("what is quoted in properties that are not understood is unsure, and no link is written there (S1208 TI review r4 to r7)", () => {
   const at = (...lines: string[]) => yamlTexts(["---", "x: '@'", ...lines, "---"])(1, 4);
   expect(at("a: 'b'")).toBe("single");
   for (const lines of [["a: 'b' c"], ["a: 'b"], ["a: [b"], ["a: [b}"], ["a: [b] 'c"], ["a: b: c"], ["a: 'b'", "  c"], ["? 'a'"], ["a: @b"], ["\ta: b"], ["a: b", "c"], ["a: ![[b]]"],
     // A name given twice, there or deeper (review r5).
     ["x: 1"], ["X: 1"], ["a:", "  b: 1", "  'b': 2"], ["a:", "  - b: 1", "    b: 2"], ['a: {"b": 1, b: 2}'], ["a: [{b: 1, c: 2, b: 3}]"],
     // Escapes YAML has not, names that are empty twice or start on another line, and an alias of nothing (review r6).
-    ['a: "\\q"'], ['a: "\\x1"'], ['a: "\\u12g4"'], ['a: "\\U00110000"'], ['a: "b', '  \\q"'], ['a: {"": 1, "": 2}'], ['a: {"b"', '  : 1}'], ['a: {"\\t": 1}'], ["a: *b"], ["a: [,]"], ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
+    ['a: "\\q"'], ['a: "\\x1"'], ['a: "\\u12g4"'], ['a: "\\U00110000"'], ['a: "b', '  \\q"'], ['a: {"": 1, "": 2}'], ['a: {"b"', '  : 1}'], ['a: {"\\t": 1}'], ["a: *b"], ["a: [,]"],
+    // Names without a colon, from an alias, in brackets, empty with no value, or the same in another spelling (review r7).
+    ["a: {b}"], ["a: {b, c: 1}"], ["a: {c: 1, b}"], ["a: {b: 1, 'c'", "  }"], ["a: &b c", "d: {*b : 1}"], ["a: &b c", "d:", "  *b : 1"], ["a: {[b]: 1}"], ['a: {"", "": 2}'], ['a: {"": 1, ""}'], ["a: {~: 1, null: 2}"], ["a: {1: 1, 1.0: 2}"], ["a: {true: 1, True: 2}"],
+    ["a: [b#, #c]"], ["a: !!"], ["a: !b !c d"], ["a: {b: c: d}"], ["a: [:b]"], ["a: ['b'", "  c]"], ["a: b # c", "  d"], ["a: [b # c", "  d]"], ["a: b", "- c"], ["a:", "  - b", "  c: d"], ["a:", "    b: 1", "  c: 2"], ["a: |", "    b", "  c"], ["a: b", "\tc"], ["a: &b c", "d: *b c"], ["a: \u0001"]]) expect(at(...lines), lines.join("|")).toBe("unsure");
   // Longer than Grove reads.
   const long = ["---", ...Array.from({ length: 2000 }, (_, i) => `k${i}: 'v'`), "---", "text"];
   expect([1, 2000, 2001, 2002].map((line) => yamlTexts(long)(line, 5))).toEqual(["unsure", "unsure", null, null]);
   expect(yamlTexts(long.slice(0, -2))(1, 5)).toBeNull(); // never closed
-  for (const lines of [['a: "\\t\\x1f\\u00e9\\U0001F600\\"\\\\"'], ['a: "b \\', '  c"'], ['a: {"": 1, b: 2}'], ["a: &b c", "d: *b"], ["a:", "- b: 1", "  c:", "  - d", "- - e", "  - f", "g: !!str h"], ["a:", "  b:", "    c: 1", "  d: 2", "e: |", "", "    f", "      g", "h: [i, ]"]]) expect(at(...lines), lines.join("|")).toBe("single");
+  for (const lines of [['a: "\\t\\x1f\\u00e9\\U0001F600\\"\\\\"'], ['a: "b \\', '  c"'], ['a: {"": 1, b: 2}'], ["a: &b c", "d: *b"], ["a:", "- b: 1", "  c:", "  - d", "- - e", "  - f", "g: !!str h"], ["a:", "  b:", "    c: 1", "  d: 2", "e: |", "", "    f", "      g", "h: [i, ]"], ["a: {b: 1, }", "c: {}", "d: [{b: 1}, e, {}]", "f: {1: 1, 2: [g, h], 01a: 3}"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // The same names in different maps are fine.
   for (const lines of [["a:", "  x: 1", "  a: 2"], ["a:", "  - b: 1", "  - b: 2", "c: {b: 1, a: {b: 2}}"], ["a: [{b: 1}, {b: 2}]"]]) expect(at(...lines), lines.join("|")).toBe("single");
   // Where they end is not certain: an indented "---" is text in a block, and Grove takes it for the end (review r5).

@@ -317,3 +317,23 @@ The binary from the r1 re-check (no Rust changed since) with this branch's r6 fr
 | The same rename, for an ordinary note | `related: '[[M/Plan]]'` |
 
 Undo was not tried there, and whether the two renames came in one batch is not known.
+
+## Review r7 fixes
+
+Review: `REVIEW_TI_r7.md` (FAIL on 355a5922).
+
+### What changed
+1. **A flow key with no colon can still become a duplicate (blocker).** `{ '[[Plan]]', '[[M/Plan]]': second }` gives the first name no colon, so the old scan never recorded it and a repair could write it into the second. `scan` now stops at a comma or `}` when a `{ }` entry has had no colon. The note is left and reported, whether that name is first or last. This is stricter than a case where the new name would be free.
+2. **A key supplied by an alias (blocker).** With `related: &k '[[Plan]]'` and `other: {*k : first, '[[M/Plan]]': second}`, rewriting the anchored link changes the other name. A key that is an alias, a list, or a map is not followed. Checked with the alias first and last.
+3. **An empty name whose value is omitted (should-fix).** `{"", "": 2}` and `{"": 1, ""}` take the same path, so the note is reported. Two spellings of one plain name do too: `~` and `null`, `true` and `True`, `1` and `1.0`.
+
+### Tests
+Light checks only. Full `vitest`, `test-s1208-ti.mjs`, and `audit:offline` are left for the tender.
+
+| Check | Result |
+|---|---|
+| `git diff --check` | clean |
+| `tsc --noEmit` | clean |
+| `vitest` on `yamlText.test.ts` and `update.test.ts` | 53 passed |
+
+No Rust changed. Not run here: the rest of `vitest`, the browser scripts, `cargo test`, and the real app.

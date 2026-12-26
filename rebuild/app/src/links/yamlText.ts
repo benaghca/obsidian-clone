@@ -7,7 +7,7 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
  * What a place in the properties is part of: quoted text, plain text, plain text in `[ ]` or `{ }`, or text YAML takes as it
  * is (a `|` block, a comment). "unsure": Grove does not read the properties (too long, a name given twice, not YAML), it
  * is not certain where they end, or they hold something not followed here; or it is a name, which a new link could make the
- * same as another. No link is written there (review r4, r5, r6).
+ * same as another. No link is written there (review r4, r5, r6, r7).
  */
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
@@ -27,7 +27,7 @@ export function yamlTexts(note: readonly string[]): (line: number, column: numbe
 /**
  * The spans of each line. It follows quotes, lists in brackets and blocks over several lines. Null when a line is not
  * YAML, or is YAML that properties hardly use (a `?` key): what is quoted there is then not known. Null too when a name is
- * given twice in one map.
+ * given twice in one map, a flow key has no colon, or a key is an alias.
  */
 function scan(lines: readonly string[]): Span[][] | null {
   let quote: "single" | "double" | null = null, sure = true;
@@ -40,10 +40,16 @@ function scan(lines: readonly string[]): Span[][] | null {
   let given = "";
   const use = (names: Set<string>, written: string) => {
     const text = written.trim().replace(/^(?:[&!]\S*\s+)+/, ""), quoted = text[0] === "'" ? "single" : text[0] === '"' ? "double" : null;
-    const name = quoted ? fromYaml(text.slice(1, -1), quoted) : text;
-    // No name on this line, one given twice, or one with an escape that is not read here.
-    if (!text || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;
+    // Some plain names have more than one spelling: `~` and `Null`, `1` and `1.0`.
+    const plain = /^(?:~|null)$/i.test(text) ? "null" : /^(?:true|false)$/i.test(text) ? text.toLowerCase() : text && isFinite(Number(text)) ? String(Number(text)) : text;
+    const name = quoted ? fromYaml(text.slice(1, -1), quoted) : plain;
+    // No name on this line, one that is an alias, a list or a map, one given twice, or one with an escape that is not read here.
+    if (/^(?:$|[*[{])/.test(text) || names.has(name) || (quoted === "double" && text.replace(ESCAPE, "").includes("\\"))) sure = false;
     names.add(name);
+  };
+  /** At the end, before column `at`, of an entry in brackets. In a map one without a colon is a name of its own: not followed. */
+  const entered = ({ mark, name, keyed }: (typeof open)[number], line: string, at: number) => {
+    if (mark === "{" && !keyed && (name < 0 || line.slice(name, at).trim())) sure = false;
   };
   // The indent of what holds: the open `|` block; the plain text that a deeper line goes on with; the value being read; the
   // value that is still to come, on a later line.
@@ -178,7 +184,9 @@ function scan(lines: readonly string[]): Span[][] | null {
         start = true;
         mark(i + 1, "flow");
       } else if (open.length && (c === "]" || c === "}")) {
-        if (open.pop()?.mark !== (c === "]" ? "[" : "{")) sure = false;
+        const ended = open.pop()!;
+        entered(ended, line, i);
+        if (ended.mark !== (c === "]" ? "[" : "{")) sure = false;
         start = false;
         closed = true;
         if (!open.length) mark(i + 1, "plain");
@@ -187,7 +195,10 @@ function scan(lines: readonly string[]): Span[][] | null {
         if (start && (open.length && !given ? /[|>@`%#,]/ : /[|>@`%#,\]}]/).test(c)) sure = false;
         given = "";
         start = !!open.length && c === ",";
-        if (start) Object.assign(open[open.length - 1], { name: i + 1, keyed: false });
+        if (start) {
+          entered(open[open.length - 1], line, i);
+          Object.assign(open[open.length - 1], { name: i + 1, keyed: false });
+        }
       }
     }
     for (const o of open) if (o.name >= 0) o.name = line.slice(o.name).trim() ? -1 : 0;

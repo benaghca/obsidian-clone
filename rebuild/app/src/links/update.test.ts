@@ -662,7 +662,13 @@ test.each([
   ["an escape YAML has not", `${link}other: "bad\\q"\n`],
   ["an escape cut short", `${link}other: "\\x4"\n`],
   ["an empty name twice, deeper", `${link}other: {"": 1, "": 2}\n`],
-])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5, r6): %s", async (_, lines) => {
+  ["the same, the first without a value", `${link}other: {"", "": 2}\n`],
+  ["the same, the second without a value", `${link}other: {"": 1, ""}\n`],
+  ["a name without a value, first", "other: {'[[Plan]]', '[[M/Plan]]': second}\n"],
+  ["a name without a value, last", "other: {'[[M/Plan]]': first, '[[Plan]]'}\n"],
+  ["a name from an alias, first", "related: &k '[[Plan]]'\nother: {*k : first, '[[M/Plan]]': second}\n"],
+  ["a name from an alias, last", "related: &k '[[Plan]]'\nother: {'[[M/Plan]]': first, *k : second}\n"],
+])("nothing is written in properties that Grove can't follow, whatever the name, and the note is reported (S1208 TI review r5 to r7): %s", async (_, lines) => {
   for (const folder of ["M", "O'Brien"]) {
     vi.mocked(updateNoteText).mockClear();
     const { written, failed } = await collision(`---\n${lines}---\n[[Plan]]\n`, folder);
