@@ -423,6 +423,47 @@
       }
     },
     {
+      "name": "a quoted comparison in a property",
+      "input": "[status:\">2\"]",
+      "expected": {
+        "op": "prop",
+        "key": "status",
+        "value": {
+          "op": "term",
+          "text": ">2",
+          "field": "any",
+          "quoted": true
+        }
+      },
+      "note": "quoted is stored only for text that would compare without the quotes."
+    },
+    {
+      "name": "a comparison in a property",
+      "input": "[status:>2]",
+      "expected": {
+        "op": "prop",
+        "key": "status",
+        "value": {
+          "op": "term",
+          "text": ">2",
+          "field": "any"
+        }
+      }
+    },
+    {
+      "name": "other quoted text in a property",
+      "input": "[status:\"a b\"]",
+      "expected": {
+        "op": "prop",
+        "key": "status",
+        "value": {
+          "op": "term",
+          "text": "a b",
+          "field": "any"
+        }
+      }
+    },
+    {
       "name": "a quoted property key",
       "input": "[\"my key\":x]",
       "expected": {

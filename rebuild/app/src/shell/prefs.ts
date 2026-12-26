@@ -4,8 +4,13 @@
 import { SORT_ORDERS, type SortOrder } from "../paths";
 import { readStored, store } from "../storage";
 import { RIGHT_VIEWS, type RightView } from "./rightSidebar";
+import { LEFT_VIEWS, type LeftView } from "./sidebar";
 
 export interface VaultLayout {
+  leftOpen: boolean;
+  leftView: LeftView;
+  /** The query in the search view. */
+  search: string;
   rightOpen: boolean;
   /** Null until the left dock is resized: the theme's width. */
   leftWidth: number | null;
@@ -14,12 +19,15 @@ export interface VaultLayout {
   fileSort: SortOrder;
 }
 
-const DEFAULTS: VaultLayout = { rightOpen: false, leftWidth: null, rightWidth: 300, rightView: "backlinks", fileSort: "alphabetical" };
+const DEFAULTS: VaultLayout = { leftOpen: true, leftView: "files", search: "", rightOpen: false, leftWidth: null, rightWidth: 300, rightView: "backlinks", fileSort: "alphabetical" };
 const key = (vaultPath: string) => `grove.layout:${vaultPath}`;
 
 export function loadLayout(vaultPath: string): VaultLayout {
   const saved = readStored(key(vaultPath), {}) as Partial<VaultLayout>;
   return {
+    leftOpen: typeof saved.leftOpen === "boolean" ? saved.leftOpen : DEFAULTS.leftOpen,
+    leftView: LEFT_VIEWS.includes(saved.leftView!) ? saved.leftView! : DEFAULTS.leftView,
+    search: typeof saved.search === "string" ? saved.search : DEFAULTS.search,
     rightOpen: typeof saved.rightOpen === "boolean" ? saved.rightOpen : DEFAULTS.rightOpen,
     leftWidth: typeof saved.leftWidth === "number" ? saved.leftWidth : DEFAULTS.leftWidth,
     rightWidth: typeof saved.rightWidth === "number" ? saved.rightWidth : DEFAULTS.rightWidth,

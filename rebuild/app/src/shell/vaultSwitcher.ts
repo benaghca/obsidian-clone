@@ -17,7 +17,7 @@ import { icon } from "./icons";
 import { isMenuOpen, type MenuItems, SEPARATOR, showMenu } from "./menu";
 import { closeNotice, notice } from "./notice";
 import { openFolderPrompt, parentFolder } from "./folderPrompt";
-import { addRecent, readRecents, rememberVault, type VaultRef } from "./recentVaults";
+import { addRecent, forgetVault, placeAmong, readRecents, rememberVault, type VaultRef } from "./recentVaults";
 
 export function mountVaultSwitcher(ws: Workspace) {
   const name = h("div", { class: "workspace-drawer-vault-name" });
@@ -40,12 +40,22 @@ export function mountVaultSwitcher(ws: Workspace) {
     name,
   );
 
+  let noVault = false;
   function sync() {
-    name.textContent = ws.vault.name;
+    // Startup has no name yet either: only a window known to have no vault says so.
+    name.textContent = ws.vault.name || (noVault ? "Open a vault" : "");
   }
 
   sync();
-  return { el: button, sync };
+  return {
+    el: button,
+    sync,
+    /** This window started without a vault: the footer offers to open one. */
+    showNoVault() {
+      noVault = true;
+      sync();
+    },
+  };
 }
 
 function current(ws: Workspace): VaultRef {
@@ -58,16 +68,31 @@ function openMenu(ws: Workspace, anchor: HTMLElement, event: MouseEvent, pressed
   const items: MenuItems = [
     ...recents.map((vault) => ({
       title: vault.name,
+      // Two vaults of one name are told apart by where they are.
+      hotkey: recents.some((other) => other !== vault && other.name === vault.name) ? placeAmong(vault, recents) : undefined,
       checked: vault.path === here.path,
       action: () => {
         // A recent vault's path is the one the backend gave back: open exactly that folder.
-        if (vault.path !== here.path) void useVault(ws, vault.path, false, true);
+        if (vault.path !== here.path) void useVault(ws, vault.path, false, true, (problem) => offerForget(vault, problem));
       },
     })),
     SEPARATOR,
     { title: "Manage vaults...", icon: "vault", action: () => showManage(ws, anchor, pressedFrom) },
   ];
   showMenu(items, anchor, { point: { x: event.clientX, y: event.clientY } });
+}
+
+/** A vault on the list that did not open: why, and the way to take it off the list if it is gone for good. */
+function offerForget(vault: VaultRef, problem: string) {
+  notice(
+    [problem, "Its folder may have been moved or renamed, or its drive may not be connected."],
+    15000,
+    // Only the button: a click elsewhere just dismisses the notice.
+    (e) => {
+      if ((e.target as Element).closest(".notice-action")) forgetVault(vault.path);
+    },
+    "Remove from list",
+  );
 }
 
 /** An edit in a note this recently means the user is writing there: a refusal does not take the keyboard. */
@@ -117,7 +142,9 @@ let pendingRetry: HTMLElement | null = null;
 
 /** Open and create: the folder prompt, typed or browsed. The chooser starts beside the current vault. */
 function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement | null) {
-  const start = parentFolder(ws.vault.path);
+  const start = parentFolder(ws.vault.path || readRecents()[0]?.path);
+  // Obsidian's vault manager lists each vault with its folder and "Remove from list".
+  const others = readRecents().filter((vault) => vault.path !== ws.vault.path);
   // A path the backend refuses (S1208 SP): the prompt comes back with that path, as typed or
   // browsed, and the reason under it, so a typo is fixed in place instead of typed again.
   // Escape gives focus back to what had it when the vault name was pressed, or to what the user
@@ -181,6 +208,15 @@ function showManage(ws: Workspace, anchor: HTMLElement, pressedFrom: HTMLElement
     [
       { title: "Open another vault...", action: () => ask(false) },
       { title: "Create new vault...", action: () => ask(true) },
+      ...(others.length
+        ? [
+            SEPARATOR,
+            {
+              title: "Remove from list",
+              submenu: others.map((vault) => ({ title: vault.name, hotkey: placeAmong(vault, others), action: () => forgetVault(vault.path) })),
+            },
+          ]
+        : []),
     ],
     anchor,
   );

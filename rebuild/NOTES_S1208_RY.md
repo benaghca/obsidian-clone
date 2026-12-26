@@ -2260,3 +2260,11 @@ All four blockers came from one design: r26 and r27 wrote a cell's successor of 
 - Of the 153 test and posttest commands, four fail, all known to fail on main: `test-r27a`, `test-r27g`, `test-canvas-notes` and `test-math`.
 - The review's nit stands: no desktop case for Escape in a cell, no menu timing check, no two-window desktop test.
 - Screenshots the runs rewrote were restored.
+
+## Integrate main 2fbca199
+
+Merged local main into RY. Kept the RY, TE and TF browser scripts in the test chain and combined the date and close helpers with main's NO_VAULT import.
+
+- Through gheavy, tsc --noEmit and npm run audit:offline passed (288 source files).
+- Vitest first passed 2,642 of 2,643 tests. Only “finds the cell under the caret” in editor/tables.test.ts failed. With four workers all 2,643 passed across 156 files. A focused Bases, saveBoundary and tables run passed all 694 tests across 25 files.
+- Browser checks remain unverified. The sandbox denied listen on 127.0.0.1 (EPERM) before assertions in test-s1208-ry, test-close-freeze, test-bases-edit, test-bases, test-s1208-te and test-s1208-tf. Approval requests for loopback failed.

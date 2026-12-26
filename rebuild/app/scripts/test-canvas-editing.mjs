@@ -14,8 +14,9 @@ await withBrowser(async ({ send, run, click, point, move, press, chord, check, s
   const node = async id => (await data()).nodes.find(n=>n?.id===id);
   const card = id => `[data-node-id="${id}"]`;
   const selected = () => run(()=>[...document.querySelectorAll('.canvas-node.is-selected')].map(n=>n.dataset.nodeId).sort());
-  const drag = async (p,dx,dy,modifiers=0,inspect) => {
-    await move(p);await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button:'left',buttons:1,clickCount:1,modifiers});
+  // `pressed`: the keys already held at the press, when they differ from those of the drag.
+  const drag = async (p,dx,dy,modifiers=0,inspect,pressed=modifiers) => {
+    await move(p);await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button:'left',buttons:1,clickCount:1,modifiers:pressed});
     for(let i=1;i<=12;i++){await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:p.x+dx*i/12,y:p.y+dy*i/12,buttons:1,modifiers});await sleep(20);}
     if(inspect) await inspect();
     await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x+dx,y:p.y+dy,button:'left',buttons:0,clickCount:1,modifiers});await sleep(380);
@@ -50,7 +51,7 @@ await withBrowser(async ({ send, run, click, point, move, press, chord, check, s
 
   await chord('z');await sleep(380);check(await read()===original,'Undo move restores original bytes');
   await press('Z',10);await sleep(380);check((await node('a')).x===40,'Ctrl+Shift+Z redoes a move');
-  await drag(await point(card('a')),13,17,1);check((await node('a')).x===53&&(await node('a')).y===37,'Alt bypasses grid snapping');
+  await drag(await point(card('a')),13,17,1,undefined,0);check((await node('a')).x===53&&(await node('a')).y===37,'Alt pressed during a drag bypasses grid snapping');
   await drag(await point(card('a')),45,15,8);check((await node('a')).y===37,'Shift drag locks the dominant axis');
   await press('ArrowRight');await sleep(380);check((await node('a')).x===105,'Arrow keys nudge by five units');
   await press('ArrowRight',8);await sleep(380);check((await node('a')).x===205,'Shift-arrow nudges by one hundred units');
