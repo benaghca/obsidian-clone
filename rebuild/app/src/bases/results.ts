@@ -18,7 +18,7 @@ import { submitBytes } from "../vaultWrite";
 import type { Workspace } from "../workspace";
 import type { Value } from "./expression";
 import { baseNotice } from "./notice";
-import { noteKey } from "./model";
+import { propOf } from "./model";
 
 /** What the view shows: its column names and each shown row's cell text. */
 export interface ShownTable { headers: string[]; rows: string[][] }
@@ -62,7 +62,7 @@ export function entryText(key: string, entry: ShownEntry, want: PropertyType | n
   let value: Value;
   try { value = entry.context.get(key); }
   catch (error) { return error instanceof Error ? error.message : String(error); }
-  const p = entry.row.props.find(p => p.key === noteKey(key));
+  const p = propOf(entry.row.props, key);
   if (p && want && fits(p, want)) value = asType(p, want);
   return shownText(key, value, p, kind(key, value));
 }

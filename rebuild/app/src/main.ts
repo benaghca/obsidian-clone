@@ -32,9 +32,9 @@ import { openDailyNote } from "./editorHost";
 import { filesChanged } from "./editor/livePreview";
 import { refreshEmbeddedQueries } from "./editor/queryBlock";
 import { docNeedsFileRefresh } from "./listPatch";
-import { refreshPropertyTypes } from "./editor/properties";
+import { leaveDate, refreshPropertyTypes } from "./editor/properties";
 import { fileSettings, followBoardMove, keepCanvasCopy, keepConflictCopy, newNote, NO_VAULT } from "./fileOps";
-import { bindCloseFlush, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, workPending } from "./quitFlush";
+import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
 import { installPathBarrier } from "./pathBarrier";
@@ -72,6 +72,7 @@ import { pathQuery } from "./shell/searchQuery";
 import { createRightSidebar } from "./shell/rightSidebar";
 import { rememberVault } from "./shell/recentVaults";
 import { createSidebar } from "./shell/sidebar";
+import { saveBarrier } from "./shell/vaultSwitcher";
 import { notice } from "./shell/notice";
 import { createSidedocks } from "./shell/sidedock";
 import { fileName, isNoteFile, noteName, parentDir, trimSlashes } from "./paths";
@@ -585,11 +586,11 @@ ws.on((change) => {
 // (local main 0163ba8). It asks before discarding only when that could not keep them, or when
 // accepted work (a rename's link updates) is still running; the window stays open otherwise.
 async function confirmCloseUnsaved(): Promise<boolean> {
-  const notes = ws.editors.unsavedPaths().map(fileName);
+  const notes = [...ws.editors.unsavedPaths().map(fileName), ...failedSaves()];
   const work = pendingWork();
   const what = notes.length ? notes.join(", ") : work.length ? "" : "some changes";
-  // Accepted work still running, such as a rename's link updates (S1208 RA review r9).
-  const still = work.length ? `Grove is still updating ${work.join(", ")}; closing now can leave links, tabs or bookmarks with the old name. ` : "";
+  // Accepted work still running, each kind with its consequence (quitFlush.ts).
+  const still = stillRunning();
   const { ok } = await confirmDialog({
     title: "Close without saving?",
     message: `${still}${what ? `Grove could not save ${what}, or keep it to save the next time this vault opens. ` : ""}If you close now, those changes are lost. Keep Grove open to copy the text somewhere safe, or to try again.`,
@@ -611,17 +612,15 @@ if (isTauri) {
       // is still unsaved then goes in the handoff record for the next open. It is not tried while
       // accepted work runs, and refuses while a replay is still in flight (review r14), since the
       // record cannot account for those; confirmCloseUnsaved is asked then, or when it fails.
-      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => ws.editors.flush()), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
+      // A date typed in a property and not yet left is written (or dropped, if unfinished) before the
+      // editors flush: destroying the window sends no blur and no beforeunload (S1208 RY review r22).
+      await bindCloseFlush(getCurrentWindow(), () => flushForClose(() => (leaveDate(), ws.editors.flush())), QUIT_FLUSH_MS, rememberWorkspace, confirmCloseUnsaved, () => savesPending(ws.editors) || workPending(), freezeForClose);
     } catch (err) {
       console.error("Could not keep saves on close", err);
     }
   })();
   // Pop-outs share the backend vault. A switch in either window waits for both.
-  void installVaultSwitch({
-    flushNotes: () => ws.editors.flush(),
-    dirty: () => savesPending(ws.editors),
-    reload: () => location.reload(),
-  }).catch((err) => console.error("Could not coordinate vault switches", err));
+  void installVaultSwitch(saveBarrier(ws)).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     hold(under) {
       ws.editors.hold(under);
@@ -665,6 +664,8 @@ if (isTauri) {
 }
 window.addEventListener("beforeunload", () => {
   rememberWorkspace();
+  // A date typed in a property and not yet left is written first, so the flush takes it.
+  leaveDate();
   void flushOpenSaves(() => ws.editors.flush());
 });
 

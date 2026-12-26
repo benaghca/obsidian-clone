@@ -10,7 +10,7 @@ import { whereFromEvent, type Group } from "../tabs";
 import type { Workspace } from "../workspace";
 import type { Value } from "./expression";
 import { leaves, linkNodes } from "./linkText";
-import { baseModel, noteKey } from "./model";
+import { baseModel, noteKey, propOf } from "./model";
 
 export type BaseModel = ReturnType<typeof baseModel>;
 export type SelectedEntry = ReturnType<BaseModel["select"]>[number];
@@ -167,7 +167,7 @@ export function createCardGrid(ws: Workspace, group: Group, scroller: HTMLElemen
 
   function renderCardValue(key: string, entry: SelectedEntry, model: BaseModel): HTMLElement {
     let value = entry.context.get(key);
-    const p = entry.row.props.find((prop) => prop.key === noteKey(key));
+    const p = propOf(entry.row.props, key);
     const want = propertyIndex(ws).host.typeOf(noteKey(key));
     if (p && want && fits(p, want)) value = asType(p, want);
     const kind = propType(key, value);

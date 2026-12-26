@@ -475,3 +475,65 @@ test("two windows' different edits of one drawing that both reach the next start
     next: () => import("./vaultWrite.ts?window=drawings-older-next"),
   }, 3, 1);
 });
+
+// S1208 RY and SK together (merge of main b0678776): RY makes a cell's change from the queued record itself
+// and follows a move with a replay still out; SK tells two pages' records apart by their bases.
+const queueHere = async (path: string, text: string, gen: number, base?: string) => {
+  sealWrites();
+  expect(await writeVaultNote(path, text, undefined, gen, "/vault-a", undefined, undefined, undefined, base)).toBe("queued");
+  unsealWrites();
+};
+for (const [name, text, load] of [
+  // @ts-expect-error Vite query instance
+  ["other text", "two\n", () => import("./vaultWrite.ts?window=ry-int-made-from")],
+  // @ts-expect-error Vite query instance
+  ["the text that record was based on", "zero\n", () => import("./vaultWrite.ts?window=ry-int-made-back")],
+] as const) {
+  test(`a change made from another window's queued record, to ${name}, takes its place: written once, no conflicted copy, nothing left`, async () => {
+    disk.set("N.md", "zero\n");
+    await queueHere("N.md", "one\n", 1, "zero\n");
+    // This page's own count for the path is higher; it says nothing about the other window's record.
+    for (let i = 0; i < 5; i++) bumpPathGen("N.md");
+    const next = (await load()) as VaultModule;
+    const start = next.pendingNote("/vault-a", "N.md");
+    expect(start).toMatchObject({ text: "one\n", base: "zero\n" });
+    expect(await next.writeNoteFrom("N.md", text, start!, undefined, "/vault-a")).toBe("sent");
+    expect(disk.get("N.md")).toBe(text);
+    expect(await next.flushHandoff()).toBe(true);
+    expect([...disk.keys()]).toEqual(["N.md"]);
+    expect(api.createNote).not.toHaveBeenCalled();
+    expect([...store.keys()]).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
+
+for (const [fate, load] of [
+  // @ts-expect-error Vite query instance
+  ["moved", () => import("./vaultWrite.ts?window=ry-int-board-moved")],
+  // @ts-expect-error Vite query instance
+  ["deleted", () => import("./vaultWrite.ts?window=ry-int-board-deleted")],
+] as const) {
+  test(`a board handed off with no base, ${fate} while its replay reads it: the old name isn't written again`, async () => {
+    disk.set("Old.canvas", "{\"nodes\":[]}");
+    await queueHere("Old.canvas", "{\"nodes\":[1]}", 1);
+    const next = (await load()) as VaultModule;
+    const kept: string[][] = [];
+    next.setBoardCopier((path, text) => { kept.push([path, text]); return true; });
+    let answer!: () => void;
+    vi.mocked(api.readNote).mockImplementationOnce(() => new Promise((_, reject) => { answer = () => reject(new Error("not found")); }));
+    const flush = next.flushHandoff();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    const old = disk.get("Old.canvas")!;
+    disk.delete("Old.canvas");
+    if (fate === "moved") {
+      disk.set("New.canvas", old);
+      next.retargetHandoff("/vault-a", (path) => path === "Old.canvas", () => "New.canvas");
+    } else next.discardHandoff("/vault-a", (path) => path === "Old.canvas");
+    answer();
+    expect(await flush).toBe(true);
+    expect(kept).toEqual(fate === "moved" ? [["New.canvas", "{\"nodes\":[1]}"]] : []);
+    expect([...disk.keys()]).toEqual(fate === "moved" ? ["New.canvas"] : []);
+    expect([...store.keys()]).toEqual([]);
+    next.resetHandoffForTests();
+  });
+}
