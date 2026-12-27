@@ -202,8 +202,10 @@ export class SettingsStore {
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /**
-   * Chain key for each remembered move, from the earliest move that carried one of its bookmarks.
-   * Two moves share a key only when they carried the same bookmark. A later chain that reused a
+   * Chain key for each bookmark a remembered move carried. The key is the earliest move of that
+   * bookmark's chain and the bookmark itself. Two bookmarks one path-wide move carried do not
+   * share a key, so a later step that carried only one of them does not retire the other.
+   * Two moves share a key only when they carried that same bookmark. A later chain that reused a
    * path does not. Rebuilt whenever covered floors are recorded.
    */
   private moveIdentityKeys = new Map<BookmarkOp, readonly string[]>();
@@ -959,7 +961,8 @@ export class SettingsStore {
   /**
    * Record which chain each move carried, and where a contained move's bookmarks ended.
    * The chain is the earliest move `carryLineage` still includes, so a gap on the path
-   * starts a new chain. A later adoption uses that key instead of the path.
+   * starts a new chain. The key names that bookmark too: one move can carry several, and a
+   * later step retires only the ones it carried. A later adoption uses that key instead of the path.
    */
   private rememberMoveLineage(
     steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
@@ -977,7 +980,7 @@ export class SettingsStore {
       for (const item of known) {
         const lineage = carryLineage(steps, index, item);
         const root = lineage[0]?.op ?? step.op;
-        const key = renameChainKey(root);
+        const key = renameChainKey(root, item);
         if (!keys.includes(key)) keys.push(key);
         if (!landedOps.has(step.op)) continue;
         let path = step.op.to;
@@ -1391,14 +1394,34 @@ type BookmarkOrder = { at: number; writer: string; index: number };
  */
 let bookmarkEpoch = 0;
 const bookmarkOpStamp = new WeakMap<BookmarkOp, { epoch: number; index: number }>();
-/** One id per earliest move of a carried chain. The op object is the identity, so a path reuse is a different chain. */
+/**
+ * One id per earliest move of a carried chain. The op object keeps a path reuse on a different
+ * chain. It is not enough on its own: one move can carry several bookmarks, and the key names
+ * each of them so a later step that carried only one does not retire the others.
+ */
 let renameChainSerial = 0;
 const renameChainIds = new WeakMap<BookmarkOp, number>();
 
-function renameChainKey(root: BookmarkOp): string {
+function renameChainId(root: BookmarkOp): number {
   let id = renameChainIds.get(root);
   if (id == null) renameChainIds.set(root, (id = ++renameChainSerial));
-  return `rename-chain:${id}`;
+  return id;
+}
+
+/**
+ * The bookmark a chain carries, without the path: a chain changes the path.
+ * Type, creation time and heading, as `sameCreatedBookmark` compares them.
+ * A missing creation time does not match a present one. Two with none still differ by heading.
+ */
+function carriedIdentityKey(item: Record<string, unknown>): string {
+  const type = typeof item.type === "string" ? item.type : "";
+  const sub = typeof item.subpath === "string" ? item.subpath : "";
+  const ctime = item.ctime == null ? "none" : `${typeof item.ctime}:${String(item.ctime)}`;
+  return JSON.stringify([type, ctime, sub]);
+}
+
+function renameChainKey(root: BookmarkOp, item: Record<string, unknown>): string {
+  return `rename-chain:${renameChainId(root)}:${carriedIdentityKey(item)}`;
 }
 
 function resetBookmarkOpEpoch() {
@@ -1630,12 +1653,13 @@ function descendantMutationKeys(op: BookmarkOp): string[] {
 
 /**
  * Member-path floors for bookmarks a drop took, one chain each.
- * The chain is the earliest move `lineageBack` still includes, the same continuity as
- * `carryLineage`. A gap stops the walk, so an insert of another bookmark on a path this
- * chain left is not appended, whether or not the creation times agree. A remembered
- * identity that is not in that list does not get a floor. The path at the drop is floored
- * at the drop. Each path a rename left is floored at that rename, so the rename still
- * replays. A move of another chain that only shares the path does not match.
+ * The chain is the earliest move `lineageBack` still includes and the bookmark it carried,
+ * the same continuity as `carryLineage`. A gap stops the walk, so an insert of another
+ * bookmark on a path this chain left is not appended, whether or not the creation times
+ * agree. Two bookmarks one move carried do not share the floor. A remembered identity that
+ * is not in that list does not get a floor. The path at the drop is floored at the drop.
+ * Each path a rename left is floored at that rename, so the rename still replays. A move
+ * of another chain that only shares the path, or only shares the move, does not match.
  */
 function carriedMemberPathFloors(
   steps: readonly ReplayStep[],
@@ -1651,7 +1675,8 @@ function carriedMemberPathFloors(
     const carried = lineageBack(steps, dropAt, member, member.path);
     const root = carried[0]?.op;
     if (!root) continue;
-    const chain = renameChainKey(root);
+    // The bookmark, not only the earliest move. Two bookmarks that move carried do not share this floor.
+    const chain = renameChainKey(root, member);
     for (const step of carried) {
       const at = orderOf(step.op);
       if (!at || !step.from) continue;

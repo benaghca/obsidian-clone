@@ -264,7 +264,7 @@ Rename X to W to Z, drop G, flush, and adopt A back at X. A is shown at Z and th
 
 Floor and supersession keys, and whether one can reject or retire a move that carried a different bookmark and only shares a path:
 
-- `rename-chain`. A later step of the chains a move carried. A different bookmark does not share the key. No change (r21).
+- `rename-chain`. A later step of the chains a move carried. A different bookmark does not share the key. No change (r21). Corrected in r27: two bookmarks one move carried did share it.
 - `path`. Adds, removes, inserts, and a move with no recorded chain. A remembered move does not consult it. An unrecorded move renames every file on the path, so it should still lose. No change.
 - `kind`. A placement, creation time and every field but the title. A different creation time does not match, and moves do not consult it. No change.
 - `group`. The group's creation time, including a group nested in a drop and the group an insert or a placement names. Not a path. No change.
@@ -287,7 +287,7 @@ A title supersedes another title only for the same bookmark: every field but the
 
 Floor and supersession keys. For each op the key carries, whether it can reject or retire an op of a different bookmark:
 
-- `rename-chain`, effect `path`. Raised by a contained move, one key for the move that started the chain. Consulted by a later move of that same chain. A move of a different bookmark is a different op and does not share the key. Two bookmarks one path-wide move carried are that one chain. No change (r21).
+- `rename-chain`, effect `path`. Raised by a contained move, one key for the move that started the chain. Consulted by a later move of that same chain. A move of a different bookmark is a different op and does not share the key. Two bookmarks one path-wide move carried are that one chain. No change (r21). Corrected in r27: those two bookmarks shared this key. The chain names each bookmark.
 - `path` (`path:` plus a heading). The op kinds:
   - `add`, effect `presence`. The op names a path. `bookmarkTree` treats creation time as irrelevant for a second file at that path. It rejects an older removal or unrecorded move of the path. It does not reject a title or a placement. No separate identity. No change.
   - `remove`, effect `absence`. Deletes every plain bookmark on the path. It rejects an older add, insert, drop, or unrecorded move of that path. The conflict is the path, including a drop of one of the files there. No change.
@@ -369,7 +369,7 @@ Effect pairs in `effectSupersedes`. The pair is not the identity. The key that c
 
 Where one op rejects another. `uncoveredBookmarkBatches` drops what the snapshot contains, then calls `bookmarkOpSuperseded` with the retargeted title and the index the op had in its batch. `hearBookmark` calls the same check on the signature the writer sent. A heard op is not aimed: the move that would aim it is already gone from the batches, and strict apply does not put a title onto a path the signature does not name. A title that already names the landed path still meets the floor raised there.
 
-- A remembered move. `rename-chain`, effect `path`. One key for the move that started the chain. A different bookmark does not share it. Judged on the move itself. There is no retarget. No change (r21).
+- A remembered move. `rename-chain`, effect `path`. One key for the move that started the chain. A different bookmark does not share it. Judged on the move itself. There is no retarget. No change (r21). Corrected in r27: a path-wide move's bookmarks shared that key. Each bookmark has its own.
 - A move with nothing recorded. `path` on both ends. The op renames every file there. Path-wide. No change.
 - A title. `title-id` of the signature the caller passes. During adoption that is the signature after the covered move has aimed it, and the index stays the one the batch delivered, so a later clear of that bookmark still wins. Fixed (r25). The path key is not read for another title. It still carries the title, so an older removal of the path the title names loses.
 - A drop. `title-id`, then the placement key, then `bookmarkOpKeys` with `title`, `placement`, and `drop` skipped. The placement key carries absence for this bookmark, title aside, so another drop of this bookmark loses, and so does a placement of it. A drop of a different bookmark shares the path, query, or url only as effect `drop`, which this check skips. Absence left on that shared key is a removal of every plain bookmark there, and it still rejects the drop. Fixed (r25).
@@ -446,5 +446,24 @@ Regressions that failed on the store r25 left. Each one adopts twice, so an earl
 - A covered rename of B onto X does not reject an older drop of A, the file that was already there. A stayed.
 - That rename still rejects an older drop of B. Putting B back on Y used to let the drop remove it.
 - A title changed from "First" to "Second" before X moves to Z keeps the index it was delivered with after an earlier adoption removed two unrelated adds. The second adoption has Z titled "First". "Second" was numbered by what remained, and "First" stayed.
+
+`heard()` was left as r21 fixed it.
+
+## Reconciliation r27
+
+A path-wide rename remembers every bookmark it carried. A later rename of only one of them used the same `rename-chain` key, because the key was the earliest move and nothing else. That later step raised `path` on the one key, `moveSuperseded` treated every chain as superseded, and the first rename was dropped while another bookmark it carried was still on the old path.
+
+Rename X to Y for A and B, flush, and adopt only A back at X. The first rename stays and shows A at Y. Rename Y to Z and flush. That step remembers only A. Adopt A at Z and B back at X. B is shown at Y. The same holds when neither file has a creation time and the headings differ, and when a third bookmark came along on the first rename and is back at X too. Both of those move to Y. The first rename is retired only when every bookmark it carried has a later step.
+
+The chain key is the earliest move and the bookmark: type, creation time and heading. The path is not part of it. A missing creation time does not match a present one.
+
+Keys built from a move, and whether two bookmarks that move carried collapse into one:
+
+- `rename-chain`, effect `path`. Was one key for the earliest move, so every bookmark it carried shared it. Now one key per bookmark. A later step floors only the bookmarks it carried. The move is retired when every one of those keys has a later step. Fixed (r27).
+- `member-path-chain`. Built from that chain key. It had the same collapse, so a drop of one bookmark floored the chain of the others. The floor is now that bookmark's chain. A move that did not carry the dropped bookmark does not match. A move that did is still rejected when that bookmark's chain has the floor on the path it leaves: the op would rename it too. Fixed (r27).
+- `movedDropKeys`, the placement key of each bookmark a move carried, at the path it left and the path it landed on. Already one key per bookmark. A different creation time does not match, and a missing one does not match a present one. Two with none still differ by type and heading. No change (r26).
+- `path`, the path the bookmarks landed on. Path-wide on purpose: an older removal of every plain bookmark there still loses. A remembered move does not consult it for its own supersession. A drop does not read `path` there. No change (r26).
+- `member-path`. The path alone, for a move with nothing recorded. That move renames every file on the path, so it should still lose. Not a remembered identity. No change.
+- `moveLandedPaths`. The paths a contained move reached, not a bookmark key. It feeds the path floor above. No change.
 
 `heard()` was left as r21 fixed it.
