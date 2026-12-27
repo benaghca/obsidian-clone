@@ -749,6 +749,11 @@ export class NoteEditors {
     }
   }
 
+  /** The notes loaded in the editor, shown or not. */
+  loaded(): string[] {
+    return [...this.states.keys()];
+  }
+
   /** Whether a note is loaded in the editor (its text may hold unsaved edits). */
   isLoaded(path: string) {
     return this.states.has(path);

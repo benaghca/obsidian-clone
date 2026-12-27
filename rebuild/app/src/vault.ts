@@ -287,6 +287,17 @@ export class Vault {
   private diskChanges = listeners<[string, readonly string[]]>();
   /** Each change on disk that is not ours (the watcher's kind and paths), as it arrives, before any batching. */
   readonly onDiskChange = this.diskChanges.on;
+  private outside = listeners<[readonly { kind: string; paths: string[] }[], readonly { kind: string; paths: string[] }[]]>();
+  /**
+   * Changes on disk that are not ours, in order, as soon as a file list that shows them is in and before open notes are read
+   * again. With them, the changes that have come since that list was asked for: it may show those too, or not.
+   */
+  readonly onOutside = this.outside.on;
+  /**
+   * Batches no installed file list shows yet: their own read may be discarded for a newer one. `late`: the batch went on
+   * without it, so what it reloaded after a rename was under a name the editors did not have yet.
+   */
+  private unlisted: { batch: { kind: string; paths: string[] }[]; late: boolean }[] = [];
   /**
    * An audio, video, or PDF path was created, removed, or renamed in one disk batch.
    * Fired once per path after that batch's file list is installed, or when that read is
@@ -424,6 +435,21 @@ export class Vault {
       return { id: item.id, paths: item.paths, refreshed: refreshed ? [...refreshed] : [] };
     });
     this.show(listed, notes);
+    this.tellOutside();
+  }
+
+  /** The list just installed was read after every batch still waiting here arrived. */
+  private tellOutside() {
+    const due = this.unlisted;
+    if (!due.length) return;
+    this.unlisted = [];
+    this.outside.emit(due.flatMap(({ batch }) => batch), this.pending ?? []);
+    for (const { batch, late } of due) {
+      if (!late || !batch.some(({ kind }) => kind === "rename")) continue;
+      const { touch, reload } = reduceBatch(batch);
+      for (const path of touch) if (!mediaKind(path)) this.touch(path);
+      for (const path of reload) void this.reload(path);
+    }
   }
 
   /** Keep reading until a snapshot that started after the latest edit can install. */
@@ -505,6 +531,7 @@ export class Vault {
 
   /** Drop structural batches that will never install. */
   private clearStructure() {
+    this.unlisted = [];
     this.pendingStructure = [];
     this.refreshedByStructure.clear();
   }
@@ -713,7 +740,15 @@ export class Vault {
     try {
       const { refresh, touch, reload, media, structure } = reduceBatch(batch);
       const structureId = structure.length ? ++this.nextStructure : 0;
-      if (refresh) await this.refreshFiles(structure, structureId);
+      if (refresh) {
+        const waiting = { batch, late: false };
+        this.unlisted.push(waiting);
+        try {
+          await this.refreshFiles(structure, structureId);
+        } finally {
+          waiting.late = true;
+        }
+      }
       if (wave !== this.wave || !pageOwnsDisk()) return;
       const touched = new Set(touch);
       for (const path of touch) this.touch(path);

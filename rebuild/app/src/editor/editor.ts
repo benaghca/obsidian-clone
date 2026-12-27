@@ -3,9 +3,9 @@
 
 import { acceptCompletion, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, insertNewlineAndIndent } from "@codemirror/commands";
-import { getSearchQuery, openSearchPanel, search, searchKeymap, searchPanelOpen } from "@codemirror/search";
+import { getSearchQuery, openSearchPanel, search, searchKeymap, searchPanelOpen, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, type Extension, type SelectionRange, type StateCommand, type Text, type Transaction } from "@codemirror/state";
-import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, ViewPlugin } from "@codemirror/view";
+import { EditorView, type KeyBinding, keymap, layer, RectangleMarker, runScopeHandlers, ViewPlugin } from "@codemirror/view";
 import { h } from "../shell/dom";
 import { icon } from "../shell/icons";
 import { blocks } from "./blocks";
@@ -139,6 +139,36 @@ export function searchMatchAtOrAfter(matches: ReturnType<typeof searchMatches>, 
   return matches.find((m) => m.from >= from) ?? matches[0];
 }
 
+/** The lines a query was made from, when it is a selection of several: the find field has one line, and shows each break as `\n`. */
+const pickedLines = new WeakMap<SearchQuery, string>();
+
+/**
+ * Text is searched for and put in as typed: CodeMirror reads `\n`, `\t` and `\\` as escapes also without the regular
+ * expression option, so `\theta` was never found and replacing with `\nabla` broke the line (S1208 TI). Its panel makes
+ * a query of its own at each key, so the literal one is set right after it. A selection of several lines is searched for
+ * as it is, for as long as the find field is left as it was filled in; what replaces it is still as typed (review r1).
+ */
+export const literalSearch = EditorState.transactionExtender.of((tr) => {
+  const query = tr.effects.findLast((e) => e.is(setSearchQuery))?.value as SearchQuery | undefined;
+  if (!query || query.regexp || (query.literal && !query.search.includes("\n"))) return null;
+  const { replace, caseSensitive, wholeWord, test } = query;
+  const search = query.search.replace(/\n/g, "\\n"); // opened again on a selection, it has the breaks themselves
+  const before = getSearchQuery(tr.startState), { from, to } = tr.startState.selection.main;
+  const selected = to - from <= 100 ? tr.startState.sliceDoc(from, to) : "";
+  const lines = query.literal ? query.search
+    : before.search === search && pickedLines.has(before) ? pickedLines.get(before)!
+    : selected.includes("\n") && selected.replace(/\n/g, "\\n") === search ? selected : null;
+  const next = new SearchQuery({ search, replace, caseSensitive, wholeWord, test, literal: true });
+  if (lines !== null) {
+    // What its cursor looks for. CodeMirror fills it from `search`, which has to be what the field shows. `unquoted` is
+    // internal to @codemirror/search (6.7.2): when that is updated, "replacing a selection of several lines" in
+    // search.test.ts and the two-line replace in scripts/test-s1208-ti.mjs tell whether it still works this way.
+    (next as unknown as { unquoted: string }).unquoted = lines;
+    pickedLines.set(next, lines);
+  }
+  return { effects: setSearchQuery.of(next) };
+});
+
 /** Ctrl+F. From a button or toggle of the open panel it only goes back to the field: CodeMirror would replace the query with the match it selected. */
 export function openFind(view: EditorView): boolean {
   if (!finding(view)) return openSearchPanel(view);
@@ -147,7 +177,7 @@ export function openFind(view: EditorView): boolean {
 }
 
 /** Rearrange the stock panel once, preserving its fields, handlers and keyboard scope. */
-function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
+function styleSearchPanel(view: EditorView, panel: HTMLElement, field: HTMLInputElement) {
   const focused = document.activeElement === field;
   const selection = [field.selectionStart, field.selectionEnd] as const;
   const button = (name: string, label: string, glyph: Parameters<typeof icon>[0]) => {
@@ -190,7 +220,17 @@ function styleSearchPanel(panel: HTMLElement, field: HTMLInputElement) {
   if (focused) { field.focus(); field.setSelectionRange(...selection); }
   // CodeMirror reads a field on key-up and when it is left. Pasted by mouse or put in by an input method it has
   // had no key, and a click on a button below no longer leaves it: read it on every input.
+  // After Replace or Replace all, undo and redo are the note's until a field is typed in: the last thing done was there.
+  let replaced = false;
+  panel.addEventListener("click", (e) => (replaced ||= !!(e.target as Element).closest("button[name^=replace]")));
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target === replace) replaced = true;
+    if (!replaced || !(e.ctrlKey || e.metaKey) || !/^[zy]$/i.test(e.key) || !runScopeHandlers(view, e, "editor")) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
   panel.addEventListener("input", (e) => {
+    replaced = false;
     const t = e.target as HTMLInputElement;
     if (t.type !== "checkbox") t.dispatchEvent(new Event("change"));
   });
@@ -231,7 +271,7 @@ const searchCounter = ViewPlugin.define((view) => {
         }
       }
       const panel = field.closest<HTMLElement>(".cm-search")!;
-      if (!panel.querySelector(".cm-search-input")) styleSearchPanel(panel, field);
+      if (!panel.querySelector(".cm-search-input")) styleSearchPanel(view, panel, field);
       const count = panel.querySelector(".cm-search-count")!;
       const at = searchMatchIndex(matches, selection);
       count.textContent = `${at + 1} / ${matches.length}`;
@@ -313,6 +353,7 @@ export function createNoteState({ doc, host, extensions = [], history: withHisto
       contextMenu,
       clipboard,
       search({ top: true }),
+      literalSearch,
       EditorView.scrollHandler.of(scrollToFind),
       searchCounter,
       wikilinkCompletion,

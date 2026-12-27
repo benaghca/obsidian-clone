@@ -21,6 +21,18 @@ function switcherNotes(ws: Workspace) {
   return [...notes, ...rest];
 }
 
+/** Names that notes link to and no file has, once each: notes to be made (not pictures and the like, nor "../" paths). */
+export function missingNotes(unresolved: Record<string, string[]> | undefined, exists: (name: string) => boolean): string[] {
+  const names = new Map<string, string>();
+  for (const target of Object.values(unresolved ?? {}).flat()) {
+    const name = target.replace(/\.md$/i, "");
+    if (/^\.{0,2}\//.test(name) || NOT_A_NOTE.test(name) || names.has(name.toLowerCase()) || exists(name)) continue;
+    names.set(name.toLowerCase(), name);
+  }
+  return [...names.values()];
+}
+const NOT_A_NOTE = /\.(?:canvas|base|excalidraw|pdf|png|jpe?g|gif|webp|svg|bmp|avif|ico|mp3|wav|m4a|ogg|3gp|flac|mp4|webm|ogv|mov|mkv)$/i;
+
 /** The aliases as last read. The switcher opens with these at once and takes the current ones when they arrive. */
 const knownAliases = perWorkspace(() => ({ list: [] as { path: string; alias: string }[] }));
 
@@ -29,6 +41,7 @@ const knownAliases = perWorkspace(() => ({ list: [] as { path: string; alias: st
 export function openQuickSwitcher(ws: Workspace) {
   const aliases = knownAliases(ws);
   const loading = propertyIndex(ws).aliases().then((list) => { aliases.list = list; }, (err) => console.warn("Could not read the aliases", err));
+  const missing = missingNotes(ws.vault.links.unresolved, (name) => ws.vault.linkExists(name, null));
   openPrompt<SwitcherItem>({
     loading,
     same: (a, b) => a.path === b.path && a.name === b.name,
@@ -45,12 +58,13 @@ export function openQuickSwitcher(ws: Workspace) {
       ["shift ↵", "to create"],
       ["esc", "to dismiss"],
     ],
-    items: (query) => switcherItems(query, switcherNotes(ws), ws.recent, ws.active.path, aliases.list),
+    items: (query) => switcherItems(query, switcherNotes(ws), ws.recent, ws.active.path, aliases.list, missing),
     render(item, row) {
       // An alias shows the note it names; any other row its folder.
       suggestionText(row, item.name, item.indices, !item.path ? "" : item.alias ? item.path.replace(/\.md$/i, "") : parentDir(item.path), item.folderIndices);
       if (item.alias) row.append(h("div", { class: "suggestion-aux", "aria-label": "Alias" }, icon("forward", 16)));
-      if (item.path === null) row.append(h("div", { class: "suggestion-aux" }, h("span", { class: "suggestion-action" }, "Enter to create")));
+      if (item.missing) row.append(h("div", { class: "suggestion-aux", "aria-label": "Not created yet" }, icon("file-plus", 16)));
+      else if (item.path === null) row.append(h("div", { class: "suggestion-aux" }, h("span", { class: "suggestion-action" }, "Enter to create")));
     },
     choose(item, e) {
       const where = whereFromEvent(e);

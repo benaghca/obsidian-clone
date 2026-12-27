@@ -17,8 +17,8 @@ import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveD
 import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
-import { fileName, isNoteFile, isUnder, movedPath, parentDir, viewFileExt } from "./paths";
-import { wrongRewrite } from "./links/update";
+import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
+import { moveReach, wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -272,7 +272,11 @@ export async function renameFile(ws: Workspace, path: string, newName: string) {
   const problem = renameError(ws, path, newName, true);
   if (problem) throw new Error(problem);
   const { to } = renameTarget(ws, path, newName);
-  if (to) await relocate(ws, path, to);
+  if (!to) return;
+  await relocate(ws, path, to);
+  // A note may have such a name, as in Obsidian ("Issue #12"), but its links stay as they are (links/update.ts).
+  const unlinkable = /[#[\]|]/;
+  if (isNoteFile(to) && unlinkable.test(fileName(to)) && !unlinkable.test(fileName(path))) notice([LINK_CHARS], 8000);
 }
 
 /** Move a note or folder into another folder ("" for the vault root). */
@@ -368,7 +372,11 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     const before = ws.vault.fileRefs();
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
-    const sources = targets.length ? await api.linkSources(targets) : [];
+    const { rivals, movers } = moveReach(before, from, to, ws.vault.links, (path) => !!ws.editors.doc(path));
+    const linkers = targets.length ? await api.linkSources([...targets, ...rivals]) : [];
+    // Typed or pasted and not saved yet, a link is not in the backend's index (S1208 TI review r2).
+    const open = before.filter((n) => isNoteFile(n.path) && !under(n.path) && ws.editors.doc(n.path)).map((n) => n.path);
+    const sources = [...new Set([...linkers, ...open, ...movers])];
     const switched = () => {
       if (!staleRoot(vault)) return false;
       releaseSaves(ws, under);
@@ -378,7 +386,7 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (switched()) return false;
     // With the same files and linking notes the update will use: a link it would write to a moved
     // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
-    const wrong = await wrongRewrite(ws, from, to, before, sources);
+    const wrong = await wrongRewrite(ws, from, to, before, [...linkers, ...open]);
     // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
     if (switched()) return false;
     if (wrong) {
@@ -434,6 +442,186 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (!moved) releaseSaves(ws, under);
     throw err;
   }
+}
+
+/** The part of a path a move outside must keep for Grove to take it as the same file: a note stays a note. */
+const extensionOf = (path: string) => (/\.[^./]+$/.exec(path)?.[0] ?? "").toLowerCase();
+
+type OutsideChange = { kind: string; paths: string[] };
+/** Renames made outside, by the change's own `paths`: saves to the old name wait until `followOutside` has moved them on. */
+const outsideHolds = new Map<readonly string[], () => void>();
+/** A file list, or the next rename, that never comes must not keep a note from being saved. */
+const OUTSIDE_HOLD_MS = 10_000;
+/**
+ * Open and renamed files, by their old path, that the last file list had neither there nor at `to`, where the renames so
+ * far took them, or that a change still to be followed takes from `to`, where another file may be by now: a later batch
+ * says where they are (S1208 TI review r2, r3, r4). A `to` of null: its file is lost for good. Saves to them wait.
+ */
+const adrift = new Map<string, { to: string | null; end: () => void }>();
+
+/**
+ * A change made outside Grove, as it arrives. Until the file list shows a rename, a save to the old name would make
+ * that file again, and the tab would stay on it (S1208 TI review r1).
+ */
+export function holdOutside(ws: Workspace, kind: string, paths: readonly string[]) {
+  const [from, to] = paths;
+  if (kind !== "rename" || !from || !to) return;
+  const under = (p: string) => isUnder(p, from);
+  const end = () => {
+    if (!outsideHolds.delete(paths)) return;
+    clearTimeout(timer);
+    releaseSaves(ws, under);
+  };
+  const timer = setTimeout(end, OUTSIDE_HOLD_MS);
+  holdSaves(ws, under);
+  outsideHolds.set(paths, end);
+}
+
+/**
+ * Changes made outside Grove, once the file list shows them (S1208 TI). A file or folder renamed there takes its open
+ * tabs, unsaved text, history and bookmarks with it. Before, the tab stayed on the old name, and the next key wrote a
+ * second note there. Links are left as they are: whoever renamed the file may be updating them too. A note that was
+ * deleted stays open with its text, which may be the only copy left, and a notice says so. `coming`: the changes of the
+ * next batch so far.
+ */
+export function followOutside(ws: Workspace, batch: readonly OutsideChange[], coming: readonly OutsideChange[] = []) {
+  try {
+    const vault = sourceVault();
+    if (!staleRoot(vault)) followChanges(ws, batch, coming, vault);
+    else for (const { end } of [...adrift.values()]) end();
+  } finally {
+    for (const { paths } of batch) outsideHolds.get(paths)?.();
+  }
+}
+
+function followChanges(ws: Workspace, batch: readonly OutsideChange[], coming: readonly OutsideChange[], vault: string) {
+  const renames = batch.flatMap(({ kind, paths: [from, to] }) => (kind === "rename" && from && to ? [[from, to] as const] : []));
+  /** What the batches before this one left open, the deepest first. */
+  const carried = [...adrift].map(([from, { to }]) => [from, to] as const).sort(([a], [b]) => b.length - a.length);
+  const open = [...new Set([...ws.editors.loaded(), ...ws.layout.tabs().flatMap((tab) => tab.path ?? [])])];
+  /** Where a file is after some of the batch's changes. `moved`: not under its first name any more. */
+  type Spot = { path: string; moved: boolean; gone: boolean };
+  /** After one change more. Null: another file took its place. `landed`: where the change put notes that are open here. */
+  const step = (spot: Spot, { kind, paths }: OutsideChange, landed: ReadonlySet<string>): Spot | null => {
+    const [from, to] = paths;
+    if (kind === "rename" && from && to && isUnder(spot.path, from)) return { path: movedPath(spot.path, from, to), moved: true, gone: false };
+    if (!paths.some((p) => isUnder(spot.path, p))) return spot;
+    // One made again under the note's own name is the same note: programs save that way. Another open note is not (review r6).
+    if (spot.moved ? kind === "remove" || kind === "rename" : landed.has(spot.path)) return null;
+    return { ...spot, gone: kind === "remove" };
+  };
+  const farOf = (path: string) => carried.find(([from]) => isUnder(path, from));
+  /** Names that open notes had come to before this batch. */
+  const held = new Set(open.flatMap((path) => { const far = farOf(path); return far && far[1] !== null ? [movedPath(path, far[0], far[1])] : []; }));
+  const own = (path: string): Spot | null => (held.has(path) ? null : { path, moved: false, gone: false });
+  const start = (path: string): Spot | null => {
+    const far = farOf(path);
+    if (!far) return own(path);
+    return far[1] === null ? null : { path: movedPath(path, far[0], far[1]), moved: true, gone: false };
+  };
+  // All open notes together, one change at a time.
+  let spots = open.map(start);
+  const landings = batch.map((change) => {
+    const { kind, paths: [from, to] } = change;
+    const landed = new Set(kind === "rename" && from && to ? spots.flatMap((spot) => (spot && isUnder(spot.path, from) ? [movedPath(spot.path, from, to)] : [])) : []);
+    spots = spots.map((spot) => spot && step(spot, change, landed));
+    return landed;
+  });
+  const last = (spot: Spot | null) => batch.reduce((at, change, i) => at && step(at, change, landings[i]), spot);
+  const walk = (spot: Spot | null): string | null => {
+    const end = last(spot);
+    return end && !end.gone ? end.path : null;
+  };
+  /**
+   * Where the renames so far, one after another ("A" to "B" to "C"), took the file that was at `path`. Null: it was deleted,
+   * or another took its place.
+   */
+  const taken = (path: string): string | null => {
+    const far = farOf(path), to = walk(start(path));
+    // It is nowhere there, but it, or a folder that went with it, was renamed from the old name again: it had come back.
+    const again = far && to !== null && !ws.vault.entry(to) && renames.some(([from]) => isUnder(path, from) && isUnder(from, far[0]));
+    return again ? walk(own(path)) : to;
+  };
+  /** Whether a change still to be followed takes the file at `path` on, deletes it or puts another in its place: the list may have that one there. */
+  const leaves = (path: string) => coming.some(({ kind, paths }) => (kind === "remove" || (kind === "rename" && paths.length > 1)) && paths.some((p) => isUnder(path, p)));
+  const known = new Map<string, string>();
+  /** Where open notes go: never two to one name, which would drop one's text and undo. */
+  const claimed = new Set<string>();
+  /** The path a tab, a buffer or a bookmark at `path` goes on with. Asked again after the move, it answers as before it. */
+  const swap = (path: string): string => {
+    let now = known.get(path);
+    if (now !== undefined) return now;
+    now = path;
+    // Only a finished move: "Note.md" set aside and written again (a safe save, a sync) is still where it was.
+    if (!ws.vault.entry(path)) {
+      const to = taken(path), there = to === null || leaves(to) ? undefined : ws.vault.entry(to);
+      // Where a note that is open too was, that tab shows what is there now, and this one's file is gone.
+      if (to !== null && there && (there.is_dir || extensionOf(path) === extensionOf(to)) && !(ws.editors.isLoaded(path) && ws.editors.isLoaded(to))) now = to;
+    }
+    if (now !== path && open.includes(path)) {
+      if (claimed.has(now)) now = path;
+      else claimed.add(now);
+    }
+    known.set(path, now);
+    return now;
+  };
+  const under = (path: string) => swap(path) !== path;
+  /** Each rename's own file by its first name. The deepest first: a note renamed in a renamed folder goes its own way. */
+  const first = renames.map(([from], i) => [...carried, ...renames.slice(0, i)].reduceRight((path, [was, now]) => (now !== null && isUnder(path, now) ? movedPath(path, now, was) : path), from));
+  const sources = [...new Set([...first, ...adrift.keys()])];
+  const waiting = new Map<string, string | null>();
+  for (const path of [...sources, ...open]) {
+    const to = taken(path);
+    if (to !== null && to !== path && !ws.vault.entry(path) && (leaves(to) || !ws.vault.entry(to))) waiting.set(path, to);
+  }
+  // A note whose file is another's now, or went where another open note is, stays lost: neither its folder's way nor a new
+  // file under its name, which changes still to come may move, takes it along later.
+  for (const path of open) {
+    if (ws.vault.entry(path) || waiting.has(path)) continue;
+    const to = taken(path), lost = to === null ? last(start(path)) === null : to !== path && !under(path);
+    if ((lost && coming.some(({ paths }) => paths.some((p) => isUnder(path, p)))) || (to === null && [...waiting].some(([from, now]) => now !== null && from !== path && isUnder(path, from)))) waiting.set(path, null);
+  }
+  // The open files as well as what was renamed: a renamed folder's old name may be in use again, and they are not in it.
+  const moved = [...new Set([...sources, ...open])].sort((a, b) => b.length - a.length).flatMap((from) => (under(from) ? [[from, swap(from)] as const] : []));
+  const moves = moved.filter(([path, now]) => !moved.some(([from, to]) => from !== path && isUnder(path, from) && movedPath(path, from, to) === now));
+  if (moves.length) {
+    ws.editors.move(under, swap);
+    retargetCanvases(under, swap);
+    for (const [from, to] of moves) followBoardMove(from, to);
+    retargetDrawings(under, swap);
+    retargetHandoff(vault, under, swap);
+    void track(moving, ws.followMove(swap)).catch((err) => console.warn("Could not follow a rename made outside Grove", err));
+  }
+  for (const [path, { end }] of [...adrift]) if (!waiting.has(path)) end();
+  for (const [path, to] of waiting) awaitRename(ws, path, to);
+  tellGone(ws, (path) => !waiting.has(path) && taken(path) !== path);
+}
+
+/** Holds saves to `path` until a later change says where the file went from `to`, or until none has come for too long. */
+function awaitRename(ws: Workspace, path: string, to: string | null) {
+  const known = adrift.get(path);
+  if (known) return void (known.to = to);
+  const under = (p: string) => isUnder(p, path);
+  const end = () => {
+    if (!adrift.delete(path)) return;
+    clearTimeout(timer);
+    releaseSaves(ws, under);
+  };
+  const timer = setTimeout(() => {
+    end();
+    if (!writesSealed()) tellGone(ws, under);
+  }, OUTSIDE_HOLD_MS);
+  holdSaves(ws, under);
+  adrift.set(path, { to, end });
+}
+
+/** Names the open notes that `lost` picks and that are not in the file list, except those with unsaved text: they are saved again. */
+function tellGone(ws: Workspace, lost: (path: string) => boolean) {
+  const gone = new Set(ws.layout.tabs().flatMap(({ path }) => (path && !ws.vault.entry(path) && lost(path) && !ws.editors.recoveryStatus(path).dirty ? [path] : [])));
+  if (!gone.size) return;
+  const names = [...gone].map((path) => `“${noteName(path)}”`), one = names.length === 1;
+  const shown = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+  notice([`${shown} ${one ? "was" : "were"} deleted outside Grove.`, `${one ? "It is" : "They are"} still open here. Typing in ${one ? "it" : "one"} saves it again.`], 12000);
 }
 
 let boardQueue: Promise<void> = Promise.resolve();
