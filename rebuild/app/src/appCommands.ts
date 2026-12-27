@@ -522,7 +522,7 @@ export function registerAppCommands(parts: AppParts) {
         if (ws.active.path) return parts.panes.focusTitle(true);
         showLeft("files");
         parts.left.renameInTree(file()!);
-      }, hasFile, [{ key: "f2" }]),
+      }, () => !!parts.left.explorerCursor() || hasFile(), [{ key: "f2" }]),
     conditionalAction(
       "app:delete-file",
       "Delete current file",

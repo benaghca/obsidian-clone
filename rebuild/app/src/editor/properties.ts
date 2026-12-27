@@ -612,8 +612,24 @@ class Block {
     if (cut) this.remove(key);
   }
 
+  /** The note on screen, and whether it can be written. Taken before a clipboard read. */
+  private pasteTarget(): { path: string | null; writable: boolean } {
+    const path = this.view.state.facet(editorHost)?.embeds?.pathOf(this.view) ?? null;
+    return { path, writable: !this.view.state.readOnly };
+  }
+
+  /** The same note, still writable. A late clipboard must not write the note that replaced it, or a Reading view (S1208 TK r2). */
+  private pasteStillApplies(target: { path: string | null; writable: boolean }): boolean {
+    if (!target.writable || this.view.state.readOnly) return false;
+    const path = this.view.state.facet(editorHost)?.embeds?.pathOf(this.view) ?? null;
+    return path === target.path;
+  }
+
   /** Paste copied properties (YAML): a name the note has takes the pasted value, a new one is added at the end. */
   private async paste() {
+    // The editor view is reused for the next note (noteEditors). Remember which note this paste is for
+    // before either clipboard read, and drop it if that note is gone or read-only when the text arrives.
+    const target = this.pasteTarget();
     let text = "";
     try {
       text = await navigator.clipboard.readText();
@@ -632,6 +648,7 @@ class Block {
         return;
       }
     }
+    if (!this.pasteStillApplies(target)) return;
     const lines = text.replace(/\r/g, "").replace(/\n+$/, "").split("\n");
     const pasted = readProperties(lines);
     const fm = this.fm;

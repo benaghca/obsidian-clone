@@ -294,12 +294,18 @@ function unquoted(line: string, most = Infinity): { quotes: number; text: string
 
 /**
  * Tells, line by line, which lines of a note are fenced code (the fences included). A fence in a quote or a list
- * item is indented with it, and ends with it. Not every CommonMark container is followed: a quote inside a list
- * item is read as text (S1208 TI, restored in TK after TH left it).
+ * item is indented with it, and ends with it. A quotation nested in a list item does not drop that item, so a fence
+ * after the quotation, still indented with the item, stays code (S1208 TK r2). A quote marker that is not indented
+ * into the item ends the item. Quote markers are only recognised up to three spaces from the start of the line.
  */
 function fenceReader(): (line: string) => boolean {
   let fence: { marker: string; len: number; quotes: number; indent: number } | null = null;
-  let items: number[] = [], depth = 0; // where the text of each open list item starts
+  // Content column of each open list item, in the coordinate system of the quote depth it was opened at.
+  const items: { start: number; quotes: number }[] = [];
+  const baseAt = (quotes: number) => {
+    const top = items[items.length - 1];
+    return top && top.quotes === quotes ? top.start : 0;
+  };
   return (line) => {
     if (fence) {
       const { quotes, text } = unquoted(line, fence.quotes);
@@ -311,22 +317,36 @@ function fenceReader(): (line: string) => boolean {
       }
       fence = null; // its quote or list item ended
     }
-    const { quotes, text } = unquoted(line);
-    if (quotes !== depth) items = [];
-    depth = quotes;
+    // Peel quote markers one at a time. A marker ends a list item at this depth only when it is
+    // not indented into that item; the lists inside that item end with it. A marker that continues
+    // the quotation leaves the list opened inside it on the stack until the quotation ends.
+    let text = line;
+    let quotes = 0;
+    for (let m; (m = /^( {0,3})> ?/.exec(text)); ) {
+      const markerIndent = m[1].length;
+      while (items.length) {
+        let i = items.length - 1;
+        while (i >= 0 && items[i].quotes > quotes) i--;
+        if (i >= 0 && items[i].quotes === quotes && markerIndent < items[i].start) items.length = i;
+        else break;
+      }
+      text = text.slice(m[0].length);
+      quotes++;
+    }
+    while (items.length && items[items.length - 1].quotes > quotes) items.pop();
     let { indent, rest } = indentOf(text);
     if (!rest) return false;
-    while (items.length && indent < items[items.length - 1]) items.pop();
-    const within = () => indent - (items[items.length - 1] ?? 0) <= 3;
+    while (items.length && items[items.length - 1].quotes === quotes && indent < items[items.length - 1].start) items.pop();
+    const within = () => indent - baseAt(quotes) <= 3;
     for (let m; within() && (m = LIST_MARK.exec(rest)); ) {
       const after = indentOf(rest.slice(m[0].length), indent + m[0].length);
       const start = indent + m[0].length + 1;
-      items.push(!after.rest || after.indent - start > 3 ? start : after.indent);
+      items.push({ start: !after.rest || after.indent - start > 3 ? start : after.indent, quotes });
       ({ indent, rest } = after);
     }
     const f = within() ? FENCE.exec(rest) : null;
     if (!f || (f[1][0] === "`" && f[2].includes("`"))) return false;
-    fence = { marker: f[1][0], len: f[1].length, quotes, indent: items[items.length - 1] ?? 0 };
+    fence = { marker: f[1][0], len: f[1].length, quotes, indent: baseAt(quotes) };
     return true;
   };
 }

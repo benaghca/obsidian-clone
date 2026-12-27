@@ -91,9 +91,31 @@ export function setMockOutside(files: Record<string, string | { error: string }>
 export function setMockSystemClipboard(copied: { text?: string; html?: string; files?: boolean } | null, delay = 0) {
   mockSystemClipboard = copied && { text: "", html: "", files: false, ...copied };
   mockSystemDelay = delay;
+  releaseMockSystemClipboard();
 }
 let mockSystemClipboard: { text: string; html: string; files: boolean } | null = null;
 let mockSystemDelay = 0;
+/** Resolvers for a clipboard read the test has not released yet (S1208 TK r2). */
+let mockSystemHold: (() => void)[] | null = null;
+
+/** The next `read_clipboard_text` answers wait until `releaseMockSystemClipboard`. */
+export function holdMockSystemClipboard(copied: { text?: string; html?: string; files?: boolean } | null): void {
+  setMockSystemClipboard(copied, 0);
+  mockSystemHold = [];
+}
+
+/** How many `read_clipboard_text` calls are waiting on `holdMockSystemClipboard`. */
+export function mockSystemClipboardWaiting(): number {
+  return mockSystemHold?.length ?? 0;
+}
+
+/** Let a held `read_clipboard_text` answer. A later arm answers on its own again. */
+export function releaseMockSystemClipboard(): void {
+  const waiting = mockSystemHold;
+  mockSystemHold = null;
+  waiting?.forEach((go) => go());
+}
+
 /** The opaque native action ID supplied by each paste of copied files. */
 export const mockPastesAt: number[] = [];
 
@@ -664,7 +686,11 @@ function createVault(): { invoke: Invoke } {
       else mockPdfBlobs.set(href, count - 1);
       return null;
     },
-    read_clipboard_text: () => { const copied = mockSystemClipboard; return new Promise((resolve) => setTimeout(() => resolve(copied), mockSystemDelay)); },
+    read_clipboard_text: () => {
+      const copied = mockSystemClipboard;
+      if (mockSystemHold) return new Promise((resolve) => { mockSystemHold!.push(() => resolve(copied)); });
+      return new Promise((resolve) => setTimeout(() => resolve(copied), mockSystemDelay));
+    },
     clipboard_files: ({ at }) => mockPastesAt.push(Number(at)) && new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => mockHand(mockOutside.copied)),
     read_outside_file: async ({ grant, path }) => {
       const left = mockGrants.get(Number(grant)) ?? [];

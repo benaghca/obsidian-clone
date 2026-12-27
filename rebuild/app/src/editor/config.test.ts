@@ -437,6 +437,8 @@ test("Enter after a custom task starts an empty task (S1208 TK)", () => {
   expect(enter("> - [>] next")).toBe("> - [>] next\n> - [ ] |");
   expect(enter("- [x] done")).toBe("- [x] done\n- [ ] |");
   expect(enter("- doing and [/] not a box", 4)).toBe("- do\n- |ing and [/] not a box");
+  // A nonbreaking space is not a task state (the box test is /\s/), so the next line stays a bullet.
+  expect(enter("- [\u00a0] text")).toBe("- [\u00a0] text\n- |");
 });
 
 test("Shift+Enter goes on in a list item, and Enter then starts the next one", () => {

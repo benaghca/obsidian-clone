@@ -378,6 +378,29 @@ test("a rename leaves fenced code in lists alone, and ends the fence with them (
   expect(rewrite(["- [[Old]]", "    - [[Old]]", "> [[Old]]", "> - [[Old]]"])).toEqual(["- [[New]]", "    - [[New]]", "> [[New]]", "> - [[New]]"]);
 });
 
+test("a rename keeps a fence in a list item after a nested quote (S1208 TK r2)", () => {
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
+  const keep = (lines: string[]) => expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
+  // The quotation is inside the item. The fence after it is still in the item, so [[Old]] stays.
+  keep(["- item", "  > quotation", "", "    ```", "    [[Old]]", "    ```"]);
+  keep(["- item", "  > quotation", "    ```", "    [[Old]]", "    ```"]);
+  keep(["- item", "  > quotation", "  ```", "  [[Old]]", "  ```"]);
+  keep(["- item", "  > quotation", "", "    ~~~", "    [[Old]]", "    ~~~"]);
+  keep(["1. item", "   > quotation", "", "     ```", "     [[Old]]", "     ```"]);
+  keep(["1) item", "   > quotation", "", "     ```", "     [[Old]]", "     ```"]);
+  // The same, one quote further out: list inside a quote, quotation inside the item, then the fence.
+  keep(["> - item", ">   > quotation", ">", ">     ```", ">     [[Old]]", ">     ```"]);
+  keep(["> - item", ">   > ```", ">   > [[Old]]", ">   > ```"]);
+  // A fence inside the nested quotation stays code. The link once the quotation has ended follows.
+  expect(rewrite(["- item", "  > ```", "  > [[Old]]", "  > ```", "[[Old]]"])).toEqual(["- item", "  > ```", "  > [[Old]]", "  > ```", "[[New]]"]);
+  expect(rewrite(["- outer", "  > - inner", "  >   ```", "  >   [[Old]]", "  >   ```", "  [[Old]]"])).toEqual(["- outer", "  > - inner", "  >   ```", "  >   [[Old]]", "  >   ```", "  [[New]]"]);
+  // An unclosed fence still ends where its item ends.
+  expect(rewrite(["- item", "  > quotation", "    ```", "    [[Old]]", "- [[Old]]"])).toEqual(["- item", "  > quotation", "    ```", "    [[Old]]", "- [[New]]"]);
+  // A quote at the margin is not in the item, so the item ends. Four spaces is then indented code, not a fence.
+  expect(rewrite(["- item", "> quotation", "```", "[[Old]]", "```", "[[Old]]"])).toEqual(["- item", "> quotation", "```", "[[Old]]", "```", "[[New]]"]);
+  expect(rewrite(["- item", "> quotation", "    ```", "    [[Old]]", "    ```"])).toEqual(["- item", "> quotation", "    ```", "    [[New]]", "    ```"]);
+});
+
 test("links to files that did not move keep opening them (S1208 TI)", () => {
   const style = { format: "shortest" as const, wikilinks: true };
   const run = (text: string, from: string, before: string[], old: string, now: string, format: "shortest" | "relative" = "shortest") => {
