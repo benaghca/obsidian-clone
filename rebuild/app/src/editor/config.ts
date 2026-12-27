@@ -8,7 +8,7 @@
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { forceParsing, indentUnit, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
-import { type ChangeSpec, ChangeSet, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type SelectionRange, type StateCommand, type StateEffect, type Transaction } from "@codemirror/state";
+import { type ChangeSpec, ChangeSet, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type SelectionRange, type StateCommand, type StateEffect, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { kept } from "../memo";
@@ -235,9 +235,56 @@ const parseMarkup = (view: EditorView) => {
   const { state } = view, heads = state.selection.ranges.map((r) => r.head).filter((h) => MARKUP_LINE.test(state.doc.lineAt(h).text));
   if (heads.length) forceParsing(view, Math.max(...heads), 100);
 };
+/**
+ * A task whose box CodeMirror does not continue (`[ ]` and `[x]` it does), with text after the box,
+ * and the caret in that text. `- [/] a` is one (S1208 TH). Several carets are left to CodeMirror.
+ */
+const customTaskAt = (state: EditorState) => {
+  if (state.selection.ranges.length !== 1 || !state.selection.main.empty) return false;
+  const head = state.selection.main.head, line = state.doc.lineAt(head);
+  const m = /^([ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+)\[([^\]\n])\][ \t]+(\S.*)$/.exec(line.text);
+  // A nonbreaking space in the box is not a task (S1208 SE). CodeMirror already continues [ ] and [x].
+  return !!m && m[2] !== "x" && !/\s/.test(m[2]) && head >= line.from + line.text.length - m[3].length;
+};
+/** The marker CodeMirror wrote for the next item, with an empty task box when that line has none. */
+const withEmptyTask = (insert: string) => insert.replace(/^(\n?)([ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+)(?!\[[^\]\n]\][ \t])/, "$1$2[ ] ");
+/** Enter's transaction, with `[ ] ` on the new item when a custom task was continued. One undo step. */
+const blankCustomTask = (tr: Transaction): Transaction | null => {
+  if (!customTaskAt(tr.startState) || tr.newSelection.ranges.length !== 1 || !tr.newSelection.main.empty) return null;
+  const caret = tr.newSelection.main.head, line = tr.newDoc.lineAt(caret);
+  const m = /^([ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+)(\[[^\]\n]\][ \t]+)?/.exec(line.text);
+  if (!m || m[2]) return null;
+  const at = line.from + m[1].length;
+  const extra = ChangeSet.of([{ from: at, insert: "[ ] " }], tr.newDoc.length);
+  return tr.startState.update({
+    changes: tr.changes.compose(extra),
+    selection: EditorSelection.cursor(extra.mapPos(caret, 1)),
+    scrollIntoView: true,
+    userEvent: "input",
+    filter: false,
+  });
+};
+/** Run `command` with its first dispatch replaced by `amend`. */
+const amending = (view: EditorView, amend: (tr: Transaction) => Transaction, command: () => boolean) => {
+  const own = Object.prototype.hasOwnProperty.call(view, "dispatch");
+  const original = view.dispatch;
+  view.dispatch = ((...input: TransactionSpec[]) => {
+    const tr = input.length === 1 && input[0] instanceof Transaction ? input[0] : view.state.update(...input);
+    original.call(view, amend(tr));
+  }) as EditorView["dispatch"];
+  try {
+    return command();
+  } finally {
+    if (own) view.dispatch = original;
+    else delete (view as { dispatch?: EditorView["dispatch"] }).dispatch;
+  }
+};
 const continueList = (view: EditorView) => {
+  // Reading view is read-only. Enter must not split a list or a quote and then save (S1208 TH, TK).
+  if (view.state.readOnly) return false;
   parseMarkup(view);
-  return leaveQuote(view) || nextItem(view) || continueMarkupKeepingText(view);
+  const run = () => leaveQuote(view) || nextItem(view) || continueMarkupKeepingText(view);
+  return customTaskAt(view.state) ? amending(view, (tr) => blankCustomTask(tr) ?? tr, run) : run();
 };
 
 // Shift+Enter in a list (S1208 TE), as Obsidian has it: the item goes on on a new line, its text
@@ -292,6 +339,8 @@ const nextItem = (view: EditorView) => {
     else changes.push({ from, to, insert: added }); // the numbers of the items below
   });
   if (!insert) return false;
+  // The item began as a custom task (`- [/]`). CodeMirror continues that as a plain bullet (S1208 TH, TK).
+  if (/^[ \t]*(?:>[ \t]*)*(?:[-+*]|\d+[.)])[ \t]+\[[^\s\]x]\][ \t]+\S/.test(first.text)) insert = withEmptyTask(insert);
   changes.push({ from: main.head, insert });
   view.dispatch(state.update({ changes, selection: { anchor: main.head + insert.length }, scrollIntoView: true, userEvent: "input" }));
   return true;

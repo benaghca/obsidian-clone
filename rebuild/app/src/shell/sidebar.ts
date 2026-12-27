@@ -128,6 +128,10 @@ export function createSidebar(ws: Workspace, bookmarks: Bookmarks, menus: () => 
       select("files");
       void explorer.rename(path);
     },
+    /** The row F2 renames, when the file list has the keyboard. Null while a note does. */
+    explorerCursor() {
+      return explorer.explorerCursor();
+    },
     /** Create an "Untitled" folder and start renaming it. */
     newFolderIn(parent: string) {
       select("files");
@@ -359,8 +363,11 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
             selected.clear();
             anchor = entry.path;
             paintSelection();
-            if (entry.is_dir) toggleFolder(node, depth, folder!, chevron!);
-            else void ws.open(entry.path, { where: whereFromEvent(e) });
+            if (entry.is_dir) {
+              // A click focuses the list, so F2 renames this folder and not the open note (S1208 TK).
+              list.focus({ preventScroll: true });
+              toggleFolder(node, depth, folder!, chevron!);
+            } else void ws.open(entry.path, { where: whereFromEvent(e) });
           },
           onpointerdown: (e: PointerEvent) => {
             if (e.button > 1 || (e.target as HTMLElement).isContentEditable) return;
@@ -771,6 +778,12 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     else void deleteSelection();
   });
 
+  function explorerCursor(): string | null {
+    const active = document.activeElement;
+    if (!active || (active !== list && !list.contains(active))) return null;
+    return cursor && rows.has(cursor) ? cursor : null;
+  }
+
   return {
     el: h("div", { class: "nav-files" }, actions, list),
     reveal,
@@ -778,6 +791,7 @@ function createFileExplorer(ws: Workspace, menus: () => Menus) {
     collapseAll,
     expandAll,
     rename,
+    explorerCursor,
     newFolderIn,
     get sortOrder() {
       return sortOrder;

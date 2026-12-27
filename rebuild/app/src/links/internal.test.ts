@@ -1,3 +1,4 @@
+import { markdownLanguage } from "@codemirror/lang-markdown";
 import { expect, test } from "vitest";
 import { formatLink, linkResolver, linkTargets, markdownDest, newNoteTarget, relativePath, resolveLink, rewriteLinks } from "./internal";
 
@@ -367,8 +368,170 @@ test("a rename leaves fenced code in lists alone, and ends the fence with them (
   for (const lines of code) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
   // A fence nobody closed ends where its list item does.
   expect(rewrite(["- ```", "  [[Old]]", "- [[Old]]"])).toEqual(["- ```", "  [[Old]]", "- [[New]]"]);
+  // A fence inside a quote is code too (S1208 TI, left for TH, still open on merged main).
+  for (const lines of [
+    ["> ```", "> [[Old]]", "> ```"],
+    ["> - x", ">   ```", ">   [[Old]]", ">   ```"],
+  ]) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
+  // An unclosed quote fence ends where the quote does. The link after it follows.
+  expect(rewrite(["> ```", "> [[Old]]", "[[Old]]"])).toEqual(["> ```", "> [[Old]]", "[[New]]"]);
   // Links in ordinary list items and quotes still follow.
   expect(rewrite(["- [[Old]]", "    - [[Old]]", "> [[Old]]", "> - [[Old]]"])).toEqual(["- [[New]]", "    - [[New]]", "> [[New]]", "> - [[New]]"]);
+});
+
+test("a rename keeps a fence in a list item after a nested quote (S1208 TK r2)", () => {
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
+  const keep = (lines: string[]) => expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
+  // The quotation is inside the item. The fence after it is still in the item, so [[Old]] stays.
+  keep(["- item", "  > quotation", "", "    ```", "    [[Old]]", "    ```"]);
+  keep(["- item", "  > quotation", "    ```", "    [[Old]]", "    ```"]);
+  keep(["- item", "  > quotation", "  ```", "  [[Old]]", "  ```"]);
+  keep(["- item", "  > quotation", "", "    ~~~", "    [[Old]]", "    ~~~"]);
+  keep(["1. item", "   > quotation", "", "     ```", "     [[Old]]", "     ```"]);
+  keep(["1) item", "   > quotation", "", "     ```", "     [[Old]]", "     ```"]);
+  // The same, one quote further out: list inside a quote, quotation inside the item, then the fence.
+  keep(["> - item", ">   > quotation", ">", ">     ```", ">     [[Old]]", ">     ```"]);
+  keep(["> - item", ">   > ```", ">   > [[Old]]", ">   > ```"]);
+  // A fence inside the nested quotation stays code. The link once the quotation has ended follows.
+  expect(rewrite(["- item", "  > ```", "  > [[Old]]", "  > ```", "[[Old]]"])).toEqual(["- item", "  > ```", "  > [[Old]]", "  > ```", "[[New]]"]);
+  expect(rewrite(["- outer", "  > - inner", "  >   ```", "  >   [[Old]]", "  >   ```", "  [[Old]]"])).toEqual(["- outer", "  > - inner", "  >   ```", "  >   [[Old]]", "  >   ```", "  [[New]]"]);
+  // An unclosed fence still ends where its item ends.
+  expect(rewrite(["- item", "  > quotation", "    ```", "    [[Old]]", "- [[Old]]"])).toEqual(["- item", "  > quotation", "    ```", "    [[Old]]", "- [[New]]"]);
+  // A quote at the margin is not in the item, so the item ends. Four spaces is then indented code, not a fence.
+  expect(rewrite(["- item", "> quotation", "```", "[[Old]]", "```", "[[Old]]"])).toEqual(["- item", "> quotation", "```", "[[Old]]", "```", "[[New]]"]);
+  expect(rewrite(["- item", "> quotation", "    ```", "    [[Old]]", "    ```"])).toEqual(["- item", "> quotation", "    ```", "    [[New]]", "    ```"]);
+});
+
+test("a quoted fence ends when its marker leaves the enclosing list (S1208 TK r3)", () => {
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
+  // The last quote is not indented into the item, so the item and its fence end. The link follows.
+  expect(rewrite(["- item", "  > ```", "  > [[Old]]", "> [[Old]]"])).toEqual(["- item", "  > ```", "  > [[Old]]", "> [[New]]"]);
+  // The same unindented quote is not a closer of that fence. It opens a fence of its own, and the link under it stays.
+  expect(rewrite(["- item", "  > ```", "  > [[Old]]", "> ```", "> [[Old]]", "[[Old]]"])).toEqual(["- item", "  > ```", "  > [[Old]]", "> ```", "> [[Old]]", "[[New]]"]);
+  expect(rewrite(["- item", "  > ~~~", "  > [[Old]]", "> ~~~", "> [[Old]]", "[[Old]]"])).toEqual(["- item", "  > ~~~", "  > [[Old]]", "> ~~~", "> [[Old]]", "[[New]]"]);
+});
+
+test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Old.md", "New.md", vaultOf("Home.md", "Old.md"), vaultOf("Home.md", "New.md"), { format: "shortest", wikilinks: true }).text.split("\n");
+  // Each row is what the editor's Markdown parser renders as a fence: a link on a fenced line stays,
+  // and a link once the fence's list or quote has ended follows. Checked against that parser.
+  const cases: { name: string; lines: string[]; want: string[] }[] = [
+    { name: "one column short of the item", lines: ["- item", "  > ```", " > [[Old]]", "  > ```", "[[Old]]"], want: ["- item", "  > ```", " > [[New]]", "  > ```", "[[New]]"] },
+    { name: "ordered list", lines: ["1. item", "   > ```", "   > [[Old]]", "> [[Old]]", "   [[Old]]"], want: ["1. item", "   > ```", "   > [[Old]]", "> [[New]]", "   [[New]]"] },
+    { name: "ordered paren", lines: ["1) item", "   > ```", "   > [[Old]]", "> [[Old]]"], want: ["1) item", "   > ```", "   > [[Old]]", "> [[New]]"] },
+    { name: "wider ordered marker", lines: ["10. item", "    > ```", "    > [[Old]]", "   > [[Old]]", "    [[Old]]"], want: ["10. item", "    > ```", "    > [[Old]]", "   > [[New]]", "    [[New]]"] },
+    { name: "nested list, quote past column 3", lines: ["- outer", "  - inner", "    > ```", "    > [[Old]]", "    > ```", "[[Old]]"], want: ["- outer", "  - inner", "    > ```", "    > [[Old]]", "    > ```", "[[New]]"] },
+    { name: "inner list ends, outer quote follows", lines: ["- outer", "  - inner", "    > ```", "    > [[Old]]", "  > [[Old]]"], want: ["- outer", "  - inner", "    > ```", "    > [[Old]]", "  > [[New]]"] },
+    { name: "marker short of the inner item is the outer item's fence", lines: ["- a", "  - b", "   > ```", "   > [[Old]]", "[[Old]]"], want: ["- a", "  - b", "   > ```", "   > [[Old]]", "[[New]]"] },
+    { name: "three lists deep", lines: ["- a", "  - b", "    - c", "      > ```", "      > [[Old]]", "    > [[Old]]", "[[Old]]"], want: ["- a", "  - b", "    - c", "      > ```", "      > [[Old]]", "    > [[New]]", "[[New]]"] },
+    { name: "quote then list", lines: ["> - item", ">   ```", ">   [[Old]]", "> [[Old]]", "[[Old]]"], want: ["> - item", ">   ```", ">   [[Old]]", "> [[New]]", "[[New]]"] },
+    { name: "quote, list, quote", lines: ["> - item", ">   > ```", ">   > [[Old]]", ">   [[Old]]", "> [[Old]]"], want: ["> - item", ">   > ```", ">   > [[Old]]", ">   [[New]]", "> [[New]]"] },
+    { name: "list, quote, list", lines: ["- item", "  > - inner", "  >   ```", "  >   [[Old]]", "  > [[Old]]"], want: ["- item", "  > - inner", "  >   ```", "  >   [[Old]]", "  > [[New]]"] },
+    { name: "lazy line, indented, no marker", lines: ["- item", "  > ```", "  [[Old]]", "  > ```"], want: ["- item", "  > ```", "  [[New]]", "  > ```"] },
+    { name: "lazy line at the margin", lines: ["- item", "  > ```", "[[Old]]"], want: ["- item", "  > ```", "[[New]]"] },
+    { name: "blank line ends a quoted fence", lines: ["- item", "  > ```", "", "  > [[Old]]", "[[Old]]"], want: ["- item", "  > ```", "", "  > [[New]]", "[[New]]"] },
+    { name: "blank line stays inside a list fence", lines: ["- ```", "", "  [[Old]]", "  ```", "[[Old]]"], want: ["- ```", "", "  [[Old]]", "  ```", "[[New]]"] },
+    { name: "no space after the marker", lines: ["- item", "  >```", "  >[[Old]]", ">[[Old]]"], want: ["- item", "  >```", "  >[[Old]]", ">[[New]]"] },
+    { name: "four spaces does not open a quote", lines: ["    > ```", "    [[Old]]", "[[Old]]"], want: ["    > ```", "    [[New]]", "[[New]]"] },
+    { name: "an open quote continues past three columns", lines: ["> ```", "    > [[Old]]", "    > ```", "[[Old]]"], want: ["> ```", "    > [[Old]]", "    > ```", "[[New]]"] },
+    { name: "an open quote in an item continues past three columns", lines: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[Old]]"], want: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[New]]"] },
+    { name: "tab keeps the quote inside the item", lines: ["- item", "\t> ```", "\t> [[Old]]", "> [[Old]]"], want: ["- item", "\t> ```", "\t> [[Old]]", "> [[New]]"] },
+    { name: "tab after > is indent, and the fence is the quote's", lines: [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[Old]]"], want: [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[Old]]"] },
+    { name: "task, plus and star", lines: ["- [ ] item", "  > ```", "  > [[Old]]", "> [[Old]]", "+ item", "  > [[Old]]", "* item", "  > ```", "  > [[Old]]"], want: ["- [ ] item", "  > ```", "  > [[Old]]", "> [[New]]", "+ item", "  > [[New]]", "* item", "  > ```", "  > [[Old]]"] },
+    { name: "a backtick in the info string is not a fence", lines: ["- item", "  > ```js`x", "  > [[Old]]"], want: ["- item", "  > ```js`x", "  > [[New]]"] },
+    { name: "a shorter run does not close, and the other marker does not", lines: ["- item", "  > ````", "  > ```", "  > [[Old]]", "  > ~~~", "  > [[Old]]", "  > ````", "> [[Old]]"], want: ["- item", "  > ````", "  > ```", "  > [[Old]]", "  > ~~~", "  > [[Old]]", "  > ````", "> [[New]]"] },
+    { name: "dropping one quote opens the next fence", lines: ["- item", "  > > ```", "  > > [[Old]]", "  > ```", "  > [[Old]]", "  [[Old]]"], want: ["- item", "  > > ```", "  > > [[Old]]", "  > ```", "  > [[Old]]", "  [[New]]"] },
+    { name: "empty item", lines: ["-", "  > ```", "  > [[Old]]", "> [[Old]]"], want: ["-", "  > ```", "  > [[Old]]", "> [[New]]"] },
+    { name: "content column follows a wide first line", lines: ["-    item", "     > ```", "     > [[Old]]", "> [[Old]]"], want: ["-    item", "     > ```", "     > [[Old]]", "> [[New]]"] },
+    { name: "five spaces of padding is not a fence", lines: ["-     ```", "      [[Old]]"], want: ["-     ```", "      [[New]]"] },
+    { name: "the quote ends and the link left in the item follows", lines: ["- item", "  > ```", "  > [[Old]]", "  [[Old]]", "  > [[Old]]"], want: ["- item", "  > ```", "  > [[Old]]", "  [[New]]", "  > [[New]]"] },
+    { name: "a list marker three columns in", lines: ["   - ```", "     [[Old]]", "     ```", "[[Old]]"], want: ["   - ```", "     [[Old]]", "     ```", "[[New]]"] },
+    // One tab reaches column 4, which is both items' content column. The link stays code (S1208 TK r4).
+    { name: "a tab reaches column four for both list items", lines: ["- outer", "  - ```", "\t[[Old]]", "\t```", "[[Old]]"], want: ["- outer", "  - ```", "\t[[Old]]", "\t```", "[[New]]"] },
+    { name: "a space and a tab reach column four for both list items", lines: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[Old]]"], want: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[New]]"] },
+    { name: "two spaces and a tab reach column four for both list items", lines: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[Old]]"], want: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[New]]"] },
+    { name: "a tab leaves the fence more than three columns in", lines: ["- item", "\t  ```", "\t  [[Old]]", "\t  ```", "[[Old]]"], want: ["- item", "\t  ```", "\t  [[New]]", "\t  ```", "[[New]]"] },
+    { name: "a tab after > is the quote's optional space", lines: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[Old]]"], want: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[New]]"] },
+  ];
+  // The rows above are what the editor's Markdown parser treats as a fence. A tab is columns: it
+  // advances to the next multiple of four, and `mixed` spends a space before a tab so the tab
+  // starts off a stop. Where a row has no room for that, its indent is rounded up to a tab stop.
+  const editor = markdownLanguage.parser;
+  const keptByEditor = (lines: string[]) => {
+    const tree = editor.parse(lines.join("\n"));
+    let off = 0;
+    return lines.map((line) => {
+      const at = line.indexOf("[[Old]]");
+      let fenced = false;
+      if (at >= 0) {
+        const pos = off + at;
+        tree.iterate({ enter: (n) => void (n.name === "FencedCode" && n.from <= pos && pos < n.to && (fenced = true)) });
+      }
+      off += line.length + 1;
+      return at >= 0 && !fenced ? line.replace("[[Old]]", "[[New]]") : line;
+    });
+  };
+  const encode = (start: number, n: number, mixed: boolean) => {
+    let col = start, left = n, out = "";
+    const tab = () => { const w = 4 - (col % 4); out += "\t"; col += w; left -= w; };
+    if (mixed && left >= 2) {
+      const w = 4 - ((col + 1) % 4);
+      if (1 + w <= left) { out += " "; col++; left--; tab(); }
+    }
+    while (left > 0) {
+      const w = 4 - (col % 4);
+      if (w <= left) tab();
+      else { out += " "; col++; left--; }
+    }
+    return out;
+  };
+  const retab = (line: string, mixed: boolean) => {
+    let i = 0, col = 0, out = "";
+    while (i < line.length) {
+      if (line[i] === "\t") { col += 4 - (col % 4); out += "\t"; i++; continue; }
+      if (line[i] !== " ") { out += line[i]; col++; i++; continue; }
+      const at = col;
+      while (i < line.length && line[i] === " ") { i++; col++; }
+      out += encode(at, col - at, mixed);
+    }
+    return out;
+  };
+  // Replace the first tab wider than one column with a space and a tab that cover the same columns.
+  const splitTab = (line: string) => {
+    let col = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] !== "\t") { col++; continue; }
+      if (4 - (col % 4) < 2) return line;
+      return line.slice(0, i) + " \t" + line.slice(i + 1);
+    }
+    return line;
+  };
+  const bump = (line: string, mixed: boolean) => {
+    const n = line.match(/^ */)?.[0].length ?? 0;
+    if (!n) return line;
+    const goal = Math.ceil(n / 4) * 4;
+    const indent = encode(0, goal === n ? n : goal, mixed);
+    return indent === line.slice(0, n) ? line : indent + line.slice(n);
+  };
+  const vary = (lines: string[], mixed: boolean) => {
+    let out = lines.map((line) => retab(line, mixed));
+    if (!out.some((line) => line.includes("\t"))) out = lines.map((line) => bump(line, mixed));
+    if (mixed) {
+      const split = out.map(splitTab);
+      out = split.some((line, i) => line !== out[i]) ? split : out.map((line) => bump(line, true));
+    }
+    return out;
+  };
+  for (const c of cases) {
+    expect(rewrite(c.lines), c.name).toEqual(c.want);
+    expect(keptByEditor(c.lines), `${c.name} (editor)`).toEqual(c.want);
+    const tab = vary(c.lines, false), mixed = vary(c.lines, true);
+    expect(tab.some((line) => line.includes("\t")), `${c.name} (tabs)`).toBe(true);
+    expect(mixed.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
+    expect(mixed.join("\n"), `${c.name} (mixed differs)`).not.toBe(tab.join("\n"));
+    expect(rewrite(tab), `${c.name} (tabs)`).toEqual(keptByEditor(tab));
+    expect(rewrite(mixed), `${c.name} (mixed)`).toEqual(keptByEditor(mixed));
+  }
 });
 
 test("links to files that did not move keep opening them (S1208 TI)", () => {

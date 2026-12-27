@@ -5705,6 +5705,37 @@ test("a covered drop of one file does not reject an older drop of the other file
   await olderDropRemovesTheOther(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
 });
 
+test("a later drop of a spaces-only title does not retire an earlier drop of the untitled bookmark (S1208 TK)", async () => {
+  // recordedTitle keeps a title of spaces. The path floor must too: trimming it
+  // makes this bookmark share an untitled one's floor, and the earlier drop is lost.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const untitled = { type: "file" as const, ctime: 1, path: "X.md" };
+  const spaces = { type: "file" as const, ctime: 1, path: "X.md", title: "   " };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    const initial = [untitled, spaces];
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const first = refMatching(settings.bookmarks, (item) => item.title == null);
+    settings.editBookmarks([{ op: "drop", item: first }]);
+    const second = refMatching(settings.bookmarks, (item) => item.title === "   ");
+    settings.editBookmarks([{ op: "drop", item: second }]);
+    expect(settings.bookmarks).toEqual([]);
+    await settings.flush();
+    expect(onDisk()).toEqual([]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: initial }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(initial);
+    expect(settings.bookmarks).toEqual([]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("a covered drop does not reject an older drop of the file at that path that has no creation time", async () => {
   const first = { type: "file" as const, path: "X.md" };
   const second = { type: "file" as const, ctime: 2, path: "X.md" };

@@ -516,10 +516,13 @@ export function registerAppCommands(parts: AppParts) {
     // A board, drawing, base, picture, player or PDF is the current file too: Obsidian offers these for them (S1208 SS, SV, TH).
     conditionalAction("workspace:edit-file-title", "Rename file", "pen-line",
       () => {
+        // The file list has the keyboard: F2 renames that row. A note's title stays for when it does not (S1208 TI, TK).
+        const row = parts.left.explorerCursor();
+        if (row) return parts.left.renameInTree(row);
         if (ws.active.path) return parts.panes.focusTitle(true);
         showLeft("files");
         parts.left.renameInTree(file()!);
-      }, hasFile, [{ key: "f2" }]),
+      }, () => !!parts.left.explorerCursor() || hasFile(), [{ key: "f2" }]),
     conditionalAction(
       "app:delete-file",
       "Delete current file",

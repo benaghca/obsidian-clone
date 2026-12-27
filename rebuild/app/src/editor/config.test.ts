@@ -90,6 +90,22 @@ test("Alt+Up/Down and Ctrl+Enter are not CodeMirror's line move or blank line", 
   expect(bound("Shift-Alt-ArrowUp")).toHaveLength(1);
 });
 
+test("Enter in Reading view leaves a list, a quote and a task as they are (S1208 TK)", () => {
+  const reading = (doc: string) => {
+    let state = EditorState.create({
+      doc,
+      selection: { anchor: doc.length },
+      extensions: [markdownSyntax, configExtensions(), EditorState.readOnly.of(true)],
+    });
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    const handled = state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view));
+    return { handled, doc: state.doc.toString() };
+  };
+  expect(reading("- item")).toEqual({ handled: false, doc: "- item" });
+  expect(reading("> a quote")).toEqual({ handled: false, doc: "> a quote" });
+  expect(reading("- [/] doing")).toEqual({ handled: false, doc: "- [/] doing" });
+});
+
 test("Enter in a long note just opened continues a list there, and parses nothing for a plain line", () => {
   const lines = Array.from({ length: 5000 }, (_, i) => (i % 2 ? "" : `Paragraph ${i} with a few words of plain text in it.`));
   lines[4501] = "- item";
@@ -403,6 +419,28 @@ test("a code fence typed right under a line of text gets no stray backtick", () 
   }
 });
 
+test("Enter after a custom task starts an empty task (S1208 TK)", () => {
+  // press() reads "[" and "]" as a selection, so a task box is typed through the note's own Enter.
+  const enter = (doc: string, at = doc.length) => {
+    let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.single(at) });
+    ensureSyntaxTree(state, state.doc.length, 5000);
+    const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
+    expect(state.facet(keymap).flat().some((b) => b.key === "Enter" && !!b.run?.(view))).toBe(true);
+    const head = state.selection.main.head, text = state.doc.toString();
+    undo(view);
+    expect(state.doc.toString()).toBe(doc);
+    return text.slice(0, head) + "|" + text.slice(head);
+  };
+  expect(enter("- [/] a")).toBe("- [/] a\n- [ ] |");
+  expect(enter("- [-] done")).toBe("- [-] done\n- [ ] |");
+  expect(enter("1. [?] q")).toBe("1. [?] q\n2. [ ] |");
+  expect(enter("> - [>] next")).toBe("> - [>] next\n> - [ ] |");
+  expect(enter("- [x] done")).toBe("- [x] done\n- [ ] |");
+  expect(enter("- doing and [/] not a box", 4)).toBe("- do\n- |ing and [/] not a box");
+  // A nonbreaking space is not a task state (the box test is /\s/), so the next line stays a bullet.
+  expect(enter("- [\u00a0] text")).toBe("- [\u00a0] text\n- |");
+});
+
 test("Shift+Enter goes on in a list item, and Enter then starts the next one", () => {
   const keys = (typed: string) => {
     let state = createNoteState({ doc: "", host: {} as EditorHost });
@@ -417,6 +455,8 @@ test("Shift+Enter goes on in a list item, and Enter then starts the next one", (
   };
   expect(keys("- x⇧soft\nmore")).toBe("- x\n  soft\n- more");
   expect(keys("- [ ] task⇧soft\nmore")).toBe("- [ ] task\n      soft\n- [ ] more");
+  // A custom task state continues as an empty task, as [ ] and [x] already do (S1208 TH, TK).
+  expect(keys("- [/] task⇧soft\nmore")).toBe("- [/] task\n      soft\n- [ ] more");
   expect(keys("10. ten⇧soft\nmore")).toBe("10. ten\n    soft\n11. more");
   expect(keys("> quote⇧soft\nmore")).toBe("> quote\n> soft\n> more");
   expect(keys("> - x⇧soft\nmore")).toBe("> - x\n>   soft\n> - more");
