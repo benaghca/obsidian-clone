@@ -309,3 +309,43 @@ Floor and supersession keys. For each op the key carries, whether it can reject 
 - Covered-removal lineage. A drop accounts for a rename only when that move is in the chain recorded for the bookmark it took. The record already uses `carryLineage`, so a gap was already excluded there. The floor walk now matches it. No change (r20, r23).
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r24
+
+`formerDescendantFloors` walked every earlier move and skipped everything else, so an insert of another bookmark on a path the chain had left did not stop it. The walk then raised a `member` floor for an earlier file that only shared a creation time, or shared having none. A title of that file, ordered before the rename, was rejected, and the file reached Z without the title. The walk is now `lineageBack`, the same continuity as the chain floor. Rename X to W to Z, drop G, and adopt A at X. Insert a different bookmark at W into an empty H, drop H, then deliver a title of A at X ordered before X to W. A reaches Z with the title, for equal creation times and for none. The chain still retires once that titled file is already at Z, and putting A back at X leaves it there, still titled.
+
+A title is contained only for the bookmark it names. Two files at one path, created apart, can both be titled with the same text. A changed snapshot that has that title only on the second file used to count both ops as contained, because `titleMatches` used `sameBookmark` and ignored creation time. The first file lost the edit, and `title-id` never saw it. Containment now uses the title identity, including after a rename. When a covered move has already carried the file and will not replay, the title that is still open is aimed at the path the snapshot holds, and only when that identity is gone from the old path and present on the new one. A different creation time does not follow.
+
+`chainStep` is the one continuity check. `back` and `forward` are the same rule. A bookmark that was not on the path stops the walk. A move that meets another arrival of this identity stops it too.
+
+Every backward walk in `store.ts`, and the forward half that shares the helper:
+
+- `lineageBack`. History backward from a bookmark and a path. Uses `chainStep`. A gap stops it, including an insert, and so does an ambiguous move. No change to the rule (r23). `formerDescendantFloors` now calls it (r24).
+- `carryLineage`, forward of the move. Uses `chainStep`. The backward half is `lineageBack`. No change (r23).
+- `formerDescendantFloors`. Was its own backward pass over moves only. Now `lineageBack`. Fixed (r24).
+- `carriedMemberPathFloors`. Calls `lineageBack`. Already this continuity. No change (r23).
+- `identitiesCoveredByDrop`, `rememberMoveLineage`, `unresolvedCarry`. Each calls `carryLineage` (or a lineage that call recorded). No change.
+- `movesConsumedByCoveredRemoval`. Last move first. It does not walk a path through earlier steps. An open later step is `carryLineage`. No change.
+- `effectsContained`, and the pass over moves that changed nothing. Last op first, judging the snapshot. Not a path walk. No change.
+- `rewindMoves`. Undoes later moves on one list, last first. It stops when this identity is still on the old path and also at the new one (`sameMovedMember`). There is no per-step before and after, so `chainStep` does not apply. No change.
+- `absorbIntroduced`. Drops entries from a follow list. Not history. No change.
+- `pathAtDrop`. Follows a lineage that was already built. No change.
+
+Every bookmark comparison, and the identity it uses:
+
+- `sameBookmark`. Insert sameness, as bookmarkTree's `same`: a group by creation time, anything else by path, heading, search or address. Creation time of a file does not count. Used only by `insertedBookmarkPresent`. A title, a drop, and a placement do not use it. No change.
+- `sameTitleIdentity`. The bookmark a title, a drop, or a placement names, title aside. Every field but the title, creation time included, so a missing creation time does not match a present one. A group is when it was made. New (r24).
+- `titleMatches` and `titledEffectContained`. `sameTitleIdentity`, including once a later contained move has rewritten the path. The identity is copied onto that path. Fixed (r24).
+- `retargetTitleAfterMoves`. A title that is still open, whose file or folder a covered move already carried. The sig follows those moves only when this identity is absent at the old path and present at the new one. It does not search the tree for another bookmark that shares a creation time. New (r24).
+- `bookmarkIdentityPresent`. `sameTitleIdentity`. A drop is contained when that bookmark is gone, even if another file remains at the path. Fixed (r24).
+- `treeItemMatches`. `sameTitleIdentity`. A placement, a drop of an introduced entry, and a move followed through a later contained op. A missing creation time does not match a present one. Fixed (r24).
+- `descendantMembers` and `descendantGroupKeys`. `sameTitleIdentity`. A drop of one folder does not take the children of another folder that only shares the path. Fixed (r24).
+- `sameMovedMember` and `sameMovedIdentity`. Type, path, heading, and creation time. Both missing matches. One missing and one present does not. The move identity. No change.
+- `sameCreatedBookmark`. The same, without the path, because a chain changes the path. No change.
+- `bookmarkOnPaths` and `removalTakes`. `sameMovedMember`. No change.
+- `introducedPresent` for an add. The path, and creation time when both name one. A missing creation time matches a present one. That is how an add applies: any plain file at the path counts, and the op will not add a second. Tightening it would keep an add the writer will not apply. No change.
+- `insertedBookmarkPresent`. `sameBookmark` or the whole signature. A second file at that path is the same insert. No change.
+- `titleIdentityKeys` and `placementKeys`. The kind signature, title removed, creation time included. Title versus title, and a placement, already used these (r23). No change.
+- `replayBookmarkOps` for a remembered move. `sameMovedMember`. No change.
+
+`heard()` was left as r21 fixed it.

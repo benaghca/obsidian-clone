@@ -758,10 +758,13 @@ export class SettingsStore {
    * the path alone. The chain stops at a gap, so an insert of another bookmark on a path
    * the chain left is not that chain. A remembered move of another bookmark that only shares
    * the path is not rejected. A move with no chain still is, and so is an older edit of the
-   * bookmark the drop took. A title supersedes another title only for the same bookmark.
-   * The path, query or url still carries that title, so an older removal of the path loses,
-   * and a drop of a different bookmark that only shares it does not. A placement
-   * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
+   * bookmark the drop took. The former-path floor uses that same walk, so a gap does not
+   * raise a member floor for an earlier bookmark that only shares a creation time.
+   * A title supersedes another title only for the same bookmark, and containment uses that
+   * same identity, including after a rename. The path, query or url still carries that title,
+   * so an older removal of the path loses, and a drop of a different bookmark that only shares
+   * it does not. A placement floor is per bookmark, creation time included, so another file
+   * with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
     const { items } = JSON.parse(text) as { items?: unknown };
@@ -994,7 +997,7 @@ export class SettingsStore {
    * A contained drop records each descendant path on the chain that carried that bookmark
    * as well as on the path, so a remembered move of another bookmark is not rejected.
    */
-  private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[] } {
+  private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[]; retargeted: Map<BookmarkOp, BookmarkOp> } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
     const ordered = this.bookmarkBatches.slice().sort((a, b) => a.at - b.at || (a.writer ?? "").localeCompare(b.writer ?? ""));
     // The list the window held, so a covered op can be told from one that never applied.
@@ -1045,21 +1048,18 @@ export class SettingsStore {
         const order = this.bookmarkOrder(step.change, step.op, step.index);
         this.raiseEffectFloor(descendantGroupKeys(step.before, step.op), ["absence"], order);
         this.raiseEffectFloor(removedGroupMemberKeys(step.before, step.op), ["absence"], order);
-        const prior: { op: BookmarkOp; before: readonly unknown[]; order: BookmarkOrder }[] = [];
-        for (const earlier of steps) {
-          if (earlier === step) break;
-          prior.push({ op: earlier.op, before: earlier.before, order: this.bookmarkOrder(earlier.change, earlier.op, earlier.index) });
-        }
-        for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
-        // The same paths, on the chain that carried the descendant the list actually held.
-        // The walk stops at a gap, so an insert of another bookmark on a path this chain
-        // left is not that chain. A remembered identity that only shares a creation time
-        // is not that chain either. The path keys above still reject a move that has no chain.
+        // Both floors walk the chain `lineageBack` still includes. A gap stops it, so an
+        // insert of another bookmark on a path this chain left is not that chain.
         const orderOf = (target: BookmarkOp): BookmarkOrder | null => {
           const found = steps.find((candidate) => candidate.op === target);
           return found ? this.bookmarkOrder(found.change, found.op, found.index) : null;
         };
-        for (const floor of carriedMemberPathFloors(steps, steps.indexOf(step), orderOf)) {
+        const dropAt = steps.indexOf(step);
+        for (const floor of formerDescendantFloors(steps, dropAt, orderOf)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
+        // The same paths, on the chain that carried the descendant the list actually held.
+        // A remembered identity that only shares a creation time is not that chain either.
+        // The path keys above still reject a move that has no chain.
+        for (const floor of carriedMemberPathFloors(steps, dropAt, orderOf)) {
           this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
         }
       }
@@ -1073,7 +1073,22 @@ export class SettingsStore {
     // The lineage just recorded is evidence in this pass too. Consumption matches those ops
     // and does not search the step list for another rename that ended on the same path.
     const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, [...this.coveredRemovals, ...coveredDrops]);
-    return { contained, consumed, coveredDrops };
+    // A title that is still open, whose bookmark a covered move has already carried, is aimed
+    // at the path the snapshot holds. The move itself will not replay. Creation time stays on
+    // the identity, so a different file that only shared the old path is not the target.
+    const retargeted = new Map<BookmarkOp, BookmarkOp>();
+    for (let index = 0; index < steps.length; index++) {
+      const step = steps[index];
+      if (step.op.op !== "title" || contained.has(step.op)) continue;
+      const later: Extract<BookmarkOp, { op: "move" }>[] = [];
+      for (let after = index + 1; after < steps.length; after++) {
+        const next = steps[after].op;
+        if (next.op === "move" && contained.has(next)) later.push(next);
+      }
+      const aimed = retargetTitleAfterMoves(step.op, later, snapshot);
+      if (aimed !== step.op) retargeted.set(step.op, aimed);
+    }
+    return { contained, consumed, coveredDrops, retargeted };
   }
 
   /**
@@ -1124,7 +1139,7 @@ export class SettingsStore {
    */
   private uncoveredBookmarkBatches(snapshot: unknown[]): SharedChange[] {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
-    const { contained, consumed, coveredDrops } = this.noteCoveredBookmarkFloors(snapshot, false);
+    const { contained, consumed, coveredDrops, retargeted } = this.noteCoveredBookmarkFloors(snapshot, false);
     const kept: SharedChange[] = [];
     const keptOps = new Set<BookmarkOp>();
     for (const change of this.bookmarkBatches) {
@@ -1133,9 +1148,10 @@ export class SettingsStore {
         if (contained.has(op) || consumed.has(op) || this.bookmarkOpSuperseded(change, op, index)) return false;
         keptOps.add(op);
         return true;
-      });
+      }).map((op) => retargeted.get(op) ?? op);
       if (coveredAt(change) && !ops.length) this.seenBatch.delete(`${this.bookmarkVersion(change)}@${change.at}`);
-      if (ops.length) kept.push(ops.length === all.length ? change : { ...change, value: ops });
+      const same = ops.length === all.length && ops.every((op, index) => op === all[index]);
+      if (ops.length) kept.push(same ? change : { ...change, value: ops });
     }
     this.retainCoveredRemovals(snapshot, keptOps, coveredDrops);
     return kept;
@@ -1438,7 +1454,7 @@ function descendantMembers(before: readonly unknown[], op: Extract<BookmarkOp, {
     for (const raw of items) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
-      if (sameBookmark(item, identity)) {
+      if (sameTitleIdentity(item, identity)) {
         if (Array.isArray(item.items)) collect(item.items);
         return;
       }
@@ -1461,36 +1477,32 @@ function memberKeysFor(item: Record<string, unknown>): string[] {
 
 /**
  * Paths a descendant had before it was renamed, walked back through each move, including a chain
- * and an entry inside a nested group. Each path is floored at that move's order. An older title,
- * removal or move of the former path is rejected. The move that left the path shares the order, so
- * it still replays when the batches rebuild the list the flush wrote; flooring it at the drop would
- * drop the rename and the group's holds would miss. A changed snapshot drops that replay itself
- * when the removal is in the file and the bookmark is not (`movesConsumedByCoveredRemoval`).
+ * and an entry inside a nested group. The walk is `lineageBack`: a gap, including an insert of
+ * another bookmark on a path this one left, stops it. Each path is floored at that move's order.
+ * An older title, removal or move of the former path is rejected. The move that left the path
+ * shares the order, so it still replays when the batches rebuild the list the flush wrote;
+ * flooring it at the drop would drop the rename and the group's holds would miss. A changed
+ * snapshot drops that replay itself when the removal is in the file and the bookmark is not
+ * (`movesConsumedByCoveredRemoval`).
  */
 function formerDescendantFloors(
-  before: readonly unknown[],
-  op: Extract<BookmarkOp, { op: "drop" }>,
-  history: readonly { op: BookmarkOp; before: readonly unknown[]; order: BookmarkOrder }[],
+  steps: readonly ReplayStep[],
+  dropAt: number,
+  orderOf: (op: BookmarkOp) => BookmarkOrder | null,
 ): { keys: string[]; order: BookmarkOrder }[] {
-  const tracked = descendantMembers(before, op).map((item) => ({ ...item }));
+  const current = steps[dropAt];
+  if (!current || current.op.op !== "drop") return [];
   const floors: { keys: string[]; order: BookmarkOrder }[] = [];
-  for (let i = history.length - 1; i >= 0; i--) {
-    const step = history[i];
-    if (step.op.op !== "move") continue;
-    const from = step.op.from;
-    const to = step.op.to;
-    const keys: string[] = [];
-    for (const item of tracked) {
-      if ((item.type !== "file" && item.type !== "folder") || item.path !== to) continue;
-      let prior: Record<string, unknown> | null = null;
-      walkBookmarkItems(step.before, (got) => {
-        if (!prior && sameMovedMember(got, item, from)) prior = got;
-      });
+  for (const member of descendantMembers(current.before, current.op)) {
+    if ((member.type !== "file" && member.type !== "folder") || typeof member.path !== "string" || !member.path) continue;
+    for (const carried of lineageBack(steps, dropAt, member, member.path)) {
+      const order = orderOf(carried.op);
+      if (!order || !carried.from) continue;
+      const source = steps.find((candidate) => candidate.op === carried.op);
+      const prior = source ? matchingAt(source.before, carried.from, member)[0] : undefined;
       if (!prior) continue;
-      item.path = from;
-      keys.push(...memberKeysFor(prior));
+      floors.push({ keys: memberKeysFor(prior), order });
     }
-    if (keys.length) floors.push({ keys, order: step.order });
   }
   return floors;
 }
@@ -1591,7 +1603,7 @@ function descendantGroupKeys(before: readonly unknown[], op: Extract<BookmarkOp,
     for (const raw of items) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
-      if (sameBookmark(item, identity)) {
+      if (sameTitleIdentity(item, identity)) {
         const own = groupRemovalKey(item);
         if (own) keys.push(own);
         if (Array.isArray(item.items)) nested(item.items);
@@ -1726,29 +1738,48 @@ function matchingAt(items: readonly unknown[], path: string, item: Record<string
 }
 
 /**
+ * One step along a bookmark's chain, or null when the walk stops.
+ * `back` reads history: the bookmark must be on `path` after the step, and a
+ * move onto `path` carries it only when it was not already there. `forward` is
+ * the mirror. A gap, where this bookmark was not on the path, stops the walk,
+ * so an earlier or later arrival is not picked up. A move that meets another
+ * arrival of this identity stops it too: that is a different bookmark that
+ * shares a creation time, or shares having none.
+ */
+function chainStep(
+  step: ReplayStep,
+  path: string,
+  item: Record<string, unknown>,
+  direction: "back" | "forward",
+): { path: string; carried: boolean } | null {
+  const incoming = direction === "back" ? step.after : step.before;
+  const outgoing = direction === "back" ? step.before : step.after;
+  if (!matchingAt(incoming, path, item).length) return null;
+  const onto = direction === "back";
+  if (step.op.op === "move" && (onto ? step.op.to === path : step.op.from === path)) {
+    const stayed = matchingAt(outgoing, path, item).length;
+    const other = onto ? step.op.from : step.op.to;
+    const moved = matchingAt(outgoing, other, item).length;
+    if (stayed > 0 && moved > 0) return null;
+    if (stayed === 0 && moved > 0) return { path: other, carried: true };
+  }
+  if (!matchingAt(outgoing, path, item).length) return null;
+  return { path, carried: false };
+}
+
+/**
  * Moves that brought `item` onto `start` before `origin`, earliest first.
- * Continuity is required at every step. A gap, where this bookmark was not on
- * the path, stops the walk, so an earlier arrival is not picked up later. A
- * move that meets an arrival already on the path is a different bookmark that
- * shares a creation time, or shares having none, and stops the walk too.
+ * Continuity is `chainStep`. A gap stops the walk.
  */
 function lineageBack(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>, start: string): CoveredStep[] {
   const back: CoveredStep[] = [];
   let path = start;
-  for (let index = origin - 1; index >= 0; index--) {
+  for (let index = origin - 1; index >= 0 && path; index--) {
     const step = steps[index];
-    if (!matchingAt(step.after, path, item).length) break;
-    if (step.op.op === "move" && step.op.to === path) {
-      const already = matchingAt(step.before, path, item).length;
-      const fromCount = matchingAt(step.before, step.op.from, item).length;
-      if (already > 0 && fromCount > 0) break;
-      if (already === 0 && fromCount > 0) {
-        back.push({ op: step.op, from: step.op.from, to: step.op.to });
-        path = step.op.from;
-        continue;
-      }
-    }
-    if (!matchingAt(step.before, path, item).length) break;
+    const next = chainStep(step, path, item, "back");
+    if (!next) break;
+    if (next.carried && step.op.op === "move") back.push({ op: step.op, from: step.op.from, to: step.op.to });
+    path = next.path;
   }
   back.reverse();
   return back;
@@ -1767,22 +1798,12 @@ function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record
   const back = lineageBack(steps, origin, item, move.from);
   const forward: CoveredStep[] = [{ op: move, from: move.from, to: move.to }];
   let path = move.to;
-  for (let index = origin + 1; index < steps.length; index++) {
+  for (let index = origin + 1; index < steps.length && path; index++) {
     const step = steps[index];
-    if (!matchingAt(step.before, path, item).length) break;
-    if (step.op.op === "move" && step.op.from === path) {
-      const stayed = matchingAt(step.after, path, item).length;
-      const arrived = matchingAt(step.after, step.op.to, item).length;
-      // Everyone matching left. A match that stayed may be this bookmark, so the
-      // move is not assumed to be its next step.
-      if (stayed === 0 && arrived > 0) {
-        forward.push({ op: step.op, from: step.op.from, to: step.op.to });
-        path = step.op.to;
-        continue;
-      }
-      if (stayed > 0 && arrived > 0) break;
-    }
-    if (!matchingAt(step.after, path, item).length) break;
+    const next = chainStep(step, path, item, "forward");
+    if (!next) break;
+    if (next.carried && step.op.op === "move") forward.push({ op: step.op, from: step.op.from, to: step.op.to });
+    path = next.path;
   }
   return [...back, ...forward];
 }
@@ -2105,11 +2126,54 @@ function itemFromSig(sig: string): Record<string, unknown> | null {
   }
 }
 
-/** The same bookmark whatever it is titled now, as bookmarkTree's `same`. */
+/**
+ * The same bookmark an insert would refuse to add again, as bookmarkTree's `same`.
+ * A group is when it was made. Anything else is the path, heading, search or address,
+ * whatever it is titled and whenever the file was created. A title, a drop, or a placement
+ * does not use this: those carry creation time (`sameTitleIdentity`).
+ */
 function sameBookmark(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
   if (a.type !== b.type) return false;
   if (a.type === "group") return a.ctime != null && a.ctime === b.ctime;
   return (["path", "subpath", "query", "url"] as const).every((key) => (a[key] ?? "") === (b[key] ?? ""));
+}
+
+/**
+ * The bookmark a title, a drop, or a placement names, title aside.
+ * Every field but the title, creation time included, so a missing creation time does not
+ * match a present one and two files at one path that were created apart stay apart.
+ * A group is when it was made: no creation time means it is not that group.
+ */
+function sameTitleIdentity(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === "group") return a.ctime != null && a.ctime === b.ctime;
+  return bookmarkSignature({ ...a, title: null }) === bookmarkSignature({ ...b, title: null });
+}
+
+/**
+ * A title whose file or folder a covered move already carried, aimed at the path the
+ * snapshot holds. The move will not replay. Nothing at the old path, and this identity
+ * at the new one: the sig follows it. A different creation time does not.
+ */
+function retargetTitleAfterMoves(
+  op: Extract<BookmarkOp, { op: "title" }>,
+  laterMoves: readonly Extract<BookmarkOp, { op: "move" }>[],
+  snapshot: readonly unknown[],
+): Extract<BookmarkOp, { op: "title" }> {
+  const ident = itemFromSig(op.item.sig);
+  if (!ident || (ident.type !== "file" && ident.type !== "folder") || typeof ident.path !== "string") return op;
+  let path = ident.path;
+  for (const move of laterMoves) if (move.from === path) path = move.to;
+  if (path === ident.path) return op;
+  const aimed = { ...ident, path };
+  let atOld = false;
+  let atNew = false;
+  walkBookmarkItems(snapshot, (item) => {
+    if (sameTitleIdentity(item, ident)) atOld = true;
+    if (sameTitleIdentity(item, aimed)) atNew = true;
+  });
+  if (atOld || !atNew) return op;
+  return { ...op, item: { ...op.item, sig: bookmarkSignature(aimed) } };
 }
 
 function signaturePresent(items: readonly unknown[], sig: string): boolean {
@@ -2123,7 +2187,7 @@ function bookmarkIdentityPresent(items: readonly unknown[], sig: string): boolea
   const identity = itemFromSig(sig);
   if (!identity) return signaturePresent(items, sig);
   let found = false;
-  walkBookmarkItems(items, (item) => { if (sameBookmark(item, identity)) found = true; });
+  walkBookmarkItems(items, (item) => { if (sameTitleIdentity(item, identity)) found = true; });
   return found;
 }
 
@@ -2143,7 +2207,7 @@ function titleMatches(op: Extract<BookmarkOp, { op: "title" }>, snapshot: unknow
   const title = op.title.trim();
   let found = false;
   walkBookmarkItems(snapshot, (item) => {
-    if (!sameBookmark(item, identity)) return;
+    if (!sameTitleIdentity(item, identity)) return;
     const named = typeof item.title === "string" ? item.title : "";
     if (title ? named === title : !named) found = true;
   });
@@ -2371,11 +2435,9 @@ function introducesPlacedItem(op: Extract<BookmarkOp, { op: "place" }>, it: Intr
   return ident.path === it.path && ident.ctime === it.ctime && !ident.subpath;
 }
 
-/** The same entry an insert would refuse to add again, creation time included when both name one. */
+/** The same entry a placement or a drop names, title aside. Creation time counts: a missing one does not match a present one. */
 function treeItemMatches(got: Record<string, unknown>, target: Record<string, unknown>): boolean {
-  if (bookmarkSignature(got) === bookmarkSignature(target)) return true;
-  if (!sameBookmark(got, target)) return false;
-  return got.ctime == null || target.ctime == null || got.ctime === target.ctime;
+  return sameTitleIdentity(got, target);
 }
 
 /** `snapshot` without entries `introduced` names, one each. The list itself when none of them are there. */
