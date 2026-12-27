@@ -195,6 +195,10 @@ export class SettingsStore {
    * A later rename that shares a path, one that ends there, or an add or removal of another
    * file on that path, does not retire an earlier chain that is still open. The path floor
    * that rejects an older removal of a rename stays on the path that rename landed on.
+   * A drop's member-path floor is the same: a remembered move is rejected only on the chain
+   * that carried the dropped bookmark. The path alone still rejects a move that has no chain,
+   * because replaying that move renames every file there. An older edit of the bookmark the
+   * drop took still loses.
    */
   private bookmarkFloor = new Map<string, Map<BookmarkEffect, BookmarkOrder>>();
   /**
@@ -750,7 +754,10 @@ export class SettingsStore {
    * not by a path it used. A later rename that shares a path, one that ends there, or an add
    * or removal of another file on that path, does not retire an earlier chain that is still
    * open. The path floor that rejects an older removal stays on the path that rename landed
-   * on. A placement
+   * on. A drop floors a descendant's path on the chain that carried that bookmark, and on
+   * the path alone. A remembered move of another bookmark that only shares the path is not
+   * rejected. A move with no chain still is, and so is an older edit of the bookmark the
+   * drop took. A placement
    * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -811,11 +818,15 @@ export class SettingsStore {
     // of the entry. The entry's own key does not carry that: absence there does not reject a placement.
     // An insert is rejected by the destination check above: it changes the group by aiming at it.
     // A title of the removed group itself changes the entry the drop names, and the drop misses it.
+    // A remembered move is matched on the chain that carried it. The path alone would also reject
+    // a move of a different bookmark that only used that path. A move with no chain keeps the path.
     const olderAbsence = (key: string) => {
       const floor = this.bookmarkFloor.get(key)?.get("absence");
       return !!floor && bookmarkOrderBefore(order, floor);
     };
-    if (descendantMutationKeys(op).some(olderAbsence)) return true;
+    if (op.op === "move") {
+      if (this.moveMemberPathSuperseded(op, olderAbsence)) return true;
+    } else if (descendantMutationKeys(op).some(olderAbsence)) return true;
     if (op.op !== "title") return false;
     const named = groupRemovalKey(itemFromSig(op.item.sig));
     return named !== null && olderAbsence(named);
@@ -877,6 +888,19 @@ export class SettingsStore {
       }
       return false;
     });
+  }
+
+  /**
+   * A drop's absence floor on a descendant's path rejects this move only on a chain that
+   * carried that descendant. The floor is recorded for the bookmark the list held, so a drop
+   * of a different bookmark that later used the path does not match, whether or not the
+   * creation times agree. Nothing recorded: the move renames every file on the path, so the
+   * path floor still applies.
+   */
+  private moveMemberPathSuperseded(op: Extract<BookmarkOp, { op: "move" }>, olderAbsence: (key: string) => boolean): boolean {
+    const chains = this.moveIdentityKeys.get(op);
+    if (chains?.length) return chains.some((chain) => olderAbsence(memberPathChainKey(chain, op.from)));
+    return olderAbsence(memberPathKey(op.from));
   }
 
   /**
@@ -950,6 +974,8 @@ export class SettingsStore {
    * after the drop leaves the replay list. A later pass does not derive the chain again.
    * A contained rename records its floor on that chain and on the path its bookmarks
    * landed on, so a later op that only shares a path does not retire a chain still open.
+   * A contained drop records each descendant path on the chain that carried that bookmark
+   * as well as on the path, so a remembered move of another bookmark is not rejected.
    */
   private noteCoveredBookmarkFloors(snapshot: unknown[], absenceAndPlacementOnly: boolean): { contained: Set<BookmarkOp>; consumed: Set<BookmarkOp>; coveredDrops: CoveredRemoval[] } {
     const coveredAt = (change: SharedChange) => change.at <= (this.covered.get(this.bookmarkVersion(change)) ?? 0);
@@ -1008,6 +1034,16 @@ export class SettingsStore {
           prior.push({ op: earlier.op, before: earlier.before, order: this.bookmarkOrder(earlier.change, earlier.op, earlier.index) });
         }
         for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
+        // The same paths, on the chain that carried the descendant the list actually held.
+        // A remembered identity that only shares a creation time is not that chain. The path
+        // keys above still reject a move that has no chain.
+        const orderOf = (target: BookmarkOp): BookmarkOrder | null => {
+          const found = steps.find((candidate) => candidate.op === target);
+          return found ? this.bookmarkOrder(found.change, found.op, found.index) : null;
+        };
+        for (const floor of carriedMemberPathFloors(steps, steps.indexOf(step), orderOf)) {
+          this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
+        }
       }
     }
     const coveredDrops: CoveredRemoval[] = [];
@@ -1451,9 +1487,17 @@ function memberFloorKeys(sig: string): string[] {
   return placementKeys(sig).map((key) => `member:${key}`);
 }
 
-/** Path of a file or folder a drop took. A move of that path rewrites the entry wherever it sits. */
+/** Path of a file or folder a drop took. A move with no recorded chain rewrites every file on it. */
 function memberPathKey(path: string): string {
   return `member-path:${path}`;
+}
+
+/**
+ * The same path, scoped to the chain that carried the dropped bookmark.
+ * A remembered move matches only when it carried that bookmark.
+ */
+function memberPathChainKey(chain: string, path: string): string {
+  return `member-path-chain:${chain}:${path}`;
 }
 
 /** Path of a plain file or folder a drop took. A removal matches that path and no heading. */
@@ -1464,12 +1508,60 @@ function memberPlainKey(path: string): string {
 /**
  * Keys of an entry a drop took, when `op` would rewrite that entry and so change what the group held.
  * An insert is not one of these: it changes the group by naming it, which `destinationRemovalKey` checks.
+ * A move is not one of these either. A remembered move is checked on its chain
+ * (`moveMemberPathSuperseded`). A move with no chain uses the path key there, because the op
+ * renames every file on that path.
  */
 function descendantMutationKeys(op: BookmarkOp): string[] {
   if (op.op === "title" || op.op === "drop" || op.op === "place") return memberFloorKeys(op.item.sig);
   if (op.op === "remove") return [memberPlainKey(op.path)];
-  if (op.op === "move") return [memberPathKey(op.from)];
   return [];
+}
+
+/**
+ * Member-path floors for bookmarks a drop took, one chain each.
+ * The chain is the earliest move that held that bookmark in the list the drop saw, walked the
+ * same way as `formerDescendantFloors`. A remembered identity that is not in that list does not
+ * get a floor: matching it by creation time would put the floor on a chain that only shared a path.
+ * The path at the drop is floored at the drop. Each path a rename left is floored at that rename,
+ * so the rename still replays. A move of another chain that only shares the path does not match.
+ */
+function carriedMemberPathFloors(
+  steps: readonly { op: BookmarkOp; before: readonly unknown[] }[],
+  dropAt: number,
+  orderOf: (op: BookmarkOp) => BookmarkOrder | null,
+): { keys: string[]; order: BookmarkOrder }[] {
+  const current = steps[dropAt];
+  if (!current || current.op.op !== "drop") return [];
+  const dropOrder = orderOf(current.op);
+  const floors: { keys: string[]; order: BookmarkOrder }[] = [];
+  for (const member of descendantMembers(current.before, current.op)) {
+    if ((member.type !== "file" && member.type !== "folder") || typeof member.path !== "string" || !member.path) continue;
+    const carried: { op: Extract<BookmarkOp, { op: "move" }>; from: string }[] = [];
+    let path = member.path;
+    for (let index = dropAt - 1; index >= 0; index--) {
+      const step = steps[index];
+      if (!step || step.op.op !== "move" || step.op.to !== path) continue;
+      const from = step.op.from;
+      let prior = false;
+      walkBookmarkItems(step.before, (got) => {
+        if (!prior && sameMovedMember(got, member, from)) prior = true;
+      });
+      if (!prior) continue;
+      carried.push({ op: step.op, from });
+      path = from;
+    }
+    const root = carried[carried.length - 1]?.op;
+    if (!root) continue;
+    const chain = renameChainKey(root);
+    for (const step of carried) {
+      const at = orderOf(step.op);
+      if (!at || !step.from) continue;
+      floors.push({ keys: [memberPathChainKey(chain, step.from)], order: at });
+    }
+    if (dropOrder) floors.push({ keys: [memberPathChainKey(chain, member.path)], order: dropOrder });
+  }
+  return floors;
 }
 
 /** The dropped group and every group inside it in the list from before the drop. */

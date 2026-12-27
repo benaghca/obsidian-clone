@@ -4882,6 +4882,113 @@ test("a later rename of another bookmark onto a chain's endpoint does not retire
   }
 });
 
+// P shares B's creation time, or neither has one and they share a heading. A is a different file.
+// A path floor cannot tell P's chain from A's.
+async function unrelatedDropLeavesChain(mode: "direct" | "nested" | "former", times: "equal" | "absent") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const plain = (path: string) => ({ type: "file" as const, path, subpath: "#H" });
+  const marked = (path: string) => (times === "equal" ? file(path, 2) : plain(path));
+  const a = file("X.md", 1);
+  const b = marked("X.md");
+  const y = file("Y.md", 3);
+  const z = file("Z.md", 1);
+  const pStart = "P.md";
+  const held = (path: string) => {
+    const item = marked(path);
+    const body = mode === "nested" ? [{ type: "group" as const, ctime: 12, title: "N", items: [item] }] : [item];
+    return { type: "group" as const, ctime: 11, title: "H", items: body };
+  };
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const nudge = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, groupG, y, held(pStart)] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const open = [z, y, held(pStart)];
+    expect(settings.bookmarks).toEqual(open);
+    await settings.flush();
+    expect(onDisk()).toEqual(open);
+    const atX = [a, y, held(pStart)];
+    await nudge(atX);
+    expect(onDisk()).toEqual(atX);
+    expect(settings.bookmarks).toEqual(open);
+    settings.editBookmarks([{ op: "move", from: "P.md", to: "W.md" }]);
+    if (mode === "former") settings.editBookmarks([{ op: "move", from: "W.md", to: "Q.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "H") }]);
+    const dropped = [z, y];
+    expect(settings.bookmarks).toEqual(dropped);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    expect(settings.bookmarks).toEqual(dropped);
+    const again = [a, y];
+    await nudge(again);
+    expect(onDisk()).toEqual(again);
+    // The drop of H floored W. That must not stop A's earlier W -> Z.
+    expect(settings.bookmarks).toEqual(dropped);
+    // The list on screen is already A at Z. The marker makes this adoption a different file,
+    // so the chain can be retired. An identical file would leave the renames in the batch.
+    const marker = file("M.md", 13);
+    const atZ = [z, y, marker];
+    await nudge(atZ);
+    expect(onDisk()).toEqual(atZ);
+    expect(settings.bookmarks).toEqual(atZ);
+    const back = [a, y, marker];
+    await nudge(back);
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an unrelated group drop does not retire an unresolved rename when the bookmarks share a creation time", async () => {
+  // X to W to Z and the drop of G are flushed. Adopting A at X renames A. P, inside H, shares B's
+  // creation time. P moves to W and H is dropped. The drop floors member-path:W. Adopting A at X
+  // with H gone must still rename A to Z. A file that already has A at Z retires the chain, and
+  // putting A back at X leaves it there.
+  await unrelatedDropLeavesChain("direct", "equal");
+});
+
+test("an unrelated group drop does not retire an unresolved rename when neither bookmark has a creation time", async () => {
+  // The same drop, with neither B nor P carrying a creation time. They share a heading, so a missing
+  // creation time does not make P into B or into A. Adopting A at X still renames A to Z.
+  await unrelatedDropLeavesChain("direct", "absent");
+});
+
+test("an unrelated nested group drop does not retire an unresolved rename when the bookmarks share a creation time", async () => {
+  // P sits in N, and N sits in H. Renaming P to W and dropping H floors the same path. A's chain
+  // still renames A to Z.
+  await unrelatedDropLeavesChain("nested", "equal");
+});
+
+test("an unrelated nested group drop does not retire an unresolved rename when neither bookmark has a creation time", async () => {
+  // The nested drop, with neither B nor P carrying a creation time. A's chain still renames A to Z.
+  await unrelatedDropLeavesChain("nested", "absent");
+});
+
+test("an unrelated group drop's former descendant path does not retire an unresolved rename when the bookmarks share a creation time", async () => {
+  // P moves to W and then on to Q before H is dropped. W is a path P left, floored at that rename,
+  // and it is also the path A's earlier move left. Adopting A at X still renames A to Z.
+  await unrelatedDropLeavesChain("former", "equal");
+});
+
+test("an unrelated group drop's former descendant path does not retire an unresolved rename when neither bookmark has a creation time", async () => {
+  // The former path, with neither B nor P carrying a creation time. A's chain still renames A to Z.
+  await unrelatedDropLeavesChain("former", "absent");
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

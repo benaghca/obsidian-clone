@@ -255,3 +255,24 @@ A covered drop records the move ops that carried each bookmark, in order, when t
 A rename is superseded by the chain of moves that carried its bookmarks, not by a path those moves used. A later rename through that path, one that ends on it, or an add or a removal of another file there, does not retire an earlier chain that is still open. The unrelated bookmark stays, when the creation time matches and when both files have none. The chain still retires once the survivor reaches Z, and putting that survivor back at X leaves it there. The path floor that rejects an older removal stays on the path the rename landed on.
 
 `heard()` also requires the delivery counter to advance before those quiet turns, so a wait cannot succeed on silence alone.
+
+## Reconciliation r22
+
+A covered drop still raises `member-path` for each descendant path, and that key is what rejects a move with no recorded chain. A remembered move is rejected only when one of its chains has `member-path-chain` for the path it leaves. The chain is the earliest move that held that descendant in the list the drop saw, the same walk as the former-path floors. A remembered identity that is not in that list does not get a floor: matching it by creation time would put the floor on a chain that only shared a path. Former paths sit at the rename's order, and the path at the drop sits at the drop, so the chain's own rename still replays. An older edit of the bookmark the drop took still loses.
+
+Rename X to W to Z, drop G, flush, and adopt A back at X. A is shown at Z and the chain stays open. P, inside H, shares B's creation time, or neither has one and they share a heading. Rename P to W, drop H, and adopt A at X with H gone. A is still shown at Z. The same holds when P is nested, and when W is only a path P left on the way to Q. Adopting A already at Z retires the chain, and putting A back at X leaves it there. On the path-only check all six stop at W.
+
+Floor and supersession keys, and whether one can reject or retire a move that carried a different bookmark and only shares a path:
+
+- `rename-chain`. A later step of the chains a move carried. A different bookmark does not share the key. No change (r21).
+- `path`. Adds, removes, inserts, and a move with no recorded chain. A remembered move does not consult it. An unrecorded move renames every file on the path, so it should still lose. No change.
+- `kind`. A placement, creation time and every field but the title. A different creation time does not match, and moves do not consult it. No change.
+- `group`. The group's creation time, including a group nested in a drop and the group an insert or a placement names. Not a path. No change.
+- `member` (`kind` of an entry a drop took). Titles, places, and drops. The signature includes the path and the creation time. No change.
+- `member-path`. The path-only absence floor. It was rejecting A's W to Z after an unrelated drop of P at W. Fixed: remembered moves use `member-path-chain` instead. A move with no chain still uses this key.
+- `member-path-chain`. The new key. It matches only a chain that carried the descendant the list held.
+- `member-plain`. A removal. The op names a path and deletes every plain bookmark on it. Moves do not consult it. No change.
+- `query`, `url`, and `sig`. Bookmarks that are not files, or a signature that did not parse. Not a path. No change.
+- Covered-removal lineage. A drop accounts for a rename only when that move is in the chain recorded for the bookmark it took. No change (r20).
+
+No other family can reject a move of a different bookmark that only shares a path. `heard()` was left as r21 fixed it.
