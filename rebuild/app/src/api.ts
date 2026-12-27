@@ -260,10 +260,17 @@ export const api = {
   readClipboardImage: () =>
     call<ArrayBuffer | null>("read_clipboard_image").then((packed) => (packed ? new Uint8Array(packed) : null)),
   /**
-   * The files copied in a file manager, for `readOutsideFile` (S1208 TE: WebKitGTK gives such a
-   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window.
+   * The clipboard's text and HTML, and whether it holds copied files (not the files), for a paste the page has to make itself of
+   * what another program copied (S1208 TJ: WebKitGTK refuses `navigator.clipboard.readText` for it). Null without
+   * a key or a mouse button just pressed in this window, and where the webview reads the clipboard.
    */
-  clipboardFiles: () => call<Handed>("clipboard_files"),
+  readClipboardText: () => call<{ text: string; html: string; files: boolean } | null>("read_clipboard_text"),
+  /**
+   * The files copied in a file manager, for `readOutsideFile` (S1208 TE: WebKitGTK gives such a
+   * paste no files). Empty when the clipboard holds none, or no paste key was just pressed in this window. `at` is
+   * the opaque native action ID for that key press.
+   */
+  clipboardFiles: (at: number) => call<Handed>("clipboard_files", { at }),
   /** One of the files of a paste or drop, once (any other is refused), at most 20 MB. Rejects with why not. */
   readOutsideFile: (grant: number, path: string) => call<ArrayBuffer>("read_outside_file", { grant, path }),
   createNote: (path: string, content: string, vault?: string) =>
@@ -376,11 +383,11 @@ export const api = {
       document.title = title;
     }
   },
-  /** "Open in new window": the note in a window of its own (the browser preview only logs; `?note=` shows that window). */
-  openNoteWindow: async (path: string) => {
+  /** "Open in new window": the note in a window of its own, `id` its name over a restart (noteWindows.ts; the browser preview only logs; `?note=` shows that window). */
+  openNoteWindow: async (path: string, id: string = crypto.randomUUID()) => {
     // Percent-encoded in full: the backend accepts nothing else in the URL.
     const note = encodeURIComponent(path).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-    if (isTauri) await call<void>("open_note_window", { note });
+    if (isTauri) await call<void>("open_note_window", { note, id });
     else console.info(`[mock] would open ?note=${note} in a new window`);
   },
   onVaultChanged: async (handler: (change: VaultChange) => void) =>

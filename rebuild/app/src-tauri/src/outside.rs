@@ -21,7 +21,7 @@ use std::fs::File;
 use std::fs::Metadata;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -136,6 +136,8 @@ struct Grant {
 /// offered no file list).
 struct Press {
     at: Instant,
+    /// One native action, never reused when the window closes.
+    id: u64,
     copied: Receiver<Option<Vec<PathBuf>>>,
 }
 
@@ -145,6 +147,8 @@ struct Window {
     named: Vec<u64>,
     grants: Vec<Grant>,
     presses: Vec<Press>,
+    /// When the user last pressed a key or a mouse button in it ([`OutsideFiles::acted`]).
+    acted: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -255,43 +259,48 @@ impl OutsideFiles {
     /// The user pressed a paste key in the window: send the files the clipboard offers now, or
     /// `None` when it offers no file list.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Paste keys are watched on Linux only.
-    pub fn pressed(&self, window: &str) -> Sender<Option<Vec<PathBuf>>> {
+    pub fn pressed(&self, window: &str) -> (u64, Sender<Option<Vec<PathBuf>>>) {
         let (tx, copied) = channel();
-        push(&mut self.lock().windows.entry(window.into()).or_default().presses, Press { at: Instant::now(), copied });
-        tx
+        let mut state = self.lock();
+        state.last += 1;
+        let id = state.last;
+        push(&mut state.windows.entry(window.into()).or_default().presses, Press { at: Instant::now(), id, copied });
+        (id, tx)
     }
 
-    /// The newest paste key pressed in the window just now, and the number of its paste. Each
-    /// answers once.
-    fn take_press(&self, window: &str) -> Option<(Press, u64)> {
+    /// The user pressed a key or a mouse button in the window.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Watched on Linux only.
+    pub fn acted(&self, window: &str) {
+        self.lock().windows.entry(window.into()).or_default().acted = Some(Instant::now());
+    }
+
+    /// Whether the user did so just now, which is good for one read of the clipboard's text: a
+    /// menu's Paste, or the key for a plain paste.
+    pub fn take_act(&self, window: &str) -> bool {
+        self.lock().windows.get_mut(window).and_then(|w| w.acted.take()).is_some_and(|at| at.elapsed() < PRESS_LASTS)
+    }
+
+    /// Consume exactly the native action sent to this webview. A miss leaves other actions pending.
+    fn take_press(&self, window: &str, id: u64) -> Option<(Press, u64)> {
         let mut state = self.lock();
         let grant = state.last + 1;
         let Window { named, presses, .. } = state.windows.get_mut(window)?;
         presses.retain(|press| press.at.elapsed() < PRESS_LASTS);
-        let press = presses.pop()?;
+        let at = presses.iter().position(|press| press.id == id)?;
+        let press = presses.remove(at);
         named.push(grant);
         state.last = grant;
         Some((press, grant))
     }
 
-    /// The files of a paste: those copied when the user pressed the key for it. A press with no
-    /// file list on the clipboard was a paste of something else, and is passed over. Waits for the
-    /// clipboard's owner, so not on the GTK thread.
-    pub fn paste(&self, window: &str) -> Handed {
-        while let Some((press, grant)) = self.take_press(window) {
-            let copied = press.copied.recv_timeout(OWNER_LASTS);
-            let late = copied == Err(RecvTimeoutError::Timeout);
-            let files = copied.ok().flatten();
-            let handed = Handed::new(grant, files.as_deref().unwrap_or_default());
-            self.allow(window, &handed);
-            if files.is_some() {
-                return handed;
-            }
-            if late {
-                break;
-            }
-        }
-        Handed::default()
+    /// The files of a paste: those copied when the user pressed the key for it, for `id`. Waits
+    /// for the clipboard's owner, so not on the GTK thread.
+    pub fn paste(&self, window: &str, id: u64) -> Handed {
+        let Some((press, grant)) = self.take_press(window, id) else { return Handed::default() };
+        let files = press.copied.recv_timeout(OWNER_LASTS).ok().flatten();
+        let handed = Handed::new(grant, files.as_deref().unwrap_or_default());
+        self.allow(window, &handed);
+        if files.is_some() { handed } else { Handed::default() }
     }
 
     pub fn forget(&self, window: &str) {
@@ -398,6 +407,61 @@ mod tests {
         let list = "# copied\r\nfile:///tmp/My%20shot.png\r\nhttps://example.org/a.png\r\nfile://elsewhere/x.png\r\nfile:///tmp/%FF.png\r\nfile:///tmp/r%C3%A9sum%C3%A9.pdf\r\n";
         assert_eq!(files_in(list), [PathBuf::from("/tmp/My shot.png"), PathBuf::from("/tmp/résumé.pdf")]);
         assert!(files_in("plain text\n/tmp/a.png").is_empty());
+    }
+
+    /// S1208 TJ review r1: typing, a click, and the text they let the page read give no files.
+    #[test]
+    fn typing_and_clicking_give_no_files() {
+        let outside = OutsideFiles::default();
+        for _ in 0..3 {
+            outside.acted("main");
+        }
+        assert_eq!(outside.paste("main", 0), Handed::default());
+        assert!(outside.take_act("main"));
+        assert_eq!(outside.paste("main", 0), Handed::default());
+        let source = include_str!("clipboard.rs");
+        let read_text = &source[source.find("pub fn read_text").unwrap()..source.find("fn decode_html").unwrap()];
+        assert!(!read_text.contains("OutsideFiles"), "reading the text hands no files over");
+    }
+
+    /// S1208 TJ review r1: two pastes in a row, each asked for after both keys were pressed.
+    #[test]
+    fn overlapping_pastes_keep_their_own_files() {
+        let dir = tmp_dir("outside-overlap");
+        let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
+        let files = OutsideFiles::default();
+        let press = |copied: Option<Vec<PathBuf>>| {
+            let (id, sender) = files.pressed("main");
+            sender.send(copied).unwrap();
+            id
+        };
+        let (first, text, second) = (press(Some(vec![a])), press(None), press(Some(vec![b])));
+        let one = files.paste("main", first);
+        let none = files.paste("main", text);
+        assert_eq!(files.paste("main", first), Handed::default());
+        assert_eq!(files.paste("main", second + 100), Handed::default());
+        let two = files.paste("main", second);
+        assert_eq!((&one.paths, &two.paths), (&vec![a_text.clone()], &vec![b_text.clone()]));
+        assert_eq!(none, Handed::default(), "a paste of text gets no other paste's files");
+        assert_eq!(files.read("main", one.grant, &b_text).unwrap_err(), NOT_HANDED);
+        assert_eq!(files.read("main", two.grant, &b_text).unwrap(), b"b.png");
+        assert_eq!(files.read("main", one.grant, &a_text).unwrap(), b"a.png");
+    }
+
+    /// S1208 TJ: script cannot read the clipboard by itself, nor twice for one press.
+    #[test]
+    fn the_clipboard_text_needs_a_press_in_that_window_each_time() {
+        let outside = OutsideFiles::default();
+        assert!(!outside.take_act("main"));
+        outside.acted("main");
+        assert!(!outside.take_act("note-1"));
+        assert!(outside.take_act("main"));
+        assert!(!outside.take_act("main"));
+        outside.lock().windows.get_mut("main").unwrap().acted = Instant::now().checked_sub(PRESS_LASTS);
+        assert!(!outside.take_act("main"));
+        outside.acted("main");
+        outside.forget("main");
+        assert!(!outside.take_act("main"));
     }
 
     const NOT_HANDED: &str = "it was not pasted or dropped here";
@@ -561,9 +625,9 @@ mod tests {
         files.allow("main", &now);
         assert!(files.read("main", now.grant, &a_text).is_ok());
         // A paste whose window closes before the clipboard's owner answers.
-        let offered = files.pressed("note-2");
+        let (id, offered) = files.pressed("note-2");
         std::thread::scope(|scope| {
-            let paste = scope.spawn(|| files.paste("note-2"));
+            let paste = scope.spawn(|| files.paste("note-2", id));
             while files.lock().windows["note-2"].named.is_empty() {
                 // It ends by itself, at the latest when the clipboard's owner is given up on.
                 assert!(!paste.is_finished(), "the paste ended before its window could be closed");
@@ -574,8 +638,9 @@ mod tests {
         });
         assert!(!files.lock().windows.contains_key("note-2"));
         // Pastes of something else leave no number behind.
-        files.pressed("main").send(None).unwrap();
-        files.paste("main");
+        let (id, sender) = files.pressed("main");
+        sender.send(None).unwrap();
+        files.paste("main", id);
         assert!(files.lock().windows["main"].named.is_empty());
     }
 
@@ -640,41 +705,43 @@ mod tests {
         let dir = tmp_dir("outside-paste");
         let ([a, b, _], [a_text, b_text, _]) = three(&dir.path);
         let files = OutsideFiles::default();
-        let nothing = |window: &str| files.paste(window) == Handed::default();
-        assert!(nothing("main"), "only the page asked");
-        // A key press is good for one paste, in its own window.
-        files.pressed("main").send(Some(vec![a.clone()])).unwrap();
-        assert!(nothing("note-1"));
-        let given = files.paste("main");
+        let press = |value| {
+            let (id, sender) = files.pressed("main");
+            sender.send(value).unwrap();
+            id
+        };
+        let nothing = |id| files.paste("main", id) == Handed::default();
+        assert!(nothing(0), "only the page asked");
+        let id = press(Some(vec![a.clone()]));
+        assert_eq!(files.paste("note-1", id), Handed::default());
+        let given = files.paste("main", id);
         assert_eq!(given.paths, [a_text.clone()]);
-        assert!(nothing("main"));
+        assert!(nothing(id));
         assert!(files.read("main", given.grant, &a_text).is_ok());
         assert_eq!(files.read("main", given.grant, &a_text).unwrap_err(), NOT_HANDED, "consumed");
-        // Text pasted, then files copied and not pasted: the text's key does not give them.
-        files.pressed("main").send(None).unwrap();
-        assert!(nothing("main"));
-        // Text pasted, then files: the files' key does.
-        files.pressed("main").send(None).unwrap();
-        files.pressed("main").send(Some(vec![b])).unwrap();
-        assert_eq!(files.paste("main").paths, [b_text]);
-        assert!(nothing("main"));
+        assert!(nothing(press(None)));
+        let text = press(None);
+        let image = press(Some(vec![b]));
+        assert_eq!(files.paste("main", image).paths, [b_text]);
+        assert!(nothing(text));
         // The clipboard's owner answers late, after another copy: still what was offered at the key.
-        let offered = files.pressed("main");
+        let (id, offered) = files.pressed("main");
         std::thread::scope(|scope| {
-            let asked = scope.spawn(|| files.paste("main"));
+            let asked = scope.spawn(|| files.paste("main", id));
             std::thread::sleep(Duration::from_millis(50));
             offered.send(Some(vec![a.clone()])).unwrap();
             assert_eq!(asked.join().unwrap().paths, [a_text.clone()]);
         });
         // An owner that went away, and a list with no files of this machine.
-        drop(files.pressed("main"));
-        assert!(nothing("main"));
-        files.pressed("main").send(Some(vec![])).unwrap();
-        assert!(files.paste("main").paths.is_empty());
+        let (id, sender) = files.pressed("main");
+        drop(sender);
+        assert!(nothing(id));
+        let id = press(Some(vec![]));
+        assert!(files.paste("main", id).paths.is_empty());
         // Too long ago.
-        files.pressed("main").send(Some(vec![a])).unwrap();
+        let id = press(Some(vec![a]));
         files.lock().windows.get_mut("main").unwrap().presses[0].at -= PRESS_LASTS;
-        assert!(nothing("main"));
+        assert!(nothing(id));
     }
 
     #[cfg(target_os = "linux")]

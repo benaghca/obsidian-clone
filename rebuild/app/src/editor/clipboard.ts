@@ -9,10 +9,12 @@ import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, Facet } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { clipboardFiles, isClipboardImage, splitClipboardImage, URI_LIST } from "./attachments";
+import { dropInNote } from "./outsideFiles";
 import { frontmatterField } from "./frontmatter";
 import { editorHost, type Incoming } from "./host";
 import { heldRanges } from "./heldRange";
-import { htmlToMarkdown } from "./htmlToMarkdown";
+import { htmlToMarkdown, htmlToText } from "./htmlToMarkdown";
+import { isMac } from "../shell/keys";
 import { notice } from "../shell/notice";
 
 export const autoConvertHTML = Facet.define<boolean, boolean>({ combine: values => values[0] ?? true });
@@ -55,7 +57,52 @@ export interface ClipboardSnapshot {
   text: string;
   files: File[];
   bare: boolean;
+  /** Files copied in a file manager, which only the backend can read (outsideFiles.ts). */
+  copied?: Promise<Incoming>;
 }
+
+// GTK supplies an exact, single-use action before forwarding the paste key.
+let pendingPaste = 0, pasteAction = 0;
+globalThis.window?.addEventListener?.("grove-paste", (event) => { pendingPaste = (event as CustomEvent<number>).detail; });
+globalThis.window?.addEventListener?.("keydown", (event) => {
+  if (!event.isTrusted) return;
+  const paste = !event.altKey && !event.metaKey && (
+    event.key === "Paste" || event.shiftKey && !event.ctrlKey && event.key === "Insert" ||
+    event.ctrlKey && !event.shiftKey && (event.code === "KeyV" || event.key.toLowerCase() === "v")
+  );
+  pasteAction = paste ? pendingPaste : 0;
+  pendingPaste = 0;
+}, true);
+
+function copiedFiles(): Promise<Incoming> {
+  const at = pasteAction;
+  pasteAction = 0;
+  // Zero is never issued by GTK. The backend rejects it without touching another action.
+  return import("./outsideFiles").then((m) => m.copiedFiles(at)).catch((err) => {
+    console.warn("Grove could not read the copied files", err);
+    return [];
+  });
+}
+
+/** A menu can't paste copied files: only a paste key lets the backend hand them over (outside.rs). Says how to. */
+const tellFilesKey = () => notice([`Copied files are pasted with ${isMac ? "Cmd" : "Ctrl"} + V.`]);
+
+/**
+ * The clipboard as the system has it (S1208 TJ), for a paste no paste event brings: a menu's, or a plain one.
+ * WebKitGTK refuses the page's own read of what another program copied. Null where the page can read it itself.
+ */
+async function systemClipboard(): Promise<{ text: string; html: string; files: boolean } | null> {
+  try {
+    // Loaded here so note-only unit tests can import this module without `window`.
+    return await (await import("../api")).api.readClipboardText();
+  } catch (err) {
+    console.warn("Grove could not read the system clipboard", err);
+    return null;
+  }
+}
+
+/** Copied HTML's words, where a program offers no plain text beside it. None for a copied image. */
+const htmlText = (html: string) => (html && !onlyImage(html) ? htmlToText(html) : "");
 
 /**
  * The native paste command first, then the async clipboard. The paste event is
@@ -142,38 +189,44 @@ function snapshotFromTransfer(data: DataTransfer | null): ClipboardSnapshot {
   // Text wins, including a file that arrives with it. That stays a text paste.
   if (text || html) return { text, files: [], bare: false };
   const files = clipboardFiles(data);
-  const images = files.filter(isClipboardImage);
-  if (images.length) return { text: "", files: images, bare: false };
-  if (files.length) return { text: "", files: [], bare: false };
+  if (files.length) return { text: "", files, bare: false };
+  if ([...data.types].includes(URI_LIST)) return { text: "", files: [], bare: false, copied: copiedFiles() };
   return { text: "", files: [], bare: true };
 }
 
-/** Clipboard images from the browser's async clipboard API, or `[]` when unavailable. */
-async function readAsyncClipboardImages(): Promise<File[]> {
+/** The images the browser's async clipboard API offers, not read yet, or `[]` when it is unavailable. */
+async function clipboardImages(): Promise<{ item: ClipboardItem; type: string }[]> {
   if (!navigator.clipboard?.read) return [];
   try {
-    const items = await navigator.clipboard.read();
-    const files: File[] = [];
-    for (const item of items) {
+    return (await navigator.clipboard.read()).flatMap((item) => {
       // Text alongside an image stays a text paste (the file-bearing clipboard case).
-      if (item.types.includes("text/plain") || item.types.includes("text/html")) continue;
+      if (item.types.includes("text/plain") || item.types.includes("text/html")) return [];
       const type = item.types.find((t) => t.startsWith("image/"));
-      if (!type) continue;
-      files.push(new File([await item.getType(type)], "image.png", { type }));
-    }
-    return files;
+      return type ? [{ item, type }] : [];
+    });
   } catch {
     // The page may not be allowed to read the clipboard. The native command is next.
     return [];
   }
 }
 
+const readImages = (images: { item: ClipboardItem; type: string }[]): Promise<File[]> =>
+  Promise.all(images.map(async ({ item, type }) => new File([await item.getType(type)], "image.png", { type }))).catch(() => []);
+
+const readAsyncClipboardImages = async (): Promise<File[]> => readImages(await clipboardImages());
+
 async function readAsyncClipboard(): Promise<ClipboardSnapshot> {
   let text = "";
   try {
     text = await navigator.clipboard.readText();
   } catch (err) {
-    console.warn("Grove could not read the clipboard", err);
+    const system = await systemClipboard();
+    if (system?.files) {
+      tellFilesKey();
+      return { text: "", files: [], bare: false };
+    }
+    if (!system) console.warn("Grove could not read the clipboard", err);
+    else text = system.text || htmlText(system.html);
   }
   if (text) return { text, files: [], bare: false };
   const files = await readAsyncClipboardImages();
@@ -209,10 +262,11 @@ export async function copyImage(img: HTMLImageElement) {
   if (png) await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
 }
 
-/** Whether `view` still has the text and the selection it has now: a clipboard that answers late must not replace what was selected since (S1208 TH review r2). */
+/** Whether `view` still has the note, the text and the selection it has now: a clipboard that answers late must not replace what was selected since (S1208 TH review r2). */
 function untouched(view: EditorView): () => boolean {
-  const { doc, selection } = view.state;
-  return () => view.state.doc.eq(doc) && view.state.selection.eq(selection);
+  const note = () => view.state.facet(editorHost)?.embeds?.pathOf(view);
+  const { doc, selection } = view.state, path = note();
+  return () => note() === path && view.state.doc.eq(doc) && view.state.selection.eq(selection);
 }
 
 export async function copySelection(view: EditorView, cut: boolean) {
@@ -236,12 +290,8 @@ function savePaste(view: EditorView, files: Incoming | Promise<Incoming>, keepNa
 
 /** Files copied in a file manager: WebKitGTK's paste event only says that there is a list of them. */
 async function pasteCopiedFiles(view: EditorView): Promise<void> {
-  // Loaded here for the same reason as `api` below.
-  const files = import("./outsideFiles").then((m) => m.copiedFiles()).catch((err) => {
-    console.warn("Grove could not read the copied files", err);
-    return [];
-  });
-  await savePaste(view, files, true);
+  // `copiedFiles` names this paste's action. A table cell saves them through its own handler.
+  await savePaste(view, copiedFiles(), true);
 }
 
 /** WebKitGTK's empty paste: no file and no text, so ask `read_clipboard_image`. */
@@ -273,8 +323,15 @@ async function pasteAsync(view: EditorView, plain: boolean): Promise<File[]> {
   const same = untouched(view);
   try {
     if (!plain) {
-      const files = await readAsyncClipboardImages();
-      if (files.length && (view.state.facet(attachmentPaste) || view.state.facet(editorHost)?.saveAttachments)) return files;
+      const listed = await clipboardImages();
+      if (listed.length && (view.state.facet(attachmentPaste) || view.state.facet(editorHost)?.saveAttachments)) {
+        const bytes = readImages(listed);
+        // A table cell was given this promise already, and holds its column. Anywhere else, hold the place
+        // before the image itself is read, and not once the selection has moved.
+        if (view.state.facet(attachmentPaste)) return bytes;
+        if (same()) await savePaste(view, bytes);
+        return [];
+      }
     }
     if (!plain && navigator.clipboard.read) {
       const items = await navigator.clipboard.read().catch(() => []);
@@ -289,12 +346,23 @@ async function pasteAsync(view: EditorView, plain: boolean): Promise<File[]> {
     try {
       text = await navigator.clipboard.readText();
     } catch (err) {
-      console.warn("Grove could not read the clipboard", err);
+      const system = await systemClipboard();
+      if (!same() || view.state.readOnly) return [];
+      if (!plain && system?.files) {
+        tellFilesKey();
+        return [];
+      }
+      if (!plain && system && !onlyImage(system.html) && insertRich(view, system.html, system.text)) return [];
+      text = system ? system.text || htmlText(system.html) : "";
+      if (!system) console.warn("Grove could not read the clipboard", err);
     }
     if (!same() && !view.state.facet(attachmentPaste)) return [];
     if (!plain && !text) {
-      const file = await readClipboardImageFile();
-      return file ? [file] : [];
+      const pending = readClipboardImageFile().then((file) => (file ? [file] : []));
+      // Same split as the page's images: the cell saves what this promise returns; the note holds the place now.
+      if (view.state.facet(attachmentPaste)) return pending;
+      await savePaste(view, pending);
+      return [];
     }
     if (text && same() && (plain || !insertUrl(view, text))) insertText(view, text);
   } catch (err) {
@@ -395,12 +463,7 @@ export const clipboard = [
       return true;
     },
     drop(event, view) {
-      const files = event.dataTransfer ? [...event.dataTransfer.files] : [];
-      if (!files.length) return false;
-      if (view.state.readOnly) return true;
-      const at = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
-      void view.state.facet(editorHost)?.saveAttachments?.(view, files, at, true);
-      return true;
+      return !!event.dataTransfer && dropInNote(view, event.dataTransfer, event.clientX, event.clientY);
     },
   }),
 ];

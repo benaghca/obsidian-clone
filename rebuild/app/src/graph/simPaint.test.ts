@@ -75,6 +75,11 @@ async function until(pred: () => boolean, message: string) {
   }
 }
 
+/** A zero-delay paint timer. Several turns let one already queued land; a wall-clock pause can expire first. */
+async function settlePaintTimers() {
+  for (let turn = 0; turn < 8; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 test("camera frames already queued draw once, as the latest frame", async () => {
   const presented: Array<{ gen: number; x: number; y: number }> = [];
   const painter = createGraphPainter(undefined, (gen, x, y) => presented.push({ gen, x: x[0], y: y[0] }));
@@ -104,7 +109,7 @@ test("camera frames already queued draw once, as the latest frame", async () => 
     { gen: 1, x: 4, y: 7 },
     { gen: 4, x: 4, y: 7 },
   ]);
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await settlePaintTimers();
   expect(presented).toHaveLength(2);
 });
 
@@ -180,6 +185,6 @@ test("drag moves already queued paint once at the last point", async () => {
   send({ type: "move", gen: 1, i: 0, x: 40, y: 44 });
   await until(() => presented.length >= 2, "the drag did not paint");
   expect(presented[presented.length - 1]).toEqual({ x: 40, y: 44 });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await settlePaintTimers();
   expect(presented).toHaveLength(2);
 });

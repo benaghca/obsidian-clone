@@ -79,6 +79,78 @@ fn split_packed(packed: &[u8]) -> Option<(&str, &[u8])> {
     Some((mime, &packed[nl + 1..]))
 }
 
+/// What a paste the page makes itself (a menu's Paste, a plain paste) finds on the clipboard.
+/// Empty: nothing of that kind.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct ClipboardText {
+    pub text: String,
+    pub html: String,
+    /// It holds files copied in a file manager. Only a paste key gives those (`outside`).
+    pub files: bool,
+}
+
+/// How long the app that owns the clipboard has to answer.
+#[cfg(target_os = "linux")]
+const OWNER_LASTS: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The clipboard's text, HTML and whether it holds files, through GTK (S1208 TJ): WebKitGTK
+/// refuses the page's own read of what another program copied. All of it is asked for at once, so
+/// it is one program's copy. It gives the page no files, only whether there are any: those take a
+/// paste key (`outside`). Waits for the clipboard's owner, so not on the GTK thread.
+#[cfg(target_os = "linux")]
+pub fn read_text(window: &tauri::WebviewWindow) -> Result<ClipboardText, String> {
+    use crate::outside::files_in;
+    use gtk::{gdk, prelude::WidgetExt};
+    enum Part {
+        Text(String),
+        Html(String),
+        Files(bool),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .with_webview(move |webview| {
+            let clipboard = webview.inner().clipboard(&gdk::SELECTION_CLIPBOARD);
+            let (text, html) = (tx.clone(), tx.clone());
+            clipboard.request_contents(&gdk::Atom::intern("text/uri-list"), move |_, list| {
+                // Zero or less: the clipboard has no such thing.
+                let _ = tx.send(Part::Files(list.length() > 0 && !files_in(&String::from_utf8_lossy(&list.data())).is_empty()));
+            });
+            clipboard.request_contents(&gdk::Atom::intern("text/html"), move |_, data| {
+                let _ = html.send(Part::Html(if data.length() > 0 { decode_html(&data.data()) } else { String::new() }));
+            });
+            clipboard.request_text(move |_, found| {
+                let _ = text.send(Part::Text(found.unwrap_or_default().into()));
+            });
+        })
+        .map_err(|err| err.to_string())?;
+    let until = std::time::Instant::now() + OWNER_LASTS;
+    let mut read = ClipboardText::default();
+    for _ in 0..3 {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left).map_err(|_| "the program that owns the clipboard did not answer")? {
+            Part::Text(text) => read.text = text,
+            Part::Html(html) => read.html = html,
+            Part::Files(files) => read.files = files,
+        }
+    }
+    Ok(read)
+}
+
+/// Copied HTML as text: UTF-8, or the UTF-16 with a byte order mark that Firefox writes under X11.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decode_html(bytes: &[u8]) -> String {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|pair| unit([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let html = match bytes {
+        [0xFF, 0xFE, ..] => utf16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => utf16(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    html.trim_matches(['\0', '\u{feff}']).to_string()
+}
+
 struct Tool {
     prog: &'static str,
     list: &'static [&'static str],
@@ -324,6 +396,15 @@ mod tests {
 
     fn owned(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn copied_html_is_utf_8_or_marked_utf_16() {
+        assert_eq!(decode_html("<b>é</b>\0".as_bytes()), "<b>é</b>");
+        let units = || "\u{feff}<b>é</b>".encode_utf16();
+        assert_eq!(decode_html(&units().flat_map(u16::to_le_bytes).collect::<Vec<_>>()), "<b>é</b>");
+        assert_eq!(decode_html(&units().flat_map(u16::to_be_bytes).collect::<Vec<_>>()), "<b>é</b>");
+        assert_eq!(decode_html(&[0xFF, 0xFE]), "");
     }
 
     #[test]

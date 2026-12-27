@@ -26,6 +26,8 @@ const BULK = 150;
 /** The width the style panel takes at the left, and the height the toolbar takes at the top (drawing.css). */
 const PANEL_ROOM = 228;
 const TOOLBAR_ROOM = 48;
+/** The same where the toolbar takes more rows. */
+const toolbarRoom = (width: number) => (width <= 349 ? 120 : width <= 455 ? 88 : TOOLBAR_ROOM);
 const clampScale = (scale: number) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
 
 export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
@@ -105,7 +107,8 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       const fitted = () => clampScale(Math.min((viewW - left) / width, (viewH - top) / height));
       scale = fitted();
       if (viewW >= PANEL_ROOM * 2.5 && (viewW - width * scale) / 2 < PANEL_ROOM) left = PANEL_ROOM;
-      if (viewH >= TOOLBAR_ROOM * 5 && (viewH - height * scale) / 2 < TOOLBAR_ROOM) top = TOOLBAR_ROOM;
+      const room = toolbarRoom(viewW);
+      if (viewH >= room * 5 && (viewH - height * scale) / 2 < room) top = room;
       scale = fitted();
     }
     // Moved by whole units, so that at 100% the drawing's own whole coordinates still fall on whole pixels.

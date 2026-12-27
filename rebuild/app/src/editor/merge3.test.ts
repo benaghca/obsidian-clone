@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state";
 import { expect, test } from "vitest";
-import { conflictCopyStem, merge3 } from "./merge3";
+import { conflictCopyStem, merge3, mergeLate, mergeTyped } from "./merge3";
 
 /** The local text with the merge applied, and how many hunks conflicted. */
 function run(base: string, local: string, remote: string) {
@@ -58,4 +58,40 @@ test("nothing changed outside, or nothing changed here", () => {
 test("the copy keeps the note's folder and has no colon", () => {
   expect(conflictCopyStem("Notes/Compost.md", new Date(2026, 11, 8, 9, 5))).toBe("Notes/Compost (conflicted copy 2026-12-08 0905)");
   expect(conflictCopyStem("v1.2/README", new Date(2026, 0, 2, 13, 0))).toBe("v1.2/README (conflicted copy 2026-01-02 1300)");
+});
+
+test("a late peer merge keeps one remote-only insertion and both equal insertions", () => {
+  const base = "alpha\ngap\nomega";
+  const localBefore = "alphax\ngap\nomega0";
+  const remote = "alpha\nNEW\ngap\nomega0";
+  const merged = merge3(base, localBefore, remote).changes.apply(Text.of(localBefore.split("\n"))).toString();
+  // Typing on alpha after merge3 has already put NEW in once.
+  const current = merged.replace("alphax", "alphaxx");
+  const changes = mergeLate(base, localBefore, current, remote);
+  expect(changes).not.toBeNull();
+  expect(changes!.apply(Text.of(current.split("\n"))).toString()).toBe("alphaxx\nNEW\ngap\nomega00");
+});
+
+test("a late peer merge still refuses an overlap it cannot separate", () => {
+  // Both turned "a" into "b". One also removed the line break. The lines read alike, and the
+  // character ranges still overlap, so there is no separated merge.
+  const base = "a\nb";
+  const localBefore = "b\nb";
+  const remote = "bb";
+  expect(merge3(base, localBefore, remote)).toMatchObject({ conflicts: 0, overlaps: true });
+  expect(mergeTyped(base, localBefore, remote)).toBeNull();
+  expect(mergeLate(base, localBefore, "b\nb\nx", remote)).toBeNull();
+});
+
+test("typing in one window and then the next keeps both on one line, the first one's first", () => {
+  const typed = (base: string, local: string, remote: string) => {
+    const changes = mergeTyped(base, local, remote);
+    return changes && changes.apply(Text.of(local.split("\n"))).toString();
+  };
+  expect(typed("zero", "zero two", "zero one")).toBe("zero one two");
+  expect(typed("a b", "a b!", "x a b")).toBe("x a b!");
+  // The same change on both sides is made once.
+  expect(typed("see [[Old]]", "see [[New]] too", "see [[New]]")).toBe("see [[New]] too");
+  // One side replaced what the other changed: not for this to say.
+  expect(typed("Meet at 9", "Meet at ten", "Meet at 10")).toBe(null);
 });

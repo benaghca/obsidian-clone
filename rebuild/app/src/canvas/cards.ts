@@ -3,8 +3,9 @@ import { readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/c
 import { writeAttachments } from "../editor/saveAttachments";
 import { createNoteState } from "../editor/editor";
 import { IMAGE_EXT } from "../editor/embeds";
-import type { EditorHost } from "../editor/host";
-import { cellMenuShown, noteMenuShown } from "../editor/wikilinkComplete";
+import type { EditorHost, Incoming } from "../editor/host";
+import { takeDrops } from "../editor/outsideFiles";
+import { cellMenuShown, menuParent, noteMenuShown } from "../editor/wikilinkComplete";
 import { loneWebUrl } from "../links/external";
 import { mediaKind } from "../media";
 import { createNote, fileSettings, renameError } from "../fileOps";
@@ -138,36 +139,17 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
       return null;
     }
   }
-  // One undo for every image in the paste. A drag box keeps its size; otherwise the image fits in 400px.
-  async function placePastedImages(place: CanvasAddPlace, files: File[], mine: number) {
-    const saved = await writeAttachments(ws, canvasPath, files, true);
-    if (gone || mine !== revision || canvasReadOnly.has(el) || !saved.length) return;
+  // One undo for every file of a paste or a drop. A drag box keeps its size; otherwise the image fits in 400px.
+  // The files are saved already, so an edit of the board meanwhile doesn't leave them out.
+  async function placeFiles(place: CanvasAddPlace, files: Incoming | Promise<Incoming>, pasted = true) {
+    const saved = await writeAttachments(ws, canvasPath, files, pasted);
     const nodes: CanvasNode[] = [];
-    for (let i = 0; i < saved.length; i++) {
-      if (gone || mine !== revision || canvasReadOnly.has(el)) return;
-      const file = saved[i];
-      const at: CanvasAddPlace = { ...place, x: place.x + i * (400 + 45) };
-      const boxed = at.width !== undefined && at.height !== undefined;
-      if (boxed || !IMAGE_EXT.test(file)) {
-        nodes.push(makeNode("file", at, at.width ?? 400, at.height ?? 400, { file }));
-        continue;
-      }
-      const size = await imageBox(file);
-      if (gone || mine !== revision || canvasReadOnly.has(el)) return;
-      if (size) {
-        const atStart = !!at.atStart;
-        nodes.push({
-          id: crypto.randomUUID().replaceAll("-", "").slice(0, 16),
-          x: Math.round(at.x - (atStart ? 0 : size.width / 2)),
-          y: Math.round(at.y - (atStart ? 0 : size.height / 2)),
-          width: size.width,
-          height: size.height,
-          type: "file",
-          file,
-        });
-      }
+    for (const file of saved) {
+      const at: CanvasAddPlace = { ...place, x: place.x + nodes.length * (400 + 45) };
+      const size = (IMAGE_EXT.test(file) && await imageBox(file)) || { width: 400, height: mediaKind(file) === "audio" ? 80 : 400 };
+      nodes.push(makeNode("file", at, size.width, size.height, { file }));
     }
-    if (!nodes.length || gone || mine !== revision || canvasReadOnly.has(el)) return;
+    if (!nodes.length || gone || canvasReadOnly.has(el)) return;
     add(nodes.length === 1 ? nodes[0] : nodes);
   }
   /** Paste what the clipboard holds: copied cards, images, an address or text. */
@@ -177,7 +159,8 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     el.focus({ preventScroll: true });
     const snap = await read();
     if (gone || mine !== revision || canvasReadOnly.has(el)) return;
-    if (snap.files.length) { await placePastedImages(place, snap.files, mine); return; }
+    if (snap.copied) { await placeFiles(place, snap.copied, false); return; }
+    if (snap.files.length) { await placeFiles(place, snap.files); return; }
     const copied = clipFor(snap.text);
     if (copied) { const { nodes, edges } = placeClip(copied, place, board()); add(nodes, edges); return; }
     const url = loneWebUrl(snap.text);
@@ -187,7 +170,7 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     if (!snap.bare) return;
     const file = await readClipboardImageFile();
     if (!file || gone || mine !== revision || canvasReadOnly.has(el)) return;
-    await placePastedImages(place, [file], mine);
+    await placeFiles(place, [file]);
   }
   // One list for the board menu and for Ctrl+drag: card, note, media, web page, group.
   function addItems(place: CanvasAddPlace): MenuItems {
@@ -246,6 +229,20 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
     if (done && !cancelled && inside) queueMicrotask(() => dropFiles(files, point(x, y)));
   };
   window.addEventListener("grove:explorer-drag", explorerDrag);
+  // Files dragged from a file manager become cards where they are dropped, web links web page cards, and text text cards (S1208 TJ).
+  const dropped = (nodes: CanvasNode[]) => { add(nodes); el.focus({ preventScroll: true }); };
+  const stopDrops = takeDrops(el, {
+    ready: () => !gone && !canvasReadOnly.has(el),
+    files: (files, x, y) => void placeFiles({ ...point(x, y), atStart: true }, files, false),
+    links(links, x, y) {
+      const at = point(x, y);
+      dropped(links.map((url, i) => makeNode("link", { x: at.x + i * (400 + 45), y: at.y, atStart: true }, 400, 120, { url })));
+    },
+    text(text, x, y) {
+      const url = loneWebUrl(text), at = { ...point(x, y), atStart: true };
+      dropped([url ? makeNode("link", at, 400, 120, { url }) : makeNode("text", at, 250, 60, { text })]);
+    },
+  });
   function connect(edge: CanvasEdge, at: { x: number; y: number }, finished: () => void) {
     stopMenu?.();
     const p = point(at.x, at.y), mine = revision;
@@ -292,7 +289,7 @@ export function canvasCards(el: HTMLElement, world: HTMLElement, ws: Workspace, 
   el.addEventListener("dblclick", controlDouble, true);
   const menuClick = (e: MouseEvent) => { if (e.detail === 1 && (e.target as Element).closest(".canvas-add-menu, .canvas-context-menu, .canvas-group-menu, .canvas-create-menu")) controlClick = true; };
   document.addEventListener("click", menuClick, true);
-  return { noteOf, connect, reset, addItems, boardMenu, createMenu, paste: () => void pasteAt(point(), () => readKeyPaste(el)), dispose() { gone = true; reset(); cancelDrag?.(); toolbar.remove(); document.removeEventListener("click", menuClick, true); window.removeEventListener("grove:explorer-drag", explorerDrag); el.removeEventListener("click", click, true); el.removeEventListener("dblclick", doubleClick); el.removeEventListener("dblclick", controlDouble, true); } };
+  return { noteOf, connect, reset, addItems, boardMenu, createMenu, paste: () => void pasteAt(point(), () => readKeyPaste(el)), dispose() { gone = true; reset(); cancelDrag?.(); toolbar.remove(); document.removeEventListener("click", menuClick, true); window.removeEventListener("grove:explorer-drag", explorerDrag); stopDrops(); el.removeEventListener("click", click, true); el.removeEventListener("dblclick", doubleClick); el.removeEventListener("dblclick", controlDouble, true); } };
 }
 
 function escapeGoesToMenu(target: EventTarget | null): boolean {
@@ -319,7 +316,7 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   content.replaceChildren(); content.classList.remove("is-reading-mode"); card.classList.add("is-editing");
   const view = new EditorView({ parent: content, state: createNoteState({ doc: text, host, extensions: [
     EditorView.updateListener.of(update => { if (update.docChanged) changed(update.state.doc.toString()); }),
-    tooltips({ parent: menus }),
+    tooltips({ parent: menus }), menuParent.of(menus),
   ] }) });
   // A pan, a zoom or a drag moves the card with a style write on it or on the board: the menu, drawn outside, follows.
   const moved = new MutationObserver(() => repositionTooltips(view));

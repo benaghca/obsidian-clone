@@ -70,11 +70,44 @@ export function walkBookmarks(items: readonly unknown[], visit: (item: Item, ref
   }
 }
 
-/** The entry `ref` names, or null when it is gone or can't be told from another. */
-function find(items: readonly unknown[], ref: BookmarkRef | null): Item | null {
+/**
+ * What makes two entries the same bookmark for an insert. A group is when it was made. Anything else is the
+ * path, heading, search or address it names, whatever it is titled and whenever the file was created. A
+ * placement does not use this: it keeps every field but the title, creation time included.
+ */
+const same = (a: Item, b: Item) =>
+  a.type === b.type && (a.type === "group" ? a.ctime != null && a.ctime === b.ctime : (["path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? "")));
+
+/** Fields of a ref's signature, as `signature` writes them. */
+function itemFromSignature(sig: string): Item | null {
+  try {
+    const fields = JSON.parse(sig) as unknown;
+    if (!Array.isArray(fields)) return null;
+    const item: Item = {};
+    for (const field of fields) if (Array.isArray(field) && typeof field[0] === "string") item[field[0]] = field[1];
+    return item;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The entry `ref` names, or null when it is gone or can't be told from another.
+ * `loose` is for a placement: the entry being moved, the group it goes into, and the entry it goes before.
+ * A title rewrites the signature. When the entry was the only one of its kind, it is found by every field
+ * but that title, creation time included, so a file added again is not this one. Two that still match are
+ * left alone. A title keeps the strict signature, so a stale title does not replace a later one.
+ */
+function find(items: readonly unknown[], ref: BookmarkRef | null, loose = false): Item | null {
+  if (!ref) return null;
   let found: Item | null = null;
-  if (ref) walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.whole === ref.whole && own.nth === ref.nth) found = item; });
-  return found;
+  walkBookmarks(items, (item, own) => { if (own.sig === ref.sig && own.whole === ref.whole && own.nth === ref.nth) found = item; });
+  if (found || !loose || ref.whole !== "") return found;
+  const identity = itemFromSignature(ref.sig);
+  if (!identity) return null;
+  const matches: Item[] = [];
+  walkBookmarks(items, (item) => { if (kindOf(item) === kindOf(identity)) matches.push(item); });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** How many entries a group holds, in groups inside it too. A list Grove can't read counts as one. */
@@ -83,12 +116,9 @@ export function countBookmarks(item: Item): number {
   return inner ? inner.reduce<number>((n, it) => n + 1 + (isItem(it) ? countBookmarks(it) : 0), 0) : item.items == null ? 0 : 1;
 }
 
-/** What makes two entries the same bookmark, whatever they are titled. For a group that is when it was made: it may have been named, filled and moved since. */
-const same = (a: Item, b: Item) =>
-  a.type === b.type && (a.type === "group" ? a.ctime != null && a.ctime === b.ctime : (["path", "subpath", "query", "url"] as const).every((k) => (a[k] ?? "") === (b[k] ?? "")));
-
 export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
-  const item = op.op === "insert" ? null : find(items, op.item);
+  const placing = op.op === "place";
+  const item = op.op === "insert" ? null : find(items, op.item, placing);
   if (op.op !== "insert" && !item) return items;
   const replace = (list: unknown[], fn: (item: Item) => Item | null): unknown[] =>
     list.flatMap((raw) => {
@@ -109,7 +139,7 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
       return title ? { ...rest, title } : rest;
     });
   }
-  const group = find(items, op.into);
+  const group = find(items, op.into, placing);
   const into = group && roomIn(group) ? group : null;
   // The group went meanwhile, or nothing can go in it: a new entry still goes in, at the end; one being moved stays where it is.
   if (op.into && !into && op.op === "place") return items;
@@ -122,7 +152,7 @@ export function applyTreeOp(items: unknown[], op: BookmarkTreeOp): unknown[] {
     moved = { ...op.item };
   } else {
     moved = item!;
-    before = find(items, op.before);
+    before = find(items, op.before, placing);
     if (before === item) return items;
     // What it should go before is not there (any more): in another group it goes to the end, but one that is in this group already has its place.
     const list = into ? roomIn(into)! : items;

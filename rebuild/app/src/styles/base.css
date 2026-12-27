@@ -129,13 +129,16 @@ body {
   pointer-events: none;
 }
 
-/* A note's own window (Open in new window): just its tabs. */
+/* A note's own window (Open in new window): just its tabs. A sidebar shows once a command opens it (Search), with
+   a button to close it again. */
 .is-popout > .workspace-ribbon,
-.is-popout > .mod-left-split,
-.is-popout > .mod-right-split,
 .is-popout > .status-bar,
-.is-popout .sidebar-toggle-button {
+.is-popout .workspace-sidedock-vault-profile,
+.is-popout.is-right-sidebar-collapsed .sidebar-toggle-button {
   display: none;
+}
+.mod-left-split .popout-sidebar-close {
+  margin-left: auto;
 }
 
 /* Export to PDF: only the exported pane's note, its whole length. */

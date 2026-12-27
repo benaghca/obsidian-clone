@@ -17,6 +17,7 @@ fn main() {
             "read_note",
             "read_file_bytes",
             "read_clipboard_image",
+            "read_clipboard_text",
             "write_clipboard_image",
             "clipboard_files",
             "read_outside_file",

@@ -143,7 +143,7 @@ pub fn run() {
         })
         .invoke_handler(wrap_handler(tauri::generate_handler![
             open_vault, create_vault, last_vault, list_files, read_note, read_file_bytes,
-            read_clipboard_image, write_clipboard_image, clipboard_files, read_outside_file, set_property, write_note, write_file_bytes,
+            read_clipboard_image, read_clipboard_text, write_clipboard_image, clipboard_files, read_outside_file, set_property, write_note, write_file_bytes,
             create_note, create_folder, rename_path, delete_path, search, search_notes,
             search_lines, search_match, search_embedded, link_index, link_changes, backlinks, link_sources, frontmatter,
             properties, tags, read_config, write_config, read_foreign_config,
@@ -725,10 +725,26 @@ fn write_file_bytes<R: tauri::Runtime>(ticket: WriteTicket, window: tauri::Windo
 
 /// The files copied in a file manager that a paste into this window means, which the page may then
 /// read with `read_outside_file`. Empty when the clipboard holds none, and when the user pressed no
-/// paste key here just now (`outside`). Off the GTK thread: it waits on the app that owns the clipboard.
+/// paste key here just now (`outside`). `at`: the native action ID sent to that webview. Off the
+/// GTK thread: it waits on the app that owns the clipboard.
 #[tauri::command(async)]
-fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>) -> outside::Handed {
-    outside.paste(window.label())
+fn clipboard_files<R: tauri::Runtime>(window: tauri::Window<R>, outside: State<'_, outside::OutsideFiles>, at: u64) -> outside::Handed {
+    outside.paste(window.label(), at)
+}
+
+/// The clipboard's text for a paste WebKitGTK does not let the page make: a menu's Paste, "Paste as
+/// plain text" and Ctrl+Shift+V of what another program copied (S1208 TJ). Only just after the user
+/// pressed a key or a mouse button in the window, once for each; `null` otherwise, and where the
+/// webview reads the clipboard itself. Off the GTK thread: it waits on the app that owns the clipboard.
+#[tauri::command(async)]
+fn read_clipboard_text(window: tauri::WebviewWindow, outside: State<'_, outside::OutsideFiles>) -> Result<Option<clipboard::ClipboardText>, String> {
+    if !outside.take_act(window.label()) {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    return clipboard::read_text(&window).map(Some);
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
 }
 
 /// The bytes of a file just pasted (`clipboard_files`) or dropped (`outside-drop`) on this window,
@@ -745,10 +761,11 @@ async fn pick_folder<R: tauri::Runtime>(window: tauri::WebviewWindow<R>, title: 
     folder_dialog::pick(window, title, start).await
 }
 
-/// "Open in new window": the note (a percent-encoded vault path) in a window of its own.
+/// "Open in new window": the note (a percent-encoded vault path) in a window of its own, with the
+/// page's name for that window.
 #[tauri::command]
-async fn open_note_window(app: AppHandle, note: String) -> Result<(), String> {
-    lockdown::create_note_window(&app, &note)
+async fn open_note_window(app: AppHandle, note: String, id: String) -> Result<(), String> {
+    lockdown::create_note_window(&app, &note, &id)
 }
 
 /// Export to PDF: the print dialog on "Print to File", offering `<name>.pdf` (`pdf_export`).
@@ -1424,7 +1441,7 @@ mod tests {
         for name in [
             "open_vault", "create_vault", "write_note", "set_property", "write_file_bytes",
             "create_note", "create_folder", "rename_path", "delete_path", "write_config",
-            "read_clipboard_image", "write_clipboard_image", "clipboard_files", "read_outside_file",
+            "read_clipboard_image", "read_clipboard_text", "write_clipboard_image", "clipboard_files", "read_outside_file",
         ] {
             let plain = format!("\nfn {name}(");
             let generic = format!("\nfn {name}<");

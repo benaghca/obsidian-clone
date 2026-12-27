@@ -24,6 +24,28 @@ function preText(node: Node): string {
   return text;
 }
 
+const lines = /^(P|DIV|H[1-6]|BLOCKQUOTE|PRE|UL|OL|LI|TABLE|TR|HR|SECTION|ARTICLE|DT|DD)$/;
+/** The words of copied HTML and nothing of its formatting, a line for each block (S1208 TJ review r1). */
+export function htmlToText(html: string): string {
+  let out = "";
+  const newLine = () => { if (out && !out.endsWith("\n")) out += "\n"; };
+  const walk = (node: Node, pre: boolean) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = node.textContent ?? "";
+      out += pre ? text : text.replace(/\s+/g, " ").replace(/^ /, !out || /\s$/.test(out) ? "" : " ");
+    }
+    if (!(node instanceof Element) || skip.test(node.tagName)) return;
+    if (node.tagName === "BR") { out += "\n"; return; }
+    if (/^T[DH]$/.test(node.tagName) && node.previousElementSibling) out += "\t";
+    const line = lines.test(node.tagName);
+    if (line) newLine();
+    for (const child of node.childNodes) walk(child, pre || node.tagName === "PRE");
+    if (line) newLine();
+  };
+  walk(new DOMParser().parseFromString(html, "text/html").body, false);
+  return out.replace(/ +\n/g, "\n").trim();
+}
+
 /** null means the clipboard has no Markdown formatting: keep text/plain exactly. */
 export function htmlToMarkdown(html: string): string | null {
   const doc = new DOMParser().parseFromString(html, "text/html");

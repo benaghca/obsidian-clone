@@ -60,8 +60,10 @@ export function setMockFolderPick(answer: (() => string | null | Promise<string 
   mockFolderPicks.length = 0;
 }
 
-/** Arm the body `read_clipboard_image` returns, or null. Resets the read count. */
-export function setMockClipboardImage(packed: Uint8Array | null): void {
+let mockClipboardDelay = 0;
+/** Arm the body `read_clipboard_image` returns, or null, after `delay` ms. Resets the read count. */
+export function setMockClipboardImage(packed: Uint8Array | null, delay = 0): void {
+  mockClipboardDelay = delay;
   mockClipboardPacked = packed ? new Uint8Array(packed) : null;
   mockClipboardReads = 0;
 }
@@ -84,6 +86,16 @@ export function mockHand(paths: string[]): Handed {
 export function setMockOutside(files: Record<string, string | { error: string }>, copied: string[] = Object.keys(files), delay = 0): void {
   mockOutside = { files, copied, delay };
 }
+
+/** Arm `read_clipboard_text`: what another program copied (null: the page reads the clipboard itself), after `delay` ms (S1208 TJ). */
+export function setMockSystemClipboard(copied: { text?: string; html?: string; files?: boolean } | null, delay = 0) {
+  mockSystemClipboard = copied && { text: "", html: "", files: false, ...copied };
+  mockSystemDelay = delay;
+}
+let mockSystemClipboard: { text: string; html: string; files: boolean } | null = null;
+let mockSystemDelay = 0;
+/** The opaque native action ID supplied by each paste of copied files. */
+export const mockPastesAt: number[] = [];
 
 /** How many times the open mock has answered `read_clipboard_image` since it was armed. */
 export function mockClipboardImageReads(): number {
@@ -153,6 +165,34 @@ async function imageBytes(content: string): Promise<ArrayBuffer> {
 }
 
 export function createMockBackend(): { invoke: Invoke; listen: Listen } {
+  const mine = globalThis as unknown as MockWindow;
+  // A window opened from another (`window.open`, for a browser test) has the same vault, as the app's windows do.
+  let vault: MockVault | undefined;
+  try { vault = (mine.opener as MockWindow | null)?.__mockVault; } catch { /* another origin's window */ }
+  mine.__mockVault = vault ??= { invoke: createVault().invoke, heard: [] };
+  const shared = vault;
+  return {
+    invoke: async <T>(cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === "write_note" && mine.__mockWriteDelay) await new Promise((resolve) => setTimeout(resolve, mine.__mockWriteDelay));
+      const out = await shared.invoke<T>(cmd, args);
+      // As the backend: the window that saved isn't told.
+      if (cmd === "write_note") for (const { owner, handler } of shared.heard) if (owner !== mine) handler({ kind: "modify", paths: [args.path] });
+      return out;
+    },
+    // Nothing changes behind the front end's back but another window's saves.
+    listen: async (event, handler) => {
+      const entry = { owner: mine, handler };
+      if (event === "vault-changed") shared.heard.push(entry);
+      return () => { shared.heard = shared.heard.filter((other) => other !== entry); };
+    },
+  };
+}
+
+interface MockVault { invoke: Invoke; heard: { owner: Window; handler: (payload: unknown) => void }[] }
+/** `__mockWriteDelay`: how long a save of this window takes to reach the disk, in ms. */
+type MockWindow = Window & { __mockVault?: MockVault; __mockWriteDelay?: number };
+
+function createVault(): { invoke: Invoke } {
   const files = new Map<string, { content: string; mtime: number; ctime: number; ino: number }>();
   /** Bumped on every change to `files`, so the link index is walked once per state of the vault. */
   let revision = 0;
@@ -624,7 +664,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       else mockPdfBlobs.set(href, count - 1);
       return null;
     },
-    clipboard_files: () => new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => mockHand(mockOutside.copied)),
+    read_clipboard_text: () => { const copied = mockSystemClipboard; return new Promise((resolve) => setTimeout(() => resolve(copied), mockSystemDelay)); },
+    clipboard_files: ({ at }) => mockPastesAt.push(Number(at)) && new Promise((resolve) => setTimeout(resolve, mockOutside.delay)).then(() => mockHand(mockOutside.copied)),
     read_outside_file: async ({ grant, path }) => {
       const left = mockGrants.get(Number(grant)) ?? [];
       const at = left.indexOf(String(path));
@@ -637,8 +678,8 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
     },
     read_clipboard_image: () => {
       mockClipboardReads += 1;
-      if (!mockClipboardPacked) return null;
-      return new Uint8Array(mockClipboardPacked).buffer;
+      const image = mockClipboardPacked && new Uint8Array(mockClipboardPacked).buffer;
+      return mockClipboardDelay ? new Promise((resolve) => setTimeout(() => resolve(image), mockClipboardDelay)) : image;
     },
     read_file_bytes: ({ path }) => {
       const p = String(path ?? "");
@@ -930,7 +971,5 @@ export function createMockBackend(): { invoke: Invoke; listen: Listen } {
       if (!fn) throw new Error(`Mock backend: unknown command ${cmd}`);
       return fn(args) as T;
     },
-    // The mock never changes behind the front end's back, so no events fire.
-    listen: async () => () => {},
   };
 }

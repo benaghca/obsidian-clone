@@ -1,5 +1,5 @@
 // File, heading and block completions share CodeMirror's fuzzy matcher.
-import { autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult } from "@codemirror/autocomplete";
+import { autocompletion, currentCompletions, selectedCompletionIndex, setSelectedCompletion, type Completion, type CompletionContext, type CompletionResult, type CompletionSource } from "@codemirror/autocomplete";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { isolateHistory } from "@codemirror/commands";
 import { ChangeSet, type ChangeSpec, type EditorState, type Extension, Facet, type Text } from "@codemirror/state";
@@ -424,10 +424,19 @@ const linkSuggestLayout = ViewPlugin.fromClass(class {
   }
 });
 
+/** Typing in a drawn table's cell is an edit of the note too, but the cell has a menu of its own: the note opens none
+ *  (S1208 TJ: a canvas card showed both). */
+const besideCells = (source: CompletionSource): CompletionSource => (ctx) => {
+  const { view } = ctx, typing = view?.root.activeElement;
+  return typing?.closest(".cm-table-cell") && view!.dom.contains(typing) ? null : source(ctx);
+};
+/** Where the `[[` menus of a note's editor and of its table cells are drawn, when not in the editor (a canvas card clips it). */
+export const menuParent = Facet.define<HTMLElement, HTMLElement | null>({ combine: (values) => values[0] ?? null });
+
 /** The `[[` menu; `cell` is the one of a table cell's nested editor, which has its own tooltip class. */
 const linkCompletion = (cell: boolean) => [
   autocompletion({
-    override: [wikilinkSource, aliasSource, latexSource], icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
+    override: cell ? [wikilinkSource, aliasSource, latexSource] : [wikilinkSource, aliasSource, latexSource].map(besideCells), icons: false, activateOnTypingDelay: 0, selectOnOpen: false, maxRenderedOptions: 50,
     // A cell takes the menu's keys itself (tables.ts), so a quick Enter, Tab or arrow must act, not wait out the default
     // 75 ms, and the menu's own keymap is off: for a menu the cell does not own, a key must keep its meaning in the cell.
     ...(cell ? { interactionDelay: 0, defaultKeymap: false } : {}),
@@ -543,5 +552,5 @@ export function cellLinkSuggest(note: EditorView): Extension {
     linkDocument: host.linkDocument && ((target) => host.linkDocument!(target, note)),
     insertBlockId: host.insertBlockId && ((target, change) => host.insertBlockId!(target, change, note)),
   };
-  return [editorHost.of(linkHost), inCell.of(true), linkCompletion(true), tooltips({ parent: note.dom })];
+  return [editorHost.of(linkHost), inCell.of(true), linkCompletion(true), tooltips({ parent: note.state.facet(menuParent) ?? note.dom })];
 }

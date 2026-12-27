@@ -76,7 +76,8 @@
   position: absolute;
   z-index: 4;
   top: 8px;
-  left: 50%;
+  /* In the middle, but clear of the zoom buttons (it is 395px wide in one row). */
+  left: min(50%, 100% - 250px);
   transform: translateX(-50%);
   display: flex;
   gap: 8px;
@@ -91,6 +92,17 @@
 .drawing-tools .clickable-icon:last-child { border-radius: 0 4px 4px 0; }
 .drawing-tools .clickable-icon.is-active { background: var(--interactive-accent); color: var(--text-on-accent); }
 .drawing-tools .clickable-icon.is-disabled { opacity: .4; }
+
+/* A pane with no room for it in one row beside the zoom buttons: as many rows as it takes, and the style panel below. */
+.drawing-view { container-type: inline-size; }
+@container (max-width: 455px) {
+  .drawing-toolbar { left: 8px; right: 48px; transform: none; flex-wrap: wrap; justify-content: center; pointer-events: none; }
+  .drawing-tools { pointer-events: auto; flex-wrap: wrap; }
+  .drawing-view .drawing-style { top: 92px; max-height: calc(100% - 104px); }
+}
+@container (max-width: 349px) {
+  .drawing-view .drawing-style { top: 124px; max-height: calc(100% - 136px); }
+}
 
 .drawing-style {
   position: absolute;

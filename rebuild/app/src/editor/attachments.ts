@@ -59,6 +59,12 @@ export function safeName(name: string): string | null {
 /** A clipboard screenshot, as opposed to a file the user actually named. */
 export const genericClipboardName = (name: string) => !name.trim() || GENERIC.test(name.trim());
 
+/** An image's mime by its name, for a file read from disk, which has none. */
+export const imageType = (name: string) => {
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase().replace("jpeg", "jpg");
+  return Object.keys(IMAGE_MIME).find((mime) => IMAGE_MIME[mime] === ext) ?? "";
+};
+
 /** A pasted image file, by its mime or its name. Other files stay a file paste. */
 export const isClipboardImage = (file: { name: string; type: string }) =>
   file.type.startsWith("image/") || IMAGE_FILE.test(file.name);
