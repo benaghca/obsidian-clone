@@ -785,7 +785,7 @@ A sibling on a path the chain recorded is not the dropped bookmark coming back. 
 Where a bookmark is compared:
 
 - `matchIdentitiesOneToOne`, `strictTitleWeight`, `maximumWeightAssignment`, `createdClassKey`. One entry for one identity, on that identity's creation time and that identity's own titles. The unique retitle is the one identity and one entry still open in the class. New (r35).
-- `arrivedIdentities`, `identitiesAccountedAtDestination`, `waitingOnOriginalPath`. Arrival, containment and retirement use that match. A settled identity is not arrived. New (r35).
+- Arrival, containment and retirement use that match, and a settled identity is not arrived. r35 judged one move at a time (`arrivedIdentities`, `identitiesAccountedAtDestination`). r36 judges every pending move in the pass together (`arrivedAcrossMoves`, `moveAccountedInPass`). `waitingOnOriginalPath` is unchanged.
 - `replayBookmarkOps`. Replay uses the same match against the path the rename left. Only the claimed entry changes path. New (r35).
 - `expandStrangerTitles`, `strangerTitles`. A pending title of a known stranger covers both names. New (r35).
 - `strangersIn`. A pending title of a carried bookmark is that bookmark, not a stranger. Fixed (r35).
@@ -806,3 +806,46 @@ The named regressions, each checked on disk and on screen except the learned-tit
 - An external retitle keeps the title Grove set on the stale name.
 - A stranger record does not hide a title the chain has learned.
 - A sibling on the chain path is not the dropped bookmark coming back.
+
+## Reconciliation r36
+
+The r35 review confirmed both r34 findings, confirmed that replay, arrival, containment and retirement share `matchIdentitiesOneToOne`, and agreed with the four r35 model corrections (seeds 228, 289, 335, 660). It found two more.
+
+One survivor could retire two independent renames that converge on the same destination. Alpha at X and Charlie at Y, creation times equal or both missing. Rename X to Z and Y to Z, flush. Adopt a snapshot with only Beta at Z: Charlie was retitled outside Grove and Alpha was omitted. Each move built its own assignment, both accepted Beta as their unique retitle, and both retired. The stale list then left Alpha's rename behind. Containment and retirement now build one assignment for every identity of every pending move in the pass (`arrivedAcrossMoves`, `moveAccountedInPass`). An entry is used once across those moves. `effectsContained` asks that matching on both of its walks, and `movesConsumedByCoveredRemoval` uses the same arrival. Replay stays per move, at the path that move left. Adopting Beta leaves both renames open. Adopting Alpha and Charlie back on their own paths moves both to Z. The disk stays the adopted list.
+
+A remembered title link could hand a title to another creation time. Alpha created at 1 and Alpha created at 2 share X. An unrelated Beta created at 2 sits at Y. Rename X to Z and flush. Adopt Alpha(1) retitled Beta at X, Alpha(2) still at X, and the unrelated Beta still at Y. The first Alpha moves to Z under Beta. Adopt Beta(1) and the unrelated Beta(2) both at X, with Alpha(2) omitted. The Alpha to Beta pair used to be remembered with no creation time and no recorded title, so both Alphas took it and the unrelated Beta moved to Z. Every `TitleLink` now carries the originating identity: creation time, type, subpath, and the title the move recorded (`titleLinkOf`, `titleLinkMatches`). `replayTitleChain`, `arrivalTitleChain` and `chainTitleEdges` use a link only for that identity. The first adopt still moves Beta(origin) by the unique retitle. The second leaves the unrelated Beta at X. The same holds when the first Alpha has no creation time and the other two were created at 2.
+
+The oracle also found two store bugs past seed 440. Each is pinned, and the scan through seed 2000 agrees with the store.
+
+`retireSupersededMoveIdentities` used to shorten an earlier move before the next move recomputed its chain key. The next key then missed the floor the landed step had raised, and that move replayed over the landing (seed 1839). The pass now decides every drop against the memory it just recorded, then applies the drops.
+
+`recordedChainRoot` follows recorded moves of the same creation time and the same title back to the earliest one, and only when `bookmarkChain` already includes that move. The list walk stops when another file of that creation time was already on the path, so a later landing looked like a new chain and its floor missed the rename that still remembered the bookmark (seed 1433). A different bookmark that only arrives on a path the chain already reaches stays out: sharing the destination used to put its pending rename on the finished return's key, the return no longer floored the original rename, and that rename replayed. A different title does not bridge. A retitle still joins through the list walk and `chainTitle`.
+
+The seeded oracle can now rename a second path onto the same destination, copy a title onto a bookmark whose creation time differs, and give an unrelated bookmark the title of another identity's retitle. The default run is seeds 1 through 440. The failures past that are pinned beside it.
+
+The rest of the disagreement was the model. The store already behaved this way.
+
+A title the snapshot already shows has landed at the path contained moves leave that bookmark on, even when the op is still aimed at the old path. Aiming still needs the old name, so a file that already carries the new name used to look unfinished and the next stale file received the title again (seed 76).
+
+`screenRef` names the earlier of two files that share a path, a title and a creation time. `addressed` records that same file for a title and for a drop. Recording the later id applied the edit to a bookmark the ref did not name (seed 574).
+
+One entry does not retire two bookmarks of one creation time, and it does not retire one bookmark that is still recorded under two titles. `oracleAccounted` keeps one row per recorded title. The unique retitle is the one unsettled row and the one open entry (seeds 1008, 1091, 1156, 1594).
+
+A drop settles a move only once no present id still has an open later step on that path. Every id still present and arrived settles the move even when a later rename has not landed (seeds 691 and 784). An id leaves an earlier move only when a later settled move continues that path under the same recorded title (seed 1321).
+
+A title follows a later move only when every id that move carried is still present and has arrived. A move a drop merely consumed is not one of those, and the title stays on the path it named so a stale file there still receives it (seeds 1597 and 1847).
+
+A later move that recorded a different title, while another bookmark of this creation time was already on the path, starts its own chain. `oracleResolved` stops there. Following it retired the earlier rename, and the file the store still replays stayed put (seed 1964). A title change on its own does not split the chain (seeds 256 and 301). Replay of the kept move still accepts a title the snapshot already shows, including one that has left the replay list.
+
+Where a bookmark is compared, beyond r35:
+
+- `arrivedAcrossMoves`, `moveAccountedInPass`, `matchClaimsOneToOne`. One matching per containment and retirement pass. An entry is used once across every pending move.
+- `TitleLink`, `titleLinkOf`, `titleLinkMatches`. A remembered title names the creation time and the recorded title it was learned for.
+- `recordedChainRoot`. Same creation time and same recorded title bridge a gap the list walk stopped on, only along a move `bookmarkChain` already includes.
+- `retireSupersededMoveIdentities`. Every drop is decided against the memory this pass recorded, then applied.
+
+The named regressions, each checked on disk and on screen:
+
+- One survivor does not retire two renames that converge on its path. Both creation times missing, and both created at 1. Adopting only Beta leaves both renames open. Adopting both back on their own paths moves both.
+- A remembered title link stays on the identity it was learned for. The other creation time, and a missing creation time against a present one, do not take it.
+- Oracle seeds 691, 784, 1008, 1091, 1156, 1321, 1433, 1594, 1597, 1839, 1847 and 1964 stay agreed with the store.

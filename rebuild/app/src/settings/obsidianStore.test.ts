@@ -8110,6 +8110,77 @@ test("a sibling on the chain path is not the dropped bookmark coming back when t
   await siblingOnTheChainIsNotTheReturn();
 });
 
+// Alpha at X and Charlie at Y. The creation times match, or both are missing.
+// Rename X to Z and Y to Z, then flush. Adopt only Beta at Z: one of them was
+// retitled outside Grove and the other was omitted. Beta is one entry. It must
+// not retire both renames. Adopting Alpha and Charlie back on their own paths
+// then moves both to Z.
+async function convergingRenamesDoNotShareOneSurvivor(shared?: number) {
+  const alpha = bm("X.md", "Alpha", shared);
+  const charlie = bm("Y.md", "Charlie", shared);
+  await runChain([alpha, charlie], async (api) => {
+    api.move("X.md", "Z.md");
+    api.move("Y.md", "Z.md");
+    await api.flush();
+    const onlyBeta = [bm("Z.md", "Beta", shared)];
+    await api.adopt(onlyBeta);
+    api.expectDisk(onlyBeta);
+    api.expectScreen(onlyBeta);
+    const stale = [alpha, charlie];
+    await api.adopt(stale);
+    api.expectDisk(stale);
+    api.expectScreen([bm("Z.md", "Alpha", shared), bm("Z.md", "Charlie", shared)]);
+  });
+}
+
+test("one survivor does not retire two renames that converge on its path", async () => {
+  // Neither file has a creation time. Each rename used to take Beta as its own
+  // unmatched retitle. Both retired, and the original file then left both behind.
+  await convergingRenamesDoNotShareOneSurvivor();
+});
+
+test("one survivor does not retire two renames that converge on its path when the creation time matches", async () => {
+  // The same pair of renames. Alpha and Charlie are both created at 1. One entry
+  // still cannot close both.
+  await convergingRenamesDoNotShareOneSurvivor(1);
+});
+
+// Two bookmarks titled Alpha, created apart, and an unrelated Beta that shares
+// the second Alpha's creation time. Rename X to Z and flush. A snapshot retitles
+// the first Alpha to Beta. The pair is remembered for that Alpha only. A later
+// snapshot puts the unrelated Beta on the path the rename left and omits the
+// second Alpha. The unrelated file stays. The first Alpha, now called Beta, moves.
+async function rememberedLinkStaysOnItsIdentity(origin?: number, other?: number) {
+  const alpha = bm("X.md", "Alpha", origin);
+  const sibling = bm("X.md", "Alpha", other);
+  const unrelated = bm("Y.md", "Beta", other);
+  await runChain([alpha, sibling, unrelated], async (api) => {
+    api.move("X.md", "Z.md");
+    await api.flush();
+    const learned = [bm("X.md", "Beta", origin), bm("X.md", "Alpha", other), bm("Y.md", "Beta", other)];
+    await api.adopt(learned);
+    api.expectDisk(learned);
+    api.expectScreen([bm("Z.md", "Beta", origin), bm("Z.md", "Alpha", other), bm("Y.md", "Beta", other)]);
+    const omitted = [bm("X.md", "Beta", origin), bm("X.md", "Beta", other)];
+    await api.adopt(omitted);
+    api.expectDisk(omitted);
+    api.expectScreen([bm("Z.md", "Beta", origin), bm("X.md", "Beta", other)]);
+  });
+}
+
+test("a remembered title link does not transfer a title between creation times", async () => {
+  // The first Alpha was created at 1 and the second at 2. The unrelated Beta was
+  // also created at 2. The Alpha to Beta pair used to be remembered with no
+  // creation time, so the second Alpha took it and the unrelated file moved to Z.
+  await rememberedLinkStaysOnItsIdentity(1, 2);
+});
+
+test("a remembered title link does not transfer a title from a missing creation time", async () => {
+  // The same retitle. The first Alpha has no creation time. The second Alpha and
+  // the unrelated Beta were created at 2. The pair stays with the first Alpha.
+  await rememberedLinkStaysOnItsIdentity(undefined, 2);
+});
+
 // Reference model for the seeded oracle below.
 //
 // Each bookmark is one id. A rename carries the ids that were on its path when it
@@ -8167,11 +8238,14 @@ test("a sibling on the chain path is not the dropped bookmark coming back when t
 //
 // The changed-snapshot step runs. A roll of 0 through 7 picks it on 7, and the
 // other rolls are a rename, a round trip, a drop, a title, a flush, or a stale
-// checkpoint. The changed file relocates a bookmark, omits one and then adopts a
+// checkpoint. A rename can send a second path to the same destination, so two
+// moves converge. A title can copy the name of a bookmark whose creation time
+// differs. The changed file relocates a bookmark, omits one and then adopts a
 // checkpoint that still has that bookmark on the path a pending rename left,
 // retitles one outside Grove, parks an unrelated bookmark and the rename's own
-// bookmarks on the path that rename left, or retitles and omits several bookmarks
-// that one rename carried. The parked unrelated bookmark can take the title of a
+// bookmarks on the path that rename left, gives an unrelated bookmark the title
+// of another identity's retitle, or retitles and omits several bookmarks that
+// one rename carried. The parked unrelated bookmark can take the title of a
 // carried bookmark whose creation time it does not share. Seeds 1 through 440.
 test("seeded bookmark chains stay on their own ops", async () => {
   const seeds = 440;
@@ -8187,8 +8261,16 @@ test("seeded bookmark chains stay on their own ops", async () => {
   expect(failures, failures.join("\n")).toEqual([]);
 }, 60_000);
 
+// Failures the oracle found past seed 440. The default run stays on 1 through 440.
+// Each seed is one creation-time mix. The notes for r36 say which rule it locked.
+test("oracle seeds past the default run stay agreed with the store", async () => {
+  for (const seed of [691, 784, 1008, 1091, 1156, 1321, 1433, 1594, 1597, 1839, 1847, 1964]) {
+    await runBookmarkOracleSeed(seed);
+  }
+});
+
 type OracleMark = { id: number; title: string; path: string; ctime?: number };
-type OracleCarried = { id: number; title: string };
+type OracleCarried = { id: number; title: string; ctime?: number };
 type OracleOp =
   | { kind: "move"; from: string; to: string; carried: OracleCarried[] }
   | { kind: "title"; id: number; title: string; path: string; seen: string; captured: string; unique: boolean }
@@ -8220,51 +8302,162 @@ function oracleItems(marks: readonly OracleMark[]) {
   });
 }
 
+/** Titles Grove recorded for this id: the name the move stored, then each title op. */
+function oracleKnownTitles(id: number, recorded: string, ops: readonly OracleOp[]): string[] {
+  const titles = [recorded];
+  for (const op of ops) {
+    if (op.kind === "title" && op.id === id && !titles.includes(op.title)) titles.push(op.title);
+  }
+  return titles;
+}
+
+function oracleSameClass(a: number | undefined, b: number | undefined): boolean {
+  return a === b;
+}
+
 /** Every id this rename carried is where the rename leaves it. An open rename is not. */
 function oracleMoveLanded(index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): boolean {
   const op = ops[index];
   if (!op || op.kind !== "move" || !op.carried.length) return false;
-  return op.carried.every((carried) => oracleAccounted(carried.id, index, snapshot, ops));
+  return op.carried.every((carried) => oraclePathAccounted(carried.id, index, snapshot, ops));
+}
+
+/**
+ * A different bookmark of this creation time was already on the path `earlier`
+ * arrived on, and `later` recorded this id under another title. The list walk
+ * stops on that other arrival, and the same-title bridge does not apply, so the
+ * later landing floors a new chain. Following it made this rename look finished
+ * at the later destination (seed 1964). A title change alone does not split the
+ * chain: the walk still connects, and the later step maps back to the title this
+ * one recorded (seeds 256 and 301).
+ */
+function oracleArrivalSplit(earlier: number, id: number, later: number, ops: readonly OracleOp[]): boolean {
+  const move = ops[earlier];
+  const next = ops[later];
+  if (!move || move.kind !== "move" || !next || next.kind !== "move") return false;
+  const self = move.carried.find((carried) => carried.id === id);
+  const recorded = next.carried.find((carried) => carried.id === id);
+  if (!self || !recorded || recorded.title === self.title) return false;
+  const brought = new Set(move.carried.filter((carried) => oracleSameClass(carried.ctime, self.ctime)).map((carried) => carried.id));
+  const arrivedAfter = new Set<number>();
+  for (let index = earlier + 1; index < later; index++) {
+    const op = ops[index];
+    if (!op || op.kind !== "move" || op.to !== move.to) continue;
+    for (const carried of op.carried) if (oracleSameClass(carried.ctime, self.ctime)) arrivedAfter.add(carried.id);
+  }
+  return next.carried.some((carried) => carried.id !== id && oracleSameClass(carried.ctime, self.ctime) && !brought.has(carried.id) && !arrivedAfter.has(carried.id));
 }
 
 function oracleResolved(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
   const move = ops[fromIndex];
   if (!move || move.kind !== "move") return "";
   let path = move.to;
+  let arrivedBy = fromIndex;
   for (let index = fromIndex + 1; index < ops.length; index++) {
     const op = ops[index];
     if (op.kind !== "move" || op.from !== path || !op.carried.some((carried) => carried.id === id)) continue;
     // Stop at a rename the snapshot has not contained. Following it made an id
     // that sat at that open rename's destination look finished here (seed 335).
     if (!oracleMoveLanded(index, snapshot, ops)) break;
+    if (oracleArrivalSplit(arrivedBy, id, index, ops)) break;
     path = op.to;
+    arrivedBy = index;
   }
   return path;
 }
 
-function oracleAccounted(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+/** The id sits at the end of this rename, or a drop Grove made took it. The title is not consulted. */
+function oraclePathAccounted(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
   const mark = snapshot.find((candidate) => candidate.id === id);
   if (!mark) return ops.some((op) => op.kind === "drop" && op.id === id);
   return mark.path === oracleResolved(id, fromIndex, snapshot, ops);
 }
 
 /**
- * A covered rename aims a title at the path the snapshot holds.
- * The follow stops at a later move the snapshot has not contained: that move still replays.
- * The entry has to be the only one of its kind there. A shared kind keeps the whole-list ref,
- * which does not survive the aim.
+ * The id has arrived. Sitting on the path is not enough when the title is not
+ * this chain's and another bookmark of the same creation time is still open
+ * there. One entry does not retire both (seed 1156). One bookmark of that
+ * creation time still takes the one unmatched entry.
  */
-function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): Extract<OracleOp, { kind: "title" }> {
+function oracleAccounted(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+  if (!oraclePathAccounted(id, fromIndex, snapshot, ops)) return false;
+  const mark = snapshot.find((candidate) => candidate.id === id);
+  if (!mark) return true;
+  const move = ops[fromIndex];
+  if (!move || move.kind !== "move") return true;
+  const self = move.carried.find((carried) => carried.id === id);
+  if (!self) return true;
+  const own = oracleKnownTitles(id, self.title, ops);
+  if (own.includes(mark.title)) return true;
+  const path = mark.path;
+  // One row per recorded title. Clustering joins a bookmark across moves only
+  // when the recorded title matches, so the same id under two titles is two
+  // rows. One entry does not choose between them (seed 1594). Two bookmarks
+  // of one creation time are two rows as well (seed 1156).
+  const rows: { id: number; title: string; titles: string[] }[] = [];
+  for (let index = 0; index < ops.length; index++) {
+    const op = ops[index];
+    if (op.kind !== "move") continue;
+    for (const carried of op.carried) {
+      if (!oracleSameClass(carried.ctime, self.ctime)) continue;
+      if (rows.some((row) => row.id === carried.id && row.title === carried.title)) continue;
+      if (oracleResolved(carried.id, index, snapshot, ops) !== path) continue;
+      rows.push({ id: carried.id, title: carried.title, titles: oracleKnownTitles(carried.id, carried.title, ops) });
+    }
+  }
+  const strictIds = new Set<number>();
+  for (const row of rows) {
+    if (snapshot.some((candidate) => candidate.id === row.id && candidate.path === path && row.titles.includes(candidate.title))) strictIds.add(row.id);
+  }
+  const unsettled = rows.filter((row) => {
+    if (strictIds.has(row.id)) return false;
+    const elsewhere = snapshot.find((candidate) => candidate.id === row.id && candidate.path !== path);
+    return !(elsewhere && row.titles.includes(elsewhere.title));
+  });
+  const openEntries = snapshot.filter((candidate) => candidate.path === path && oracleSameClass(candidate.ctime, self.ctime) && !strictIds.has(candidate.id));
+  return unsettled.length === 1 && openEntries.length === 1 && unsettled[0]?.id === id;
+}
+
+/**
+ * Every carried id is still in the snapshot and has arrived. That is the move
+ * the store contains. A drop can settle a move it only partly took, and the
+ * title does not follow that move: the store aims along contained moves only.
+ */
+function oracleMoveContained(index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): boolean {
+  const op = ops[index];
+  if (!op || op.kind !== "move" || !op.carried.length) return false;
+  return op.carried.every((item) => snapshot.some((mark) => mark.id === item.id) && oracleAccounted(item.id, index, snapshot, ops));
+}
+
+/**
+ * Path later contained moves leave this title's bookmark on.
+ * The follow stops at a later move the snapshot has not contained: that move still replays.
+ */
+function oracleTitlePath(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): string {
   let path = op.path;
   for (let later = index + 1; later < ops.length; later++) {
     const next = ops[later];
     if (next.kind !== "move" || next.from !== path || !next.carried.some((carried) => carried.id === op.id)) continue;
     // One id already at the end does not aim the title while another id keeps the
     // rename open. The rename still replays, and the title stays where it was named
-    // (seed 289).
-    if (!oracleMoveLanded(later, snapshot, ops)) break;
+    // (seed 289). An open move still replays, and the title has to meet the bookmark
+    // on the path that replay leaves it on (seed 1847). A move a drop consumed is
+    // not contained: the survivor already shows the new name somewhere else, and the
+    // title stays on the path it named so a stale file there still receives it (seed 1597).
+    if (!oracleMoveContained(later, snapshot, ops)) break;
     path = next.to;
   }
+  return path;
+}
+
+/**
+ * A covered rename aims a title at the path the snapshot holds.
+ * The entry has to be the only one of its kind there, and it has to still show the
+ * old name. A shared kind keeps the whole-list ref, which does not survive the aim.
+ * The new name already showing is not an aim: the effect has landed.
+ */
+function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): Extract<OracleOp, { kind: "title" }> {
+  const path = oracleTitlePath(op, index, snapshot, ops);
   if (path === op.path) return op;
   const mark = snapshot.find((candidate) => candidate.id === op.id);
   if (!mark || mark.path !== path || mark.title !== op.seen) return op;
@@ -8272,28 +8465,90 @@ function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number,
   return { ...op, path, unique: true };
 }
 
-/** The snapshot already shows the title this op set, at the path the op aims at. */
+/**
+ * The snapshot already shows the title this op set, on this bookmark, at the path
+ * contained moves leave it on. The op does not have to be aimed first. Aiming still
+ * needs the old name, so a file that already carries the new name used to look
+ * unfinished and the next stale file received the title again (seed 76).
+ */
 function oracleTitleLanded(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
-  const aimed = oracleRetarget(op, index, snapshot, ops);
   const mark = snapshot.find((candidate) => candidate.id === op.id);
-  return !!mark && mark.path === aimed.path && mark.title === op.title;
+  return !!mark && mark.path === oracleTitlePath(op, index, snapshot, ops) && mark.title === op.title;
 }
 
 /**
- * Ids a later move has already landed, so an earlier move must not replay them.
- * The later move is landed only when every id it carried is at the end of that
- * move. Those ids leave the earlier carried lists. An id that is merely at this
- * move's own destination stays: a sibling that is still open keeps it, and the
- * next snapshot moves it again when it is back on the path the rename left.
- * Dropping that id was a model mistake. Dropping the id whose later step has
- * landed is the store: the next snapshot must not move it with the sibling.
+ * A later rename in this id's own chain has not landed. The chain is the path
+ * this rename left, then each later rename that continues that path and still
+ * carries the id. A later rename that only reused some other path is not in it.
+ * An open step would move the survivor again, so a drop must not retire this one
+ * while the id already sits at this rename's own destination (seed 691).
  */
+function oracleLineageOpen(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): boolean {
+  const move = ops[fromIndex];
+  if (!move || move.kind !== "move") return false;
+  let path = move.to;
+  for (let index = fromIndex + 1; index < ops.length && path; index++) {
+    const next = ops[index];
+    if (next.kind !== "move" || next.from !== path || !next.carried.some((carried) => carried.id === id)) continue;
+    if (!oracleMoveLanded(index, snapshot, ops)) return true;
+    path = next.to;
+  }
+  return false;
+}
+
+/**
+ * The rename leaves the replay list. Every id it carried is still in the snapshot
+ * and has arrived: the effect is contained, and a later rename that has not landed
+ * does not keep it. A drop can also finish it when every id has arrived or been
+ * taken, but only once no present id still has an open later step. That later step
+ * would move the survivor again (seed 691). Keeping the rename whenever any later
+ * move shared the id retired a rename the snapshot had already contained (seed 784).
+ */
+function oracleMoveSettled(index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[], carried?: readonly OracleCarried[]): boolean {
+  const op = ops[index];
+  const ids = carried ?? (op?.kind === "move" ? op.carried : []);
+  if (!op || op.kind !== "move" || !ids.length) return false;
+  if (!ids.every((item) => oracleAccounted(item.id, index, snapshot, ops))) return false;
+  const present = ids.filter((item) => snapshot.some((mark) => mark.id === item.id));
+  if (present.length === ids.length) return true;
+  return !present.some((item) => oracleLineageOpen(item.id, index, snapshot, ops));
+}
+
+/**
+ * Ids a later move has already settled, so an earlier move must not replay them.
+ * The later move is settled only when every id it carried has arrived and no open
+ * later step of a present id is waiting on a drop. Those ids leave the earlier
+ * carried lists. An id that is merely at this move's own destination stays: a
+ * sibling that is still open keeps it, and the next snapshot moves it again when
+ * it is back on the path the rename left. Dropping that id was a model mistake.
+ * Dropping the id whose later step has settled is the store: the next snapshot
+ * must not move it with the sibling.
+ */
+/**
+ * The later rename continues the path this one left, still carrying `id` under
+ * the same recorded title. A move that only lists the id is another chain. A
+ * title edit between them records a different name, and that later step does
+ * not retire this one (seed 1964).
+ */
+function oracleForwardReaches(earlier: number, id: number, later: number, ops: readonly OracleOp[]): boolean {
+  const move = ops[earlier];
+  if (!move || move.kind !== "move" || later <= earlier) return false;
+  const recorded = move.carried.find((carried) => carried.id === id)?.title;
+  let path = move.to;
+  for (let index = earlier + 1; index <= later && path; index++) {
+    const next = ops[index];
+    if (!next || next.kind !== "move" || next.from !== path) continue;
+    if (!next.carried.some((carried) => carried.id === id && carried.title === recorded)) continue;
+    if (index === later) return true;
+    path = next.to;
+  }
+  return false;
+}
+
 function oracleRetiredIds(snapshot: readonly OracleMark[], ops: readonly OracleOp[]): Map<number, Set<number>> {
   const landed: number[] = [];
   for (let index = 0; index < ops.length; index++) {
-    const op = ops[index];
-    if (op.kind !== "move" || !op.carried.length) continue;
-    if (op.carried.every((carried) => oracleAccounted(carried.id, index, snapshot, ops))) landed.push(index);
+    if (oracleMoveSettled(index, snapshot, ops)) landed.push(index);
   }
   const retired = new Map<number, Set<number>>();
   for (const later of landed) {
@@ -8305,6 +8560,10 @@ function oracleRetiredIds(snapshot: readonly OracleMark[], ops: readonly OracleO
       let gone = retired.get(earlier);
       for (const carried of move.carried) {
         if (!prior.carried.some((older) => older.id === carried.id)) continue;
+        // Same id on a later move is not this chain. Stripping it left the
+        // earlier rename unreplayed while the store still moved that bookmark
+        // (seed 1321).
+        if (!oracleForwardReaches(earlier, carried.id, later, ops)) continue;
         if (!gone) retired.set(earlier, gone = new Set());
         gone.add(carried.id);
       }
@@ -8343,8 +8602,10 @@ function oracleRemaining(snapshot: readonly OracleMark[], ops: readonly OracleOp
       // landed. The rename is done. An empty carried list would rename every
       // file on the path, which is not this op.
       if (!carried.length) continue;
-      const pending = carried.some((item) => !oracleAccounted(item.id, index, snapshot, ops));
-      if (pending) kept.push(carried.length === op.carried.length ? op : { ...op, carried });
+      // Settled moves leave. A move every remaining id has arrived on still stays
+      // when a present id has an open later step and a drop is what would have
+      // finished it (seed 691). The next snapshot moves that id again.
+      if (!oracleMoveSettled(index, snapshot, ops, carried)) kept.push(carried.length === op.carried.length ? op : { ...op, carried });
       continue;
     }
     if (op.kind === "title") {
@@ -8359,8 +8620,8 @@ function oracleRemaining(snapshot: readonly OracleMark[], ops: readonly OracleOp
         kept.push(aimed);
         continue;
       }
-      if (mark.path === aimed.path && mark.title === op.title) continue;
-      if (mark.title !== op.title || mark.path !== aimed.path) kept.push(aimed);
+      if (oracleTitleLanded(op, index, snapshot, ops)) continue;
+      kept.push(aimed);
       continue;
     }
     if (snapshot.some((candidate) => candidate.id === op.id)) kept.push(op);
@@ -8386,16 +8647,39 @@ function oracleRefHits(state: readonly OracleMark[], op: Extract<OracleOp, { kin
   return oracleListCanon(state) === op.captured;
 }
 
-function oracleProject(snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+function oracleProject(snapshot: readonly OracleMark[], ops: readonly OracleOp[], history: readonly OracleOp[] = ops) {
   const state = snapshot.map((mark) => ({ ...mark }));
   const find = (id: number) => state.find((candidate) => candidate.id === id);
   for (const op of ops) {
     if (op.kind === "move") {
+      // `history` still has a title the snapshot already shows. That op has left
+      // the replay list, and the move was recorded under the old name. Replay
+      // still accepts the name the title set (seed 1964).
+      const accepts = (carried: OracleCarried, mark: OracleMark) => oracleKnownTitles(carried.id, carried.title, history).includes(mark.title);
+      const moving: OracleMark[] = [];
       for (const carried of op.carried) {
         const mark = find(carried.id);
         if (!mark || mark.path !== op.from) continue;
-        mark.path = op.to;
+        if (accepts(carried, mark)) {
+          moving.push(mark);
+          continue;
+        }
+        // A new title moves only when this is the one open bookmark of its
+        // creation time and the one open entry. Two of a kind do not guess
+        // which one was retitled (seed 1008).
+        const same = op.carried.filter((other) => oracleSameClass(other.ctime, carried.ctime));
+        const openIds = same.filter((other) => {
+          const otherMark = find(other.id);
+          if (otherMark && accepts(other, otherMark)) return false;
+          return true;
+        });
+        const openEntries = state.filter((candidate) => {
+          if (candidate.path !== op.from || !oracleSameClass(candidate.ctime, carried.ctime)) return false;
+          return !same.some((other) => other.id === candidate.id && accepts(other, candidate));
+        });
+        if (openIds.length === 1 && openEntries.length === 1 && openIds[0]?.id === carried.id) moving.push(mark);
       }
+      for (const mark of moving) mark.path = op.to;
       continue;
     }
     if (!oracleRefHits(state, op)) continue;
@@ -8468,6 +8752,10 @@ async function runBookmarkOracleSeed(seed: number) {
     const title = typeof item.title === "string" ? item.title : "";
     return item.path === mark.path && title === mark.title && (item.ctime ?? undefined) === mark.ctime;
   });
+  // Two files can share a path, a title and a creation time. The ref names the
+  // earlier one. Recording the later id applied the edit to a bookmark it did
+  // not address (seed 574).
+  const addressed = (mark: OracleMark) => marks.find((candidate) => candidate.path === mark.path && candidate.title === mark.title && (candidate.ctime ?? undefined) === mark.ctime) ?? mark;
   const expectScreen = (label: string) => {
     const expected = oracleCanon(oracleItems(marks));
     const actual = shown();
@@ -8478,8 +8766,9 @@ async function runBookmarkOracleSeed(seed: number) {
   const settle = (written: readonly OracleMark[]) => {
     diskMarks = written.map((mark) => ({ ...mark }));
     if (oracleCanon(oracleItems(diskMarks)).join(",") === oracleCanon(oracleItems(marks)).join(",")) return;
+    const history = ops;
     const remaining = oracleRemaining(diskMarks, ops);
-    marks = oracleProject(diskMarks, remaining);
+    marks = oracleProject(diskMarks, remaining, history);
     ops = remaining;
   };
   const plant = async (items: readonly OracleMark[], label: string) => {
@@ -8512,7 +8801,7 @@ async function runBookmarkOracleSeed(seed: number) {
         const from = occupied[pick(occupied.length)];
         const choices = paths.filter((path) => path !== from);
         const to = choices[pick(choices.length)];
-        const carried = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title }));
+        const carried = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title, ...(mark.ctime === undefined ? {} : { ctime: mark.ctime }) }));
         if (!carried.length) continue;
         settings.editBookmarks([{ op: "move", from, to }]);
         for (const mark of marks) if (mark.path === from) mark.path = to;
@@ -8522,20 +8811,39 @@ async function runBookmarkOracleSeed(seed: number) {
         log.push(`move ${from} ${to} [${carried.map((carried) => carried.id).join(",")}]`);
         expectScreen("move");
         remember();
+        // A second path can rename onto the same destination. The two moves stay
+        // independent: one entry there cannot retire both.
+        if (roll === 0) {
+          const again = [...new Set(marks.map((mark) => mark.path))].filter((path) => path !== to);
+          if (again.length && pick(2) === 0) {
+            const other = again[pick(again.length)];
+            const more = marks.filter((mark) => mark.path === other).map((mark) => ({ id: mark.id, title: mark.title, ...(mark.ctime === undefined ? {} : { ctime: mark.ctime }) }));
+            if (more.length) {
+              settings.editBookmarks([{ op: "move", from: other, to }]);
+              for (const mark of marks) if (mark.path === other) mark.path = to;
+              const extra = { kind: "move" as const, from: other, to, carried: more };
+              ops.push(extra);
+              lane.push(extra);
+              log.push(`converge ${other} ${to} [${more.map((item) => item.id).join(",")}]`);
+              expectScreen("converge");
+              remember();
+            }
+          }
+        }
       } else if (roll === 2) {
         const occupied = [...new Set(marks.map((mark) => mark.path))];
         if (!occupied.length) continue;
         const from = occupied[pick(occupied.length)];
         const away = paths.filter((path) => path !== from);
         const to = away[pick(away.length)];
-        const back = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title }));
+        const back = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title, ...(mark.ctime === undefined ? {} : { ctime: mark.ctime }) }));
         if (!back.length) continue;
         settings.editBookmarks([{ op: "move", from, to }]);
         for (const mark of marks) if (mark.path === from) mark.path = to;
         const left = { kind: "move" as const, from, to, carried: back };
         ops.push(left);
         lane.push(left);
-        const returned = marks.filter((mark) => mark.path === to).map((mark) => ({ id: mark.id, title: mark.title }));
+        const returned = marks.filter((mark) => mark.path === to).map((mark) => ({ id: mark.id, title: mark.title, ...(mark.ctime === undefined ? {} : { ctime: mark.ctime }) }));
         settings.editBookmarks([{ op: "move", from: to, to: from }]);
         for (const mark of marks) if (mark.path === to) mark.path = from;
         const backHome = { kind: "move" as const, from: to, to: from, carried: returned };
@@ -8546,7 +8854,7 @@ async function runBookmarkOracleSeed(seed: number) {
         remember();
       } else if (roll === 3) {
         if (!marks.length) continue;
-        const mark = marks[pick(marks.length)];
+        const mark = addressed(marks[pick(marks.length)]);
         const ref = screenRef(mark);
         settings.editBookmarks([{ op: "drop", item: ref }]);
         const drop = {
@@ -8565,9 +8873,10 @@ async function runBookmarkOracleSeed(seed: number) {
         remember();
       } else if (roll === 4) {
         if (!marks.length) continue;
-        const mark = marks[pick(marks.length)];
+        const mark = addressed(marks[pick(marks.length)]);
         const ref = screenRef(mark);
-        const title = freshTitle();
+        const donors = marks.filter((candidate) => candidate.id !== mark.id && (candidate.ctime ?? null) !== (mark.ctime ?? null) && candidate.title !== mark.title);
+        const title = donors.length && pick(4) === 0 ? donors[pick(donors.length)].title : freshTitle();
         settings.editBookmarks([{ op: "title", item: ref, title }]);
         const titled = {
           kind: "title" as const,
@@ -8605,7 +8914,7 @@ async function runBookmarkOracleSeed(seed: number) {
         const changed = snap();
         if (!changed.length) continue;
         const pendingMoves = ops.filter((op): op is Extract<OracleOp, { kind: "move" }> => op.kind === "move" && op.carried.length > 0);
-        const kind = pick(5);
+        const kind = pick(6);
         if (kind === 0 || (!pendingMoves.length && (kind === 3 || kind === 4))) {
           const mark = changed[pick(changed.length)];
           const choices = paths.filter((path) => path !== mark.path);
@@ -8674,6 +8983,43 @@ async function runBookmarkOracleSeed(seed: number) {
               await plant(prior.map((mark) => ({ ...mark })), "stale");
             }
             continue;
+          }
+        } else if (kind === 5) {
+          // An unrelated bookmark takes a title some other identity was retitled
+          // to. The creation times differ, so the name does not make them one file.
+          const offers: { title: string; owner: number; ctime: number | undefined }[] = [];
+          const note = (title: string, owner: OracleMark) => {
+            if (title) offers.push({ title, owner: owner.id, ctime: owner.ctime });
+          };
+          for (const op of ops) {
+            if (op.kind !== "title") continue;
+            const owner = changed.find((candidate) => candidate.id === op.id && candidate.title === op.title);
+            if (owner) note(op.title, owner);
+          }
+          for (const move of pendingMoves) {
+            for (const carried of move.carried) {
+              const owner = changed.find((candidate) => candidate.id === carried.id);
+              if (owner && owner.title !== carried.title) note(owner.title, owner);
+            }
+          }
+          const pairs: { host: OracleMark; title: string }[] = [];
+          for (const host of changed) {
+            for (const offer of offers) {
+              if (offer.owner === host.id) continue;
+              if ((offer.ctime ?? null) === (host.ctime ?? null)) continue;
+              if (host.title === offer.title) continue;
+              pairs.push({ host, title: offer.title });
+            }
+          }
+          if (pairs.length) {
+            const chosen = pairs[pick(pairs.length)];
+            chosen.host.title = chosen.title;
+            log.push(`changed retitle-copy ${chosen.host.id} ${chosen.title}`);
+            if (pendingMoves.length && pick(2) === 0) {
+              const move = pendingMoves[pick(pendingMoves.length)];
+              chosen.host.path = move.from;
+              log.push(`changed retitle-copy onto ${chosen.host.id} ${move.from}`);
+            }
           }
         } else {
           const move = pendingMoves[pick(pendingMoves.length)];
