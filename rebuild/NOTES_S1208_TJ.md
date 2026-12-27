@@ -588,3 +588,42 @@ The new regressions, each checked on disk and on screen, with no creation time a
 - Round trip, longer chain, and split/rejoin. The unrelated file is adopted alone after the rename, after the walker is alone, before each later hop, and after the walk. Then the other bookmark is put back at the shared origin while the walker is home. The walker stays. The other bookmark moves.
 - The same moments, then a landed adopt. It stays. A return that has not been retired still replays. On the round trip, once the return hop itself was adopted from the unrelated file, that return has landed: putting the walker back on Y leaves it there, and the other bookmark still moves.
 - The unrelated file kept in every list of those three regressions. Each adopt of the existing sequence stays.
+
+## Reconciliation r32
+
+An unrelated bookmark's own rename could still break a finished return. A and B start at X. C starts at Q. A has no creation time, or A and C share one. B was created at 2. Rename X to Y, and rename Q on its own. Adopt A alone at X, return A from Y to X, then adopt C alone so C's rename stays open. Adopt A and B at X and C where that rename left it. A stays at X, B moves to Y, and C stays. A used to move to Y as well. C's rename matched A on type, heading and creation time, and both of its paths were added to the set the walk treats as A's. The list then looked like it held A, the return never joined the shared rename, and that rename replayed A.
+
+The same happens when C's rename is a round trip that has not landed, and when C's rename ends on a path A's chain already uses. Sharing that path does not pull C's other path into A's chain. A is already home, so the file still on the path the return left is C, and the return does not replay onto C.
+
+A chain is the recorded moves reachable from the walk, for one carried bookmark. The root is the walk path and the path stored on the bookmark. A remembered move joins when one of its ends is already on that chain. A later move that arrives from outside, while an earlier move of this bookmark already arrives from a chain path, does not join: that is a different bookmark that reached the same path. A move that shares no end with the chain stays out, whether or not the creation time matches. The walk, the hold check, the bridge, containment, consumption, the floors and retirement all use that chain.
+
+On `0a61886c`, before this change, each new regression failed. The pending rename and the round trip moved A to Y. The rename that shares Y moved C to X as well.
+
+Where a bookmark is compared, and whether the chain is required:
+
+- `bookmarkChain`. Replaces `bookmarkChainPaths`. The paths and the move ops reachable from the root. A remembered move contributes its ends only when the chain can reach it. A later outside arrival onto a path this bookmark already reached does not. Fixed (r32).
+- `moveRemembers` and `foreignArrival`. How that chain decides. `sameCreatedBookmark` names the bookmark a move recorded. Connection decides whether the move is this chain. Not a path-blind shortcut.
+- `listHoldsBookmark`. The match still has to sit on a path of that chain. A disconnected rename's paths are not in the set, so a file there is not a gap. Fixed (r32) by the chain.
+- `lineageBack` and `carryLineage`. A list-shown carry is kept only when the chain took that move (`acceptsCarry`). A remembered move the chain did not take is skipped, and it is not treated as the list holding this bookmark. Fixed (r32).
+- `rememberedBridge`. Was any remembered move that matches on type, heading and creation time and meets the walk path. Now the move has to be one the chain reached. Fixed (r32).
+- `waitingOnOriginalPath`. Containment of a rename. Was any same identity still on the path the move left. Now a bookmark already at the path its own later moves leave it on is not waiting: the file left behind is a different bookmark. Fixed (r32). `identitiesAccountedAtDestination` and `movesConsumedByCoveredRemoval` use that check.
+- `formerDescendantFloors`, `carriedMemberPathFloors`, `rememberMoveLineage`, `retireSupersededMoveIdentities`. Floors and retirement. They walk `lineageBack` and `carryLineage`. Fixed (r32) by those walks.
+- `inheritedMoveIdentities`. An unrecorded move. The earlier move's new path has to be this move's old path, and the snapshot must not still hold the bookmark there. A rename that never met this path cannot inherit. Safe (r31).
+- `retainCoveredRemovals`. The member's lineage has to include the op, and that op's memory has to name the member. The lineage is the chain. Safe.
+- `chainPaths`. The same identity and a shared lineage op, then the paths that lineage named. The lineage is the chain. Safe.
+- `recordedLineage`, `returnedOnRecord`, `removalTargetReturned`, `removalEvidenceTakes`. The lineage has to contain the move, then the identity. Come back is `bookmarkOnPaths` on that lineage's paths. Safe.
+- `identitiesCoveredByDrop`. Dedupes one identity on one lineage. The lineage is `carryLineage`. Safe.
+- `moveCarriesItem`. Callers compare the path first. A move whose endpoint is not the bookmark's current path does not carry it, so a disconnected rename does not. Nothing recorded still renames every file on the path. Safe (r29). `followTreePath`, `carriedDestination`, `absorbIntroduced` and `renameCarriedTree` go through it.
+- `rewindMoves`. The identity check is followed by the path: only a bookmark sitting on the move's new path is rewound. Safe (r29).
+- `replayContainedOps`. The path is checked first, then the identity. A bookmark the snapshot already has on the old path is spared. Safe (r29).
+- `sameCreatedBookmark`. Still type, heading and creation time, without the path, because a chain changes the path. It no longer collects paths by itself. No change (r24).
+- `sameMovedMember`, `sameMovedIdentity`, `matchingAt`. Type, path, heading and creation time. Not this hole. No change.
+- `sameBookmark`. A group by creation time, anything else by path, heading, search or address. Not this hole. No change.
+- `sameTitleIdentity`. Every field but the title, path included. Not this hole. No change.
+- `heard()` is not in `store.ts`. It was left as r21 fixed it.
+
+The new regressions, each checked on disk and on screen, with no creation time and with A and C sharing a creation time:
+
+- C's pending rename, Q to R. Adopt C at Q. Then A and B at X and C at R. A stays, B moves to Y, C stays at R.
+- C's round trip, Q to R to Q, adopted at R so the return stays open. Then A and B at X and C at Q. A stays, B moves, C stays at Q.
+- C's rename Q to Y, which shares Y with A's chain. Adopt C at Q. Then A and B at X and C at Y. A stays, B moves to Y, C stays at Y.
