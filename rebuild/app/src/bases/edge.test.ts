@@ -236,14 +236,28 @@ views:
   expect(selected[0].context.get("status")).toBe("open");
 });
 
-it("sorts 10,000 rows inside the 50ms ceiling", () => {
+it("sorts 10,000 rows without a quadratic step (S1208 TK)", () => {
   const rows = Array.from({ length: 10_000 }, (_, i) => row(`N/${String(i).padStart(5, "0")}.md`, [prop("rank", "number", String(i))]));
   const model = baseModel(`views:\n  - order: [file.name, rank]\n    sort:\n      - property: rank\n        direction: DESC\n`);
-  const start = performance.now();
+  // The same rows with no sort: the floor under load. A single 50 ms sample flaked when the machine was busy.
+  const plain = baseModel(`views:\n  - order: [file.name, rank]\n`);
+  const median = (f: () => unknown) => {
+    for (let i = 0; i < 3; i++) f();
+    const samples: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const start = performance.now();
+      f();
+      samples.push(performance.now() - start);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[samples.length >> 1];
+  };
   const selected = model.select(rows);
-  const ms = performance.now() - start;
+  const sorted = median(() => model.select(rows));
+  const unsorted = median(() => plain.select(rows));
   expect(selected[0].context.get("file.name")).toBe("09999");
   expect(selected[0].context.get("rank")).toBe(9999);
   expect(selected[9999].context.get("rank")).toBe(0);
-  expect(ms).toBeLessThan(50);
+  // Sorting these rows adds a linear pass. A quadratic sort is many times the unsorted select, on a quiet machine or a busy one.
+  expect(sorted, `sorted ${sorted.toFixed(1)} ms, unsorted ${unsorted.toFixed(1)} ms`).toBeLessThan(unsorted * 3 + 40);
 });

@@ -367,6 +367,13 @@ test("a rename leaves fenced code in lists alone, and ends the fence with them (
   for (const lines of code) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
   // A fence nobody closed ends where its list item does.
   expect(rewrite(["- ```", "  [[Old]]", "- [[Old]]"])).toEqual(["- ```", "  [[Old]]", "- [[New]]"]);
+  // A fence inside a quote is code too (S1208 TI, left for TH, still open on merged main).
+  for (const lines of [
+    ["> ```", "> [[Old]]", "> ```"],
+    ["> - x", ">   ```", ">   [[Old]]", ">   ```"],
+  ]) expect(rewrite([...lines, "[[Old]]"]), lines.join("\n")).toEqual([...lines, "[[New]]"]);
+  // An unclosed quote fence ends where the quote does. The link after it follows.
+  expect(rewrite(["> ```", "> [[Old]]", "[[Old]]"])).toEqual(["> ```", "> [[Old]]", "[[New]]"]);
   // Links in ordinary list items and quotes still follow.
   expect(rewrite(["- [[Old]]", "    - [[Old]]", "> [[Old]]", "> - [[Old]]"])).toEqual(["- [[New]]", "    - [[New]]", "> [[New]]", "> - [[New]]"]);
 });

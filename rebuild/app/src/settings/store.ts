@@ -4126,10 +4126,11 @@ function placementKeys(sig: string): string[] {
 }
 
 /**
- * The title a drop's path floor records. A blank title is absent, as the signature writes it.
- * Any other spelling stays, so a trim of the title does not share this bookmark's floor.
- * The placement key leaves the title out, so two bookmarks that share a creation time, or
- * that both have none, would retire each other's drops.
+ * The title a drop's path floor records. A missing title and an empty one are absent,
+ * as recordedTitle treats them. A title of spaces stays, so it does not share an
+ * untitled bookmark's floor (S1208 TK). The placement key leaves the title out, so
+ * two bookmarks that share a creation time, or that both have none, would retire
+ * each other's drops.
  */
 function dropPathKey(item: Record<string, unknown>, path: string): string {
   const copy: Record<string, unknown> = {};
@@ -4138,7 +4139,7 @@ function dropPathKey(item: Record<string, unknown>, path: string): string {
     copy[key] = item[key];
   }
   copy.path = path;
-  if (typeof copy.title !== "string" || copy.title.trim() === "") delete copy.title;
+  if (typeof copy.title !== "string" || copy.title === "") delete copy.title;
   return `drop-path:${bookmarkSignature(copy)}`;
 }
 

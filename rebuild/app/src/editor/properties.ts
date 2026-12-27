@@ -614,12 +614,23 @@ class Block {
 
   /** Paste copied properties (YAML): a name the note has takes the pasted value, a new one is added at the end. */
   private async paste() {
-    let text: string;
+    let text = "";
     try {
       text = await navigator.clipboard.readText();
     } catch (err) {
-      console.warn("Grove could not read the clipboard", err);
-      return;
+      // WebKitGTK refuses another program's text. The system clipboard is the same fallback a note uses,
+      // without a paste event, which would land in the focused note (S1208 TJ, TK).
+      let system: { text: string } | null = null;
+      try {
+        system = await (await import("../api")).api.readClipboardText();
+      } catch (readErr) {
+        console.warn("Grove could not read the clipboard", readErr);
+      }
+      text = system?.text ?? "";
+      if (!text) {
+        console.warn("Grove could not read the clipboard", err);
+        return;
+      }
     }
     const lines = text.replace(/\r/g, "").replace(/\n+$/, "").split("\n");
     const pasted = readProperties(lines);
