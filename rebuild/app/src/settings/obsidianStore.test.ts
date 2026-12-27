@@ -5483,6 +5483,393 @@ test("a drop of one folder floors its own child when another folder shared the p
   }
 });
 
+test("an identical title follows a covered rename when nothing is added after the move", async () => {
+  // The covered-rename case with no marker after X -> Z. Both files are titled "Same" at X,
+  // then X moves to Z. The snapshot already has both at Z, the title only on the second.
+  // Nothing contained follows the rename, so destination containment has to use the bookmark
+  // and not the title. The rename will not replay. The first title has to follow it onto Z.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path: string, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1, "X.md"), file(2, "X.md")] }, null, 2) });
+    const firstRef = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    const secondRef = refMatching(settings.bookmarks, (item) => item.ctime === 2);
+    settings.editBookmarks([{ op: "title", item: firstRef, title: "Same" }]);
+    settings.editBookmarks([{ op: "title", item: secondRef, title: "Same" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const both = [file(1, "Z.md", "Same"), file(2, "Z.md", "Same")];
+    expect(settings.bookmarks).toEqual(both);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    expect(settings.bookmarks).toEqual(both);
+    const snapshot = [file(1, "Z.md"), file(2, "Z.md", "Same"), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(snapshot);
+    expect(settings.bookmarks).toEqual([file(1, "Z.md", "Same"), file(2, "Z.md", "Same"), extra]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a covered clear after a rename rejects the older title, judged at the destination", async () => {
+  // Untitled file at X, titled "Old", renamed X to Z, then cleared at Z. The snapshot is the
+  // untitled file at Z. The clear floors that identity. The older title still names X until it
+  // is aimed at Z, and that aim has to happen before the floor is consulted.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path: string, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1, "X.md")] }, null, 2) });
+    const atX = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "title", item: atX, title: "Old" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const atZ = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "title", item: atZ, title: "" }]);
+    expect(settings.bookmarks).toEqual([file(1, "Z.md")]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([file(1, "Z.md")]);
+    const snapshot = [file(1, "Z.md"), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(snapshot);
+    expect(settings.bookmarks).toEqual(snapshot);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a clear later in the same batch still beats the older title after the rename aims it", async () => {
+  // One batch: title "Old" at X, move X to Z, clear at Z. The clear's index is later. Aiming
+  // the older title at Z must not give it a new place after the clear.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path: string, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const sig = (item: Record<string, unknown>) => JSON.stringify(Object.keys(item).filter((key) => key !== "items").sort().map((key) => [key, item[key]]));
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1, "X.md")] }, null, 2) });
+    const atX = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    const clearAtZ = { sig: sig({ type: "file", ctime: 1, path: "Z.md", title: "Old" }), holds: "", whole: "", nth: 0 };
+    settings.editBookmarks([
+      { op: "title", item: atX, title: "Old" },
+      { op: "move", from: "X.md", to: "Z.md" },
+      { op: "title", item: clearAtZ, title: "" },
+    ]);
+    expect(settings.bookmarks).toEqual([file(1, "Z.md")]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    const snapshot = [file(1, "Z.md"), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(snapshot);
+    expect(settings.bookmarks).toEqual(snapshot);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a title made before a covered rename floors the destination against an older title already aimed there", async () => {
+  // "New" is set at X, then X moves to Z. The snapshot has "New" at Z. An older title whose
+  // signature already names Z must not replace it: the floor follows the rename.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path: string, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1, "X.md")] }, null, 2) });
+    const atX = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "title", item: atX, title: "New" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const atZ = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    expect(settings.bookmarks).toEqual([file(1, "Z.md", "New")]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    const snapshot = [file(1, "Z.md", "New"), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(snapshot);
+    expect(settings.bookmarks).toEqual(snapshot);
+    channel.postMessage({
+      vault: "/vault-a",
+      changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "title", item: atZ, title: "Old" }], at: 1, writer: "window-a" }],
+    });
+    await heard();
+    expect(settings.bookmarks).toEqual(snapshot);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+});
+
+test("an older title retargeted onto Z still loses to the newer title made before the rename", async () => {
+  // "Old" then "New" at X, then X to Z. The snapshot has "New" at Z. "Old" is aimed at Z
+  // before the floor is checked, so the newer title has to floor that destination too.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path: string, title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1, "X.md")] }, null, 2) });
+    const atX = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "title", item: atX, title: "Old" }]);
+    const titled = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "title", item: titled, title: "New" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    expect(settings.bookmarks).toEqual([file(1, "Z.md", "New")]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    const snapshot = [file(1, "Z.md", "New"), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: snapshot }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(snapshot);
+    expect(settings.bookmarks).toEqual(snapshot);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+// Drop `second`, with `first` still there. An older drop of `first` has to remove it.
+// The two share a path, query or url. The covered drop must not reject the other one.
+async function olderDropRemovesTheOther(
+  first: Record<string, unknown>,
+  second: Record<string, unknown>,
+  matchFirst: (item: Record<string, unknown>) => boolean,
+  matchSecond: (item: Record<string, unknown>) => boolean,
+) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const extra = { type: "file" as const, ctime: 9, path: "E.md" };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [first, second] }, null, 2) });
+    const firstRef = refMatching(settings.bookmarks, matchFirst);
+    const secondRef = refMatching(settings.bookmarks, matchSecond);
+    settings.editBookmarks([{ op: "drop", item: secondRef }]);
+    expect(settings.bookmarks).toEqual([first]);
+    const remaining = [first, extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: remaining }, null, 2));
+    await settings.flush();
+    expect(onDisk()).toEqual(remaining);
+    expect(settings.bookmarks).toEqual(remaining);
+    channel.postMessage({
+      vault: "/vault-a",
+      changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "drop", item: firstRef }], at: 1, writer: "window-a" }],
+    });
+    await heard();
+    expect(onDisk()).toEqual(remaining);
+    expect(settings.bookmarks).toEqual([extra]);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+}
+
+test("a covered drop of one file does not reject an older drop of the other file at that path", async () => {
+  const first = { type: "file" as const, ctime: 1, path: "X.md" };
+  const second = { type: "file" as const, ctime: 2, path: "X.md" };
+  await olderDropRemovesTheOther(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("a covered drop does not reject an older drop of the file at that path that has no creation time", async () => {
+  const first = { type: "file" as const, path: "X.md" };
+  const second = { type: "file" as const, ctime: 2, path: "X.md" };
+  await olderDropRemovesTheOther(first, second, (item) => item.ctime == null, (item) => item.ctime === 2);
+});
+
+test("a covered drop of one search does not reject an older drop of the other search with that query", async () => {
+  const first = { type: "search" as const, ctime: 1, query: "tag:#x" };
+  const second = { type: "search" as const, ctime: 2, query: "tag:#x" };
+  await olderDropRemovesTheOther(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("a covered drop of one page does not reject an older drop of the other page with that url", async () => {
+  const first = { type: "url" as const, ctime: 1, url: "https://example.com" };
+  const second = { type: "url" as const, ctime: 2, url: "https://example.com" };
+  await olderDropRemovesTheOther(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("an older drop of the same file still loses to the covered drop once that file returns", async () => {
+  // The covered drop is this bookmark. A later file puts it back. The older drop must not
+  // take it away again. A different file at the path is not this check.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1), file(2)] }, null, 2) });
+    const firstRef = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "drop", item: firstRef }]);
+    expect(settings.bookmarks).toEqual([file(2)]);
+    const gone = [file(2), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: gone }, null, 2));
+    await settings.flush();
+    expect(settings.bookmarks).toEqual(gone);
+    channel.postMessage({
+      vault: "/vault-a",
+      changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "drop", item: firstRef }], at: 1, writer: "window-a" }],
+    });
+    await heard();
+    expect(settings.bookmarks).toEqual(gone);
+    const back = [file(1), file(2), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: back }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+});
+
+test("a path-wide removal still rejects an older drop, including after that file returns", async () => {
+  // Removing X deletes both files. The snapshot has neither. An older drop of one of them
+  // stays rejected when a later file puts that one back.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  const extra = file(9, "E.md");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1), file(2)] }, null, 2) });
+    const firstRef = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "remove", path: "X.md" }]);
+    expect(settings.bookmarks).toEqual([]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: settings.bookmarks }, null, 2));
+    await settings.flush();
+    const emptied = [extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: emptied }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual(emptied);
+    channel.postMessage({
+      vault: "/vault-a",
+      changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "drop", item: firstRef }], at: 1, writer: "window-a" }],
+    });
+    await heard();
+    expect(settings.bookmarks).toEqual(emptied);
+    const back = [file(1), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: back }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(back);
+    expect(settings.bookmarks).toEqual(back);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+});
+
+test("a covered drop still rejects an older add, removal, and move of that path", async () => {
+  // B is dropped and A stays. An older removal or move of X must not take A with it.
+  // Dropping the only file still rejects an older add, so the file is not put back.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  const extra = file(9, "E.md");
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1), file(2)] }, null, 2) });
+    const firstRef = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "drop", item: firstRef }]);
+    expect(settings.bookmarks).toEqual([file(2)]);
+    const remaining = [file(2), extra];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: remaining }, null, 2));
+    await settings.flush();
+    expect(settings.bookmarks).toEqual(remaining);
+    const deliver = (op: BookmarkOp, at: number) => {
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer: "window-a" }],
+      });
+      return heard();
+    };
+    await deliver({ op: "remove", path: "X.md" }, 1);
+    expect(settings.bookmarks).toEqual(remaining);
+    await deliver({ op: "move", from: "X.md", to: "Z.md" }, 2);
+    expect(settings.bookmarks).toEqual(remaining);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+});
+
+test("a covered drop of the only file still rejects an older add of that path", async () => {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  const extra = file(9, "E.md");
+  settings.shareWithWindows();
+  const channel = new BroadcastChannel("grove-settings");
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1)] }, null, 2) });
+    const only = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+    settings.editBookmarks([{ op: "drop", item: only }]);
+    expect(settings.bookmarks).toEqual([]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [extra] }, null, 2));
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([extra]);
+    channel.postMessage({
+      vault: "/vault-a",
+      changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "add", item: { type: "file", ctime: 1, path: "X.md" } }], at: 1, writer: "window-a" }],
+    });
+    await heard();
+    expect(settings.bookmarks).toEqual([extra]);
+  } finally {
+    channel.close();
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

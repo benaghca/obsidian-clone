@@ -761,9 +761,16 @@ export class SettingsStore {
    * bookmark the drop took. The former-path floor uses that same walk, so a gap does not
    * raise a member floor for an earlier bookmark that only shares a creation time.
    * A title supersedes another title only for the same bookmark, and containment uses that
-   * same identity, including after a rename. The path, query or url still carries that title,
-   * so an older removal of the path loses, and a drop of a different bookmark that only shares
-   * it does not. A placement floor is per bookmark, creation time included, so another file
+   * same identity, including after a rename. A title that is still open is judged after the
+   * covered move has aimed it at the path the snapshot holds, and its place in the batch stays
+   * the one it was delivered with. A title the snapshot contains is floored on that landed
+   * identity as well as on the path the op named, so an older title that already names the
+   * destination loses. The path, query or url still carries that title, so an older removal
+   * of the path loses, and a drop of a different bookmark that only shares it does not.
+   * A drop rejects another drop only for the same bookmark. On a shared path, query or url
+   * the drop's own effect still rejects an older add, an older path-wide removal, or an
+   * unrecorded move. A removal that really clears the path still rejects an older drop.
+   * A placement floor is per bookmark, creation time included, so another file
    * with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -816,11 +823,14 @@ export class SettingsStore {
       if (this.moveSuperseded(change, op, index)) return true;
     } else if (op.op === "title") {
       // Title versus title is the bookmark, not the path, query or url it shares.
+      // The caller passes the sig after a covered move has retargeted it. The batch index
+      // stays the op's own, so a later clear of that same bookmark still wins.
       if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
     } else if (op.op === "drop") {
-      // A title or a placement of this bookmark rejects the drop. One of a different
-      // bookmark that only shares the path, query or url does not. A removal of that
-      // path still does: its effect stays on the path key, which this check still reads.
+      // A title, a placement, or another drop of this bookmark rejects it. A drop of a
+      // different bookmark that only shares the path, query or url does not: that floor is
+      // the "drop" effect on the shared key, and this check skips it. Absence on that key
+      // is a removal of every plain bookmark there, and it still rejects this drop.
       if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
       if (placementKeys(op.item.sig).some((key) => blocked(key, false))) return true;
       if (bookmarkOpKeys(op).some((key) => blocked(key, false, PER_BOOKMARK_EFFECTS))) return true;
@@ -873,6 +883,20 @@ export class SettingsStore {
       const landed = this.moveLandedPaths.get(op);
       const paths = landed?.length ? landed : [op.to];
       this.raiseEffectFloor(paths.map((path) => pathKey(path)), ["path"], order);
+      return;
+    }
+    if (op.op === "drop") {
+      // Drop versus drop is this bookmark, title aside. A different creation time, or a
+      // missing one against a present one, does not share the key.
+      this.raiseEffectFloor(placementKeys(op.item.sig), ["absence"], order);
+      const shared: string[] = [];
+      const own: string[] = [];
+      for (const key of bookmarkOpKeys(op)) (sharedBookmarkKey(key) ? shared : own).push(key);
+      // The shared path, query or url still rejects an older add, a path-wide removal, or an
+      // unrecorded move. The effect is not absence, so another drop of a different bookmark
+      // is not rejected with them. A group key is already one group, and keeps absence.
+      if (shared.length) this.raiseEffectFloor(shared, ["drop"], order);
+      if (own.length) this.raiseEffectFloor(own, ["absence"], order);
       return;
     }
     this.raiseEffectFloor(bookmarkOpKeys(op), effectsOf(op), order);
@@ -1038,6 +1062,25 @@ export class SettingsStore {
       // Placements too: an identical snapshot used to remember only removals, so an older removal
       // of the placed path replayed first and the placement lost its target.
       if (!absenceAndPlacementOnly || effectsOf(step.op).includes("absence") || step.op.op === "place") this.raiseBookmarkFloor(step.change, step.op, step.index);
+      // A title the snapshot holds only after a covered move floors that landed identity too.
+      // The op itself named the path from before the move. An older title that already names
+      // the destination has to meet this floor, or it replaces the title that landed.
+      // The moves are the covered ones, the same set a retarget follows. An identical snapshot
+      // does not floor titles: its batches stay and rebuild the list.
+      if (!absenceAndPlacementOnly && step.op.op === "title") {
+        const at = steps.indexOf(step);
+        const laterMoves: BookmarkOp[] = [];
+        for (let after = at + 1; after < steps.length; after++) {
+          const next = steps[after];
+          if (next.op.op === "move" && next.covered && landedOps.has(next.op)) laterMoves.push(next.op);
+        }
+        const aimed = titleAimed(step.op, laterMoves);
+        if (aimed !== step.op && titleMatches(aimed, snapshot)) {
+          const order = this.bookmarkOrder(step.change, step.op, step.index);
+          this.raiseEffectFloor(titleIdentityKeys(aimed.item.sig), ["title"], order);
+          this.raiseEffectFloor(bookmarkOpKeys(aimed), ["title"], order);
+        }
+      }
       // The group is gone, and so is every group it held. An older insert into one of them would
       // otherwise land at the root, because the target is no longer there. Every entry inside is
       // remembered too, so an older edit cannot change what the drop held: a place, a title, a
@@ -1145,7 +1188,11 @@ export class SettingsStore {
     for (const change of this.bookmarkBatches) {
       const all = bookmarkOps(change);
       const ops = all.filter((op, index) => {
-        if (contained.has(op) || consumed.has(op) || this.bookmarkOpSuperseded(change, op, index)) return false;
+        if (contained.has(op) || consumed.has(op)) return false;
+        // Judge a retargeted title at the path the snapshot holds, and keep the index it had
+        // in this batch. Moving it to the end would let it outrank the later edit it undoes.
+        const judged = retargeted.get(op) ?? op;
+        if (this.bookmarkOpSuperseded(change, judged, index)) return false;
         keptOps.add(op);
         return true;
       }).map((op) => retargeted.get(op) ?? op);
@@ -1325,7 +1372,7 @@ const parseOr = (text: string): unknown => {
 
 const bookmarkOps = (change: SharedChange): BookmarkOp[] => (Array.isArray(change.value) ? change.value as BookmarkOp[] : []);
 
-type BookmarkEffect = "title" | "placement" | "presence" | "absence" | "path";
+type BookmarkEffect = "title" | "placement" | "presence" | "absence" | "path" | "drop";
 type BookmarkOrder = { at: number; writer: string; index: number };
 
 /**
@@ -1373,8 +1420,12 @@ function effectsOf(op: BookmarkOp): BookmarkEffect[] {
   return ["path"];
 }
 
-/** Title and placement name one bookmark. A drop ignores them on a shared path, query or url. */
-const PER_BOOKMARK_EFFECTS: ReadonlySet<BookmarkEffect> = new Set(["title", "placement"]);
+/**
+ * Effects on a shared path, query or url that name one bookmark. A drop skips them and reads
+ * the bookmark's own key. Absence is not one of these: a removal clears every plain bookmark
+ * on that path.
+ */
+const PER_BOOKMARK_EFFECTS: ReadonlySet<BookmarkEffect> = new Set(["title", "placement", "drop"]);
 
 function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): boolean {
   if (landed === earlier) return true;
@@ -1383,6 +1434,9 @@ function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): bool
   if (landed === "path") return earlier === "presence" || earlier === "absence";
   // A removal would delete the titled or placed bookmark. A placement would not undo a title, or the reverse.
   if (landed === "title" || landed === "placement") return earlier === "absence";
+  // A drop on a shared path, query or url. Another drop does not consult this effect.
+  // It still beats an older add, a path-wide removal, or an unrecorded move.
+  if (landed === "drop") return earlier === "presence" || earlier === "absence" || earlier === "path";
   return false;
 }
 
@@ -1620,6 +1674,11 @@ function descendantGroupKeys(before: readonly unknown[], op: Extract<BookmarkOp,
 
 /** Path identity shared by an add, a remove, and an insert. Two placements do not conflict on it: see `placementKeys`. */
 const pathKey = (path: string, subpath?: unknown) => `path:${path}${typeof subpath === "string" && subpath ? subpath : ""}`;
+
+/** A path, query or url more than one bookmark can share. A group key is already one group. */
+function sharedBookmarkKey(key: string): boolean {
+  return key.startsWith("path:") || key.startsWith("query:") || key.startsWith("url:");
+}
 
 function itemKeys(item: Record<string, unknown>): string[] {
   if (typeof item.path === "string") return [pathKey(item.path, item.subpath)];
@@ -1896,7 +1955,11 @@ function movedEffectContained(
   return identitiesAccountedAtDestination(known, op, snapshot, subsequent);
 }
 
-/** Every remembered bookmark is at the move's destination, followed through later resolved moves. */
+/**
+ * Every remembered bookmark is at the move's destination, followed through later resolved moves.
+ * The comparison is the bookmark's identity, title aside, with or without a later contained op.
+ * A title the snapshot edited does not keep the move open.
+ */
 function identitiesAccountedAtDestination(
   identities: readonly Record<string, unknown>[],
   op: Extract<BookmarkOp, { op: "move" }>,
@@ -1904,14 +1967,10 @@ function identitiesAccountedAtDestination(
   subsequent: readonly BookmarkOp[],
 ): boolean {
   if (!identities.length || identities.some((item) => sameIdentityAt(snapshot, op.from, item))) return false;
-  if (!subsequent.length) {
-    const got = new Set(itemsWithPath(snapshot, op.to).map((item) => stableJson(item)));
-    return identities.every((item) => got.has(stableJson(item)));
-  }
   return identities.every((item) => {
     const followed = followTreePath(item, subsequent);
     const path = typeof followed.path === "string" ? followed.path : "";
-    return itemsWithPath(snapshot, path).some((candidate) => treeItemMatches(candidate, followed));
+    return !!path && itemsWithPath(snapshot, path).some((candidate) => treeItemMatches(candidate, followed));
   });
 }
 
@@ -2191,14 +2250,20 @@ function bookmarkIdentityPresent(items: readonly unknown[], sig: string): boolea
   return found;
 }
 
-function titledEffectContained(op: Extract<BookmarkOp, { op: "title" }>, snapshot: unknown[], subsequent: readonly BookmarkOp[] = []): boolean {
-  if (titleMatches(op, snapshot)) return true;
+/** The title aimed along later moves of its path. The same op when no move carries that path. */
+function titleAimed(op: Extract<BookmarkOp, { op: "title" }>, subsequent: readonly BookmarkOp[]): Extract<BookmarkOp, { op: "title" }> {
   const ident = itemFromSig(op.item.sig);
-  if (!ident || typeof ident.path !== "string") return false;
+  if (!ident || typeof ident.path !== "string") return op;
   let path = ident.path;
   for (const later of subsequent) if (later.op === "move" && later.from === path) path = later.to;
-  if (path === ident.path) return false;
-  return titleMatches({ ...op, item: { ...op.item, sig: bookmarkSignature({ ...ident, path }) } }, snapshot);
+  if (path === ident.path) return op;
+  return { ...op, item: { ...op.item, sig: bookmarkSignature({ ...ident, path }) } };
+}
+
+function titledEffectContained(op: Extract<BookmarkOp, { op: "title" }>, snapshot: unknown[], subsequent: readonly BookmarkOp[] = []): boolean {
+  if (titleMatches(op, snapshot)) return true;
+  const aimed = titleAimed(op, subsequent);
+  return aimed !== op && titleMatches(aimed, snapshot);
 }
 
 function titleMatches(op: Extract<BookmarkOp, { op: "title" }>, snapshot: unknown[]): boolean {

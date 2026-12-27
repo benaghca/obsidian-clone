@@ -349,3 +349,75 @@ Every bookmark comparison, and the identity it uses:
 - `replayBookmarkOps` for a remembered move. `sameMovedMember`. No change.
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r25
+
+r24 left three places where a conflict was decided on something other than the bookmark the op names, once a rename had aimed that bookmark somewhere else. A move whose destination already held both files was contained only when a later op was also contained, and the comparison was the whole JSON, title included, so a title the snapshot had edited kept the move open and the open title never followed it. A title that was still open was checked against the path it named before the covered move aimed it, so a clear at the destination lost and the old title came back. A drop recorded absence on the path, query, or url, so a covered drop of one bookmark rejected an older drop of a different bookmark that only shared that key.
+
+A fourth gap showed up in the same pass. A title the snapshot contains only after a covered move floored the identity the op named, the path from before the move. An older title whose signature already named the destination did not meet that floor, and it replaced the title that had landed. The floor is now raised on the landed identity as well, at the op's own order. An identical snapshot still does not floor titles.
+
+The decision points, and whether each one compares the bookmark after any retarget. Path-wide means the op really does rewrite every plain bookmark on the path.
+
+Effect pairs in `effectSupersedes`. The pair is not the identity. The key that carries the effect is. The same effect wins. Then:
+
+- `presence` beats `absence` and `path`. An add or an insert. The key is the path, query, url, or group. A second file at a path is the same insert, so the path key is path-wide on purpose.
+- `absence` beats `presence` and `path`. A removal. It deletes every plain bookmark on the path, so the path key is path-wide. A drop no longer raises this effect on a shared path, query, or url.
+- `path` beats `presence` and `absence`. A remembered move raises it on the chain, which is the bookmark. A move with no chain raises it on the path, which is path-wide.
+- `title` beats `absence` only. Title versus title is the same effect on `title-id`. It does not beat a placement.
+- `placement` beats `absence` only. Placement versus placement is the same effect on `kind`. It does not beat a title.
+- `drop` beats `presence`, `absence`, and `path`. It does not beat a title or a placement. No op's own effect list is `drop`, and a drop skips this effect on a shared key, so drop versus drop is not this pair. New (r25).
+
+Where one op rejects another. `uncoveredBookmarkBatches` drops what the snapshot contains, then calls `bookmarkOpSuperseded` with the retargeted title and the index the op had in its batch. `hearBookmark` calls the same check on the signature the writer sent. A heard op is not aimed: the move that would aim it is already gone from the batches, and strict apply does not put a title onto a path the signature does not name. A title that already names the landed path still meets the floor raised there.
+
+- A remembered move. `rename-chain`, effect `path`. One key for the move that started the chain. A different bookmark does not share it. Judged on the move itself. There is no retarget. No change (r21).
+- A move with nothing recorded. `path` on both ends. The op renames every file there. Path-wide. No change.
+- A title. `title-id` of the signature the caller passes. During adoption that is the signature after the covered move has aimed it, and the index stays the one the batch delivered, so a later clear of that bookmark still wins. Fixed (r25). The path key is not read for another title. It still carries the title, so an older removal of the path the title names loses.
+- A drop. `title-id`, then the placement key, then `bookmarkOpKeys` with `title`, `placement`, and `drop` skipped. The placement key carries absence for this bookmark, title aside, so another drop of this bookmark loses, and so does a placement of it. A drop of a different bookmark shares the path, query, or url only as effect `drop`, which this check skips. Absence left on that shared key is a removal of every plain bookmark there, and it still rejects the drop. Fixed (r25).
+- An add, a remove, an insert, or a place. `bookmarkOpKeys`. An add, a remove, and a file insert are path-wide: the op names a path, and a second file there is the same insert. A place is `kind`, creation time and every field but the title, path included. A place is not retargeted. The kind includes the path, and a stale place does not find the bookmark that has left it. No change.
+- `destinationRemovalKey`. The group's creation time, absence only, and a placement is rejected there too. A group drop still raises absence on `group:`. A different group does not share it. No change.
+- `moveMemberPathSuperseded`. `member-path-chain` for the chain and the path the move left, or `member-path` when nothing was recorded. The unrecorded move is path-wide. No change.
+- `descendantMutationKeys`. `member:` plus the kind signature for a title, a drop, or a place of an entry a drop took. `member-plain` for a removal, which is path-wide. A drop of a descendant is still rejected here, not through the shared path key. No change.
+- A title of a group the drop removed. The group's absence key. No change.
+
+Floors a contained op raises. The order is the op's own, including when the floor is copied onto the landed identity.
+
+- A move. `rename-chain` and the path the bookmarks landed on. An intermediate path is not floored. No change.
+- A drop. Absence on the placement key, so drop versus drop is this bookmark. Effect `drop` on a shared path, query, or url, so an older add, a path-wide removal, or an unrecorded move of that key still loses. Absence stays on a key that is already one bookmark: a group, or a signature that did not parse. The shared key no longer carries absence. Fixed (r25). `formerDescendantFloors` and `carriedMemberPathFloors` are unchanged, and a gap still stops both walks.
+- A title. The path, query, or url, and `title-id`, of the signature the op named. When the snapshot holds that title only after a later covered move, the same two floors are raised again for the identity the move landed, at this op's order. An older title that already names the destination meets that floor. An identical snapshot does not do this: its batches stay and rebuild the list. Fixed (r25).
+- A place. `kind`, and the path, effect `placement`. Not copied onto a later path. No change.
+- An identical snapshot. Removals, placements, and drops. A drop is included because its own effect list is absence, and the drop branch runs whenever a floor is raised. Titles are not floored. No change.
+
+Containment. This decides whether the op leaves the batch. It is not a second supersession.
+
+- A move's destination. Each remembered bookmark, title aside (`treeItemMatches`), followed through later contained moves. No later op is a follow that changes nothing, so the comparison is the same either way. The source still being occupied uses `sameIdentityAt`, which also ignores the title. A title the snapshot edited does not keep the move open. Fixed (r25). `createdByMove` still uses the whole JSON to see which items appeared at the destination. That records who the move carried. It does not reject another op.
+- A title. `titleMatches` on `sameTitleIdentity`, and the same match after `titleAimed` follows later contained moves of that path. The identity is copied onto the landed path. A different creation time does not follow. No change to the match (r24). `titleAimed` is the helper both containment and the extra floor use (r25).
+- A removal. No plain bookmark left at the path. Path-wide. No change.
+- An add or an insert. The introduced entry, followed through later moves. An add treats a missing creation time as the file that is there: that is how an add applies, and tightening it would keep an add the writer will not apply. An insert uses `sameBookmark`, which ignores a file's creation time, because a second file at that path is the same insert. No change.
+- A drop. `bookmarkIdentityPresent`. The bookmark, title aside, path included. It is not retargeted. Aiming a drop at the path the snapshot still holds would delete the file that the move carried. No change.
+- A place. The list after replay equals the snapshot. The place is not retargeted. A later contained op is replayed with it, and a rename is rewound first so the place can find the entry by the path it had then. No change.
+- `effectsContained` treating a changed list as the only candidate, apart from a remembered move that moved nothing this time. That is whether the op changed the window's list. It is not an identity conflict. No change.
+
+Consumption and retarget.
+
+- `movesConsumedByCoveredRemoval` asks `identitiesAccountedAtDestination`. A title difference no longer keeps that move open. The move landed. It follows from the containment fix (r25).
+- `returnedOnRecord` and the removal evidence. The bookmark's creation identity and the chain that carried it. A different file with the same creation time, or with none, is not a return. No change.
+- `retargetTitleAfterMoves`. Only a title the snapshot does not contain. The covered moves are the ones containment kept. The signature follows them only when this identity is gone from the old path and present at the new one. Supersession then sees that signature, and the op keeps its index. A clear later in the same batch still beats the title. Fixed (r25). Places and drops are not retargeted.
+
+Regressions that failed on the store r24 left, and the guards that already passed there.
+
+Failed before this round:
+
+- An identical title follows a covered rename when nothing is added after the move. Both files end at Z, the title only on the second, and the first stayed untitled.
+- A covered clear after a rename rejects the older title, judged at the destination. The clear is its own batch. "Old" came back.
+- A clear later in the same batch still beats the older title after the rename aims it. The index is the one the batch delivered. "Old" came back.
+- A title made before a covered rename floors the destination against an older title already aimed there. The delivered title named Z and replaced the one that had landed.
+- A covered drop of one file does not reject an older drop of the other file at that path. The same for a file with no creation time, for two searches that share a query, and for two pages that share an address. The older drop was rejected and the other bookmark stayed.
+
+Already passed, and they still have to:
+
+- An older title retargeted onto Z still loses to the newer title made before the rename. Checking the retargeted signature without also flooring that identity would let the older title win.
+- An older drop of the same file still loses to the covered drop once that file returns. The absence floor is on the placement key. The shared `drop` effect is skipped, so forgetting the placement floor would delete the file on its return.
+- A path-wide removal still rejects an older drop, including after that file returns.
+- A covered drop still rejects an older removal and an unrecorded move of that path, and a covered drop of the only file still rejects an older add of that path.
+
+`heard()` was left as r21 fixed it.
