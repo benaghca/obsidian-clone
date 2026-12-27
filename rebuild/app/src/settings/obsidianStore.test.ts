@@ -8145,6 +8145,41 @@ test("one survivor does not retire two renames that converge on its path when th
   await convergingRenamesDoNotShareOneSurvivor(1);
 });
 
+// Alpha at X and "Alpha " at Y. The titles differ only by a trailing space.
+// The creation times match, or both are missing. Rename both to Z, then flush.
+// Adopt only Beta at Z. The trimmed titles used to share one row, so Beta retired
+// both renames. Adopting the two files back on their own paths moves both to Z,
+// each under the spelling it had.
+async function trimTwinRenamesDoNotShareOneSurvivor(shared?: number) {
+  const alpha = bm("X.md", "Alpha", shared);
+  const twin = bm("Y.md", "Alpha ", shared);
+  await runChain([alpha, twin], async (api) => {
+    api.move("X.md", "Z.md");
+    api.move("Y.md", "Z.md");
+    await api.flush();
+    const onlyBeta = [bm("Z.md", "Beta", shared)];
+    await api.adopt(onlyBeta);
+    api.expectDisk(onlyBeta);
+    api.expectScreen(onlyBeta);
+    const stale = [alpha, twin];
+    await api.adopt(stale);
+    api.expectDisk(stale);
+    api.expectScreen([bm("Z.md", "Alpha", shared), bm("Z.md", "Alpha ", shared)]);
+  });
+}
+
+test("a trim of a title does not let one survivor retire two converging renames", async () => {
+  // Neither file has a creation time. "Alpha" and "Alpha " used to become one
+  // row, and Beta closed both renames.
+  await trimTwinRenamesDoNotShareOneSurvivor();
+});
+
+test("a trim of a title does not let one survivor retire two converging renames when the creation time matches", async () => {
+  // The same pair. Both files are created at 1. The trailing space still keeps
+  // them two rows, and one entry cannot close both.
+  await trimTwinRenamesDoNotShareOneSurvivor(1);
+});
+
 // Two bookmarks titled Alpha, created apart, and an unrelated Beta that shares
 // the second Alpha's creation time. Rename X to Z and flush. A snapshot retitles
 // the first Alpha to Beta. The pair is remembered for that Alpha only. A later
@@ -8240,7 +8275,9 @@ test("a remembered title link does not transfer a title from a missing creation 
 // other rolls are a rename, a round trip, a drop, a title, a flush, or a stale
 // checkpoint. A rename can send a second path to the same destination, so two
 // moves converge. A title can copy the name of a bookmark whose creation time
-// differs. The changed file relocates a bookmark, omits one and then adopts a
+// differs. Two ids can also differ only by the spaces around a title: even
+// seeds pad one initial title, and a changed file can retitle to a trim of
+// another id, without an extra draw. The changed file relocates a bookmark, omits one and then adopts a
 // checkpoint that still has that bookmark on the path a pending rename left,
 // retitles one outside Grove, parks an unrelated bookmark and the rename's own
 // bookmarks on the path that rename left, gives an unrelated bookmark the title
@@ -8390,10 +8427,11 @@ function oracleAccounted(id: number, fromIndex: number, snapshot: readonly Oracl
   const own = oracleKnownTitles(id, self.title, ops);
   if (own.includes(mark.title)) return true;
   const path = mark.path;
-  // One row per recorded title. Clustering joins a bookmark across moves only
-  // when the recorded title matches, so the same id under two titles is two
-  // rows. One entry does not choose between them (seed 1594). Two bookmarks
-  // of one creation time are two rows as well (seed 1156).
+  // One row per recorded spelling. Clustering joins a bookmark across moves
+  // only when that spelling matches and the moves are one chain, so the same
+  // id under two titles is two rows. A trim of a title is a different row.
+  // One entry does not choose between them (seed 1594). Two bookmarks of one
+  // creation time are two rows as well (seed 1156).
   const rows: { id: number; title: string; titles: string[] }[] = [];
   for (let index = 0; index < ops.length; index++) {
     const op = ops[index];
@@ -8738,6 +8776,16 @@ async function runBookmarkOracleSeed(seed: number) {
     const ctime = ctimes[id];
     marks.push({ id, title: freshTitle(), path: id < 2 ? paths[0] : paths[pick(paths.length)], ...(ctime === undefined ? {} : { ctime }) });
   }
+  // Two ids differ only by the spaces around one title. The host and the side
+  // come from the seed, so this does not draw and the later steps stay put.
+  if (marks.length > 1 && seed % 2 === 0) {
+    const host = marks[seed % marks.length];
+    const donor = marks[(seed + 1) % marks.length];
+    if (host && donor && host.id !== donor.id) {
+      const trimmed = donor.title.trim() || donor.title;
+      host.title = seed % 4 === 0 ? `${trimmed} ` : ` ${trimmed}`;
+    }
+  }
   let diskMarks: OracleMark[] = marks.map((mark) => ({ ...mark }));
   let ops: OracleOp[] = [];
   let lane: OracleOp[] = [];
@@ -8876,7 +8924,14 @@ async function runBookmarkOracleSeed(seed: number) {
         const mark = addressed(marks[pick(marks.length)]);
         const ref = screenRef(mark);
         const donors = marks.filter((candidate) => candidate.id !== mark.id && (candidate.ctime ?? null) !== (mark.ctime ?? null) && candidate.title !== mark.title);
-        const title = donors.length && pick(4) === 0 ? donors[pick(donors.length)].title : freshTitle();
+        // A title edit stores the trimmed spelling. The donor keeps its own
+        // spaces, so the two ids still differ by that trim.
+        let title = "";
+        if (donors.length && pick(4) === 0) {
+          const copied = donors[pick(donors.length)]?.title ?? "";
+          title = copied.trim() || copied;
+        }
+        if (!title) title = freshTitle();
         settings.editBookmarks([{ op: "title", item: ref, title }]);
         const titled = {
           kind: "title" as const,
@@ -8943,7 +8998,19 @@ async function runBookmarkOracleSeed(seed: number) {
           continue;
         } else if (kind === 2) {
           const mark = changed[pick(changed.length)];
-          mark.title = freshTitle();
+          const donors = changed.filter((candidate) => candidate.id !== mark.id);
+          let title = freshTitle();
+          // The fresh title is still consumed. On every third seed the planted
+          // title is only a trim of another id, chosen from the step.
+          if (seed % 3 === 0 && donors.length) {
+            const donor = donors[step % donors.length];
+            const trimmed = donor?.title.trim() || donor?.title || title;
+            const leading = (seed + step) % 2 === 0;
+            title = leading ? ` ${trimmed}` : `${trimmed} `;
+            if (title === donor?.title || title === mark.title) title = leading ? `${trimmed} ` : ` ${trimmed}`;
+            if (title === donor?.title || title === mark.title) title = `${trimmed}  `;
+          }
+          mark.title = title;
           log.push(`changed title ${mark.id} ${mark.title}`);
         } else if (kind === 4) {
           const groups = pendingMoves

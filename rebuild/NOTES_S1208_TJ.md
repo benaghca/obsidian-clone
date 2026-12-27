@@ -849,3 +849,27 @@ The named regressions, each checked on disk and on screen:
 - One survivor does not retire two renames that converge on its path. Both creation times missing, and both created at 1. Adopting only Beta leaves both renames open. Adopting both back on their own paths moves both.
 - A remembered title link stays on the identity it was learned for. The other creation time, and a missing creation time against a present one, do not take it.
 - Oracle seeds 691, 784, 1008, 1091, 1156, 1321, 1433, 1594, 1597, 1839, 1847 and 1964 stay agreed with the store.
+
+## Reconciliation r37
+
+The r36 review confirmed both r35 findings, confirmed the chain bridge, and agreed with the model corrections. It found one more.
+
+Independent renames that converge on one path could still share a survivor when their recorded titles matched after trimming. Alpha at X and "Alpha " at Y, creation times equal or both missing. Rename both to Z and flush. Adopt a snapshot with only Beta at Z. `clusterArrivalClaims` joined the two claims because the trimmed titles were equal, and it never asked whether the moves were one chain. The single row took Beta as its unique retitle, and both renames retired. The stale list then left both files where they started.
+
+A claim joins another claim's row only when the recorded spelling is the same and the moves show continuity. Continuity means the earlier move's lineage still includes the later move, or the chain walked from the path that earlier move left already includes it (`arrivalClaimsShareChain`). A trim is a different spelling, so it does not join. The same spelling on two moves that do not continue each other stays two rows as well. Two steps of one chain that recorded one spelling still share the entry. Adopting Beta leaves both renames open. Adopting the two files back on their own paths moves each to Z under the spelling it had. The disk stays the adopted list.
+
+The spelling a move or a snapshot recorded is what tells bookmarks apart. `shownTitle` stays the trimmed result a title edit stores. A chain that renamed a recorded spelling still accepts that result, and it does not accept another bookmark whose title only trims to the same word. The same split is used wherever a normalized title was standing in for identity across bookmarks: strangers and the titles a pending edit gives them, the identities a move retains, arrival and replay title lists, the strict weight, who a move carries, removal and drop matching, and the drop's path floor. A blank title is still absent on that floor. Any other spelling stays, so the floor does not retire the trim.
+
+The oracle now builds titles that differ only by that trim, and it does not draw to do it. Even seeds pad one initial title with a leading or trailing space around another id's title. Every third seed can plant an external retitle that is only a trim of another id. A title edit that copies a donor stores the trimmed spelling, which is what the edit writes, and the donor keeps its spaces. Seeds 1 through 440 stay the default run. A scan from 441 through 2000 agreed with the store, so no seed was added to the pinned list. The r16 through r36 regressions still hold, including seeds 691, 784, 1008, 1091, 1156, 1321, 1433, 1594, 1597, 1839, 1847 and 1964.
+
+Where a bookmark is compared, beyond r36:
+
+- `recordedTitle`. The spelling a move or a snapshot stored. A trim of it is a different bookmark. `shownTitle` is only the result a title edit stores.
+- `arrivalClaimsShareChain`, `clusterArrivalClaims`. Same spelling and one chain share a row. Anything else stays two rows in the one assignment.
+- `strangersIn`, `retainedStrangers`, `strangerTitles`, `expandStrangerTitles`, `isRecordedStranger`, `retainedMoveIdentities`. The recorded spelling tells the known file from the one the move carried.
+- `titlesAfterMoves`, `replayTitleChain`, `arrivalTitleChain`, `strictTitleWeight`. The list starts at the recorded spelling and continues with the trimmed result of each title edit.
+- `sameIdentityAt`, `bookmarkOnPaths`, `carriesRecordedTitle`, `removalTakes`, `coveredCopy`, `titleAtRemoval`, `removalEvidenceTakes`, `dropArrivesByEarlierEdit`, `dropTargetPresent`, `dropPathKey`. A sibling that only trims to the same word is not this bookmark.
+
+The named regression, checked on disk and on screen:
+
+- A trim of a title does not let one survivor retire two converging renames. Both creation times missing, and both created at 1. Adopting only Beta leaves both renames open. Adopting both back on their own paths moves both, each under its own spelling.

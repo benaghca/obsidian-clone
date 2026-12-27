@@ -528,13 +528,13 @@ export class SettingsStore {
       let added = false;
       for (const item of known) {
         const paths = chainPathsAfter(item, step.op, steps, index, steps.length, identities);
-        let title = shownTitle(item.title);
+        let title = recordedTitle(item.title);
         const seen = new Set<string>([title]);
         for (let later = index + 1; later < steps.length; later++) {
           const next = steps[later]?.op;
           if (!next || next.op !== "title" || !contained.has(next)) continue;
           const named = itemFromSig(next.item.sig);
-          if (!named || shownTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
+          if (!named || recordedTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
           const namedPath = typeof named.path === "string" ? named.path : "";
           if (namedPath && !paths.has(namedPath)) continue;
           const result = shownTitle(next.title);
@@ -1087,10 +1087,11 @@ export class SettingsStore {
    * Earliest recorded move of this bookmark. The list walk stops when the file
    * was already at the path a rename left, so a later step looks like a new chain
    * and its floor misses the rename that still remembers the bookmark. Following
-   * the recorded moves, same creation time and same title, keeps that rename on
-   * the chain the landing floors. A different bookmark that only arrives on a
-   * path this chain already reaches does not join, so its rename does not take
-   * the chain key the landing floors.
+   * the recorded moves, same creation time and same recorded title, keeps that
+   * rename on the chain the landing floors. The spelling is the title: a trim
+   * of it is a different bookmark and does not bridge. A different bookmark that
+   * only arrives on a path this chain already reaches does not join, so its
+   * rename does not take the chain key the landing floors.
    */
   private recordedChainRoot(
     steps: readonly ReplayStep[],
@@ -1098,7 +1099,7 @@ export class SettingsStore {
     item: Record<string, unknown>,
     fallback: BookmarkOp,
   ): BookmarkOp {
-    const titled = shownTitle(item.title);
+    const titled = recordedTitle(item.title);
     const start = steps[index]?.op.op === "move" ? steps[index].op.from : "";
     // The chain already rejects an arrival from outside while this bookmark
     // reached the same path. Same creation time and an empty title still match
@@ -1113,14 +1114,14 @@ export class SettingsStore {
         const op = steps[earlier]?.op;
         if (!op || op.op !== "move" || op.to !== path || !chain.moves.has(op)) continue;
         const known = this.movedAs.get(op);
-        if (!known?.some((made) => sameCreatedBookmark(made, item) && shownTitle(made.title) === titled)) continue;
+        if (!known?.some((made) => sameCreatedBookmark(made, item) && recordedTitle(made.title) === titled)) continue;
         found = earlier;
         break;
       }
       if (found < 0) break;
       const prior = steps[found];
       if (!prior || prior.op.op !== "move") break;
-      const priorItem = (this.movedAs.get(prior.op) ?? []).find((made) => sameCreatedBookmark(made, item) && shownTitle(made.title) === titled);
+      const priorItem = (this.movedAs.get(prior.op) ?? []).find((made) => sameCreatedBookmark(made, item) && recordedTitle(made.title) === titled);
       const lineage = priorItem ? carryLineage(steps, found, priorItem, this.movedAs) : [];
       root = lineage[0]?.op ?? prior.op;
       cursor = found;
@@ -1397,17 +1398,17 @@ export class SettingsStore {
 
   /** Title `root` recorded for `item`. A later title of that same bookmark maps back to it. */
   private chainTitle(root: BookmarkOp, item: Record<string, unknown>, steps: readonly { op: BookmarkOp }[]): string {
-    const current = shownTitle(item.title);
+    const current = recordedTitle(item.title);
     if (root.op !== "move") return current;
     const known = this.movedAs.get(root);
     if (!known?.length) return current;
     const same = known.filter((made) => sameCreatedBookmark(made, item));
     if (!same.length) return current;
-    if (same.some((made) => shownTitle(made.title) === current)) return current;
-    if (same.length === 1) return shownTitle(same[0]?.title);
+    if (same.some((made) => recordedTitle(made.title) === current)) return current;
+    if (same.length === 1) return recordedTitle(same[0]?.title);
     const edges = this.chainTitleEdges(item, steps);
-    const linked = same.filter((made) => titleReachable(shownTitle(made.title), current, edges));
-    if (linked.length === 1) return shownTitle(linked[0]?.title);
+    const linked = same.filter((made) => titleReachable(recordedTitle(made.title), current, edges));
+    if (linked.length === 1) return recordedTitle(linked[0]?.title);
     return current;
   }
 
@@ -1428,7 +1429,7 @@ export class SettingsStore {
       if (op.op !== "title") continue;
       const named = itemFromSig(op.item.sig);
       if (!named || !sameCreatedBookmark(named, item)) continue;
-      edges.push([shownTitle(named.title), shownTitle(op.title)]);
+      edges.push([recordedTitle(named.title), shownTitle(op.title)]);
     }
     for (const pairs of this.titleLinks.values()) {
       for (const pair of pairs) {
@@ -2086,7 +2087,7 @@ function titleLinkOf(item: Record<string, unknown>, source: string, result: stri
   const link: TitleLink = {
     source,
     result,
-    recorded: shownTitle(item.title),
+    recorded: recordedTitle(item.title),
     type: typeof item.type === "string" ? item.type : "",
     subpath: typeof item.subpath === "string" ? item.subpath : "",
   };
@@ -2105,7 +2106,7 @@ function titleLinkOrigin(link: TitleLink): Record<string, unknown> {
 /** True when `link` was learned for `item`: same creation time, and the title the move recorded. */
 function titleLinkMatches(link: TitleLink, item: Record<string, unknown>): boolean {
   const origin = titleLinkOrigin(link);
-  return sameCreatedBookmark(origin, item) && shownTitle(origin.title) === shownTitle(item.title);
+  return sameCreatedBookmark(origin, item) && recordedTitle(origin.title) === recordedTitle(item.title);
 }
 
 function sameTitleLink(a: TitleLink, b: TitleLink): boolean {
@@ -2205,9 +2206,9 @@ function strangersIn(
     if (!carried.some((item) => sameCreatedBookmark(candidate, item))) return;
     // A pending title already renamed this carried bookmark in the reconstruction.
     // That name is the bookmark, not a sibling the move knew under another title.
-    const title = shownTitle(candidate.title);
+    const title = recordedTitle(candidate.title);
     if (carried.some((item) => sameCreatedBookmark(candidate, item) && strangerTitles(item, titleOps).includes(title))) return;
-    if (found.some((old) => sameCreatedBookmark(old, candidate) && shownTitle(old.title) === title)) return;
+    if (found.some((old) => sameCreatedBookmark(old, candidate) && recordedTitle(old.title) === title)) return;
     found.push({ ...candidate });
   });
   return found;
@@ -2221,7 +2222,7 @@ function retainedStrangers(
   if (!prior?.length) return seen.map((item) => ({ ...item }));
   const kept = prior.map((item) => ({ ...item }));
   for (const candidate of seen) {
-    if (kept.some((old) => sameCreatedBookmark(old, candidate) && shownTitle(old.title) === shownTitle(candidate.title))) continue;
+    if (kept.some((old) => sameCreatedBookmark(old, candidate) && recordedTitle(old.title) === recordedTitle(candidate.title))) continue;
     kept.push({ ...candidate });
   }
   return kept;
@@ -2263,10 +2264,10 @@ function retainedMoveIdentities(
       kept.push(...group.prior.map((item) => ({ ...item })));
       continue;
     }
-    const priorTitles = group.prior.map((item) => shownTitle(item.title));
+    const priorTitles = group.prior.map((item) => recordedTitle(item.title));
     const renamed: Record<string, unknown>[] = [];
     for (const item of group.created) {
-      const title = shownTitle(item.title);
+      const title = recordedTitle(item.title);
       const at = priorTitles.indexOf(title);
       if (at < 0) renamed.push(item);
       else {
@@ -2276,8 +2277,9 @@ function retainedMoveIdentities(
     }
     if (renamed.length === 1 && priorTitles.length === 1) {
       // The reconstruction showed one new title for the one bookmark of this
-      // creation time. The recorded title stays, so a later move still carries
-      // the stale name. The pair is remembered by the caller.
+      // creation time. The recorded spelling stays, so a later move still carries
+      // the stale name. A trim of that spelling is a different bookmark. The pair
+      // is remembered by the caller.
       const createdItem = renamed[0];
       const oldTitle = priorTitles[0] ?? "";
       if (!createdItem) continue;
@@ -2285,8 +2287,8 @@ function retainedMoveIdentities(
       if (oldTitle) keptItem.title = oldTitle;
       else delete keptItem.title;
       kept.push(keptItem);
-      const observed = shownTitle(createdItem.title);
-      const priorItem = group.prior.find((old) => shownTitle(old.title) === oldTitle);
+      const observed = recordedTitle(createdItem.title);
+      const priorItem = group.prior.find((old) => recordedTitle(old.title) === oldTitle);
       if (priorItem && observed !== oldTitle) links?.push(titleLinkOf(priorItem, oldTitle, observed));
       continue;
     }
@@ -2295,7 +2297,7 @@ function retainedMoveIdentities(
       continue;
     }
     for (const title of priorTitles) {
-      const item = group.prior.find((old) => shownTitle(old.title) === title);
+      const item = group.prior.find((old) => recordedTitle(old.title) === title);
       if (item) kept.push({ ...item });
     }
   }
@@ -2340,8 +2342,8 @@ function inheritedMoveIdentities(
  * creation time, or shares having none, is not this bookmark still waiting.
  */
 function sameIdentityAt(items: readonly unknown[], path: string, moved: Record<string, unknown>): boolean {
-  const title = shownTitle(moved.title);
-  return itemsWithPath(items, path).some((candidate) => sameMovedMember(candidate, moved, path) && shownTitle(candidate.title) === title);
+  const title = recordedTitle(moved.title);
+  return itemsWithPath(items, path).some((candidate) => sameMovedMember(candidate, moved, path) && recordedTitle(candidate.title) === title);
 }
 
 type ReplayStep = { op: BookmarkOp; before: unknown[]; after: unknown[] };
@@ -2638,12 +2640,12 @@ function chainPaths(drop: CoveredRemoval, member: CoveredIdentity): Set<string> 
  * come back, even on a path this chain recorded.
  */
 function bookmarkOnPaths(items: readonly unknown[], item: Record<string, unknown>, paths: ReadonlySet<string>): boolean {
-  const title = shownTitle(item.title);
+  const title = recordedTitle(item.title);
   let found = false;
   walkBookmarkItems(items, (got) => {
     const path = typeof got.path === "string" ? got.path : "";
     if (!paths.has(path)) return;
-    if (!sameMovedMember(got, item, path) || shownTitle(got.title) !== title) return;
+    if (!sameMovedMember(got, item, path) || recordedTitle(got.title) !== title) return;
     found = true;
   });
   return found;
@@ -2674,9 +2676,20 @@ function returnedOnRecord(prior: readonly CoveredRemoval[] | undefined, move: Bo
   return false;
 }
 
-/** The title a bookmark shows. A missing title and a blank one are the same. */
+/**
+ * The title a title edit stores. The edit trims, so a missing title and a blank
+ * one are the same. This is the applied result, not the spelling a move recorded.
+ */
 function shownTitle(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * The spelling a move or a snapshot recorded. A trim of it is a different
+ * bookmark. A missing title and an empty one are the same; a title of spaces is not.
+ */
+function recordedTitle(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 /**
@@ -2738,7 +2751,7 @@ function titlesFrom(start: string, edges: readonly (readonly [string, string])[]
  */
 function titlesAfterMoves(item: Record<string, unknown>, subsequent: readonly BookmarkOp[], carried?: CarriedByMove): string[] {
   const titles: string[] = [];
-  let title = shownTitle(item.title);
+  let title = recordedTitle(item.title);
   let path = typeof item.path === "string" ? item.path : "";
   const origin = path;
   titles.push(title);
@@ -2752,7 +2765,7 @@ function titlesAfterMoves(item: Record<string, unknown>, subsequent: readonly Bo
     if (!ident || !sameCreatedBookmark(ident, item)) continue;
     const named = typeof ident.path === "string" ? ident.path : "";
     if (named && named !== path && named !== origin) continue;
-    if (shownTitle(ident.title) !== title) continue;
+    if (recordedTitle(ident.title) !== title) continue;
     title = shownTitle(op.title);
     if (!titles.includes(title)) titles.push(title);
   }
@@ -2773,9 +2786,9 @@ function replayTitleChain(
   for (const op of pending ?? []) {
     const named = itemFromSig(op.item.sig);
     if (!named || !sameCreatedBookmark(named, item)) continue;
-    edges.push([shownTitle(named.title), shownTitle(op.title)]);
+    edges.push([recordedTitle(named.title), shownTitle(op.title)]);
   }
-  return titlesFrom(shownTitle(item.title), edges);
+  return titlesFrom(recordedTitle(item.title), edges);
 }
 
 /**
@@ -2791,7 +2804,7 @@ function arrivalTitleChain(
   links: readonly TitleLink[] | undefined,
 ): string[] {
   const forward = titlesAfterMoves(item, subsequent, carried);
-  const preferred = forward[forward.length - 1] ?? shownTitle(item.title);
+  const preferred = forward[forward.length - 1] ?? recordedTitle(item.title);
   const edges: [string, string][] = [];
   for (let index = 1; index < forward.length; index++) edges.push([forward[index - 1] ?? "", forward[index] ?? ""]);
   for (const link of links ?? []) {
@@ -2882,7 +2895,7 @@ function maximumWeightAssignment(weights: readonly (readonly number[])[]): Map<n
 /** Weight 2 when the entry shows the preferred title, 1 for another title in the chain, 0 otherwise. */
 function strictTitleWeight(identity: Record<string, unknown>, titles: readonly string[], entry: Record<string, unknown>): number {
   if (!sameCreatedBookmark(identity, entry)) return 0;
-  const at = titles.indexOf(shownTitle(entry.title));
+  const at = titles.indexOf(recordedTitle(entry.title));
   if (at < 0) return 0;
   return at === 0 ? 2 : 1;
 }
@@ -2967,8 +2980,8 @@ function matchIdentitiesOneToOne(
  */
 function isRecordedStranger(candidate: Record<string, unknown>, strangers: readonly Record<string, unknown>[] | undefined): boolean {
   if (!strangers?.length) return false;
-  const title = shownTitle(candidate.title);
-  return strangers.some((known) => sameCreatedBookmark(known, candidate) && shownTitle(known.title) === title);
+  const title = recordedTitle(candidate.title);
+  return strangers.some((known) => sameCreatedBookmark(known, candidate) && recordedTitle(known.title) === title);
 }
 
 /**
@@ -2979,14 +2992,14 @@ function isRecordedStranger(candidate: Record<string, unknown>, strangers: reado
  * creation time does not lend its names.
  */
 function strangerTitles(stranger: Record<string, unknown>, titleOps: readonly Extract<BookmarkOp, { op: "title" }>[]): string[] {
-  const titles = new Set<string>([shownTitle(stranger.title)]);
+  const titles = new Set<string>([recordedTitle(stranger.title)]);
   let grew = true;
   while (grew) {
     grew = false;
     for (const op of titleOps) {
       const named = itemFromSig(op.item.sig);
       if (!named || !sameCreatedBookmark(named, stranger)) continue;
-      const from = shownTitle(named.title);
+      const from = recordedTitle(named.title);
       const to = shownTitle(op.title);
       if (titles.has(from) && !titles.has(to)) {
         titles.add(to);
@@ -3007,8 +3020,8 @@ function expandStrangerTitles(
   const out: Record<string, unknown>[] = [];
   for (const stranger of strangers) {
     for (const title of strangerTitles(stranger, titleOps)) {
-      if (out.some((old) => sameCreatedBookmark(old, stranger) && shownTitle(old.title) === title)) continue;
-      out.push(title === shownTitle(stranger.title) ? stranger : { ...stranger, title });
+      if (out.some((old) => sameCreatedBookmark(old, stranger) && recordedTitle(old.title) === title)) continue;
+      out.push(title === recordedTitle(stranger.title) ? stranger : { ...stranger, title });
     }
   }
   return out;
@@ -3055,13 +3068,49 @@ function identitiesOfStep(
 }
 
 /**
- * Claims that are one bookmark across moves share a row.
- * The recorded title and the creation time are that bookmark. Two steps of one
- * chain then take one entry. Two bookmarks on different moves stay two rows,
- * even when a later title of one is the same word as a title of the other.
- * Claims of one move stay separate: that move already recorded them apart.
+ * The two claims are steps of one recorded chain.
+ * The earlier move's lineage includes the later one, or the chain walked from
+ * the path that earlier move left already includes it. A move that only
+ * converges on the destination does not. Callers have already required the
+ * same spelling: a co-passenger whose title only trims to the same word does
+ * not join.
  */
-function clusterArrivalClaims(claims: readonly ArrivalClaim[]): ArrivalClaim[][] {
+function arrivalClaimsShareChain(
+  left: ArrivalClaim,
+  right: ArrivalClaim,
+  steps: readonly ReplayStep[],
+  carried: CarriedByMove | undefined,
+): boolean {
+  if (left.op.op !== "move" || right.op.op !== "move") return false;
+  const leftAt = steps.findIndex((step) => step.op === left.op);
+  const rightAt = steps.findIndex((step) => step.op === right.op);
+  if (leftAt < 0 || rightAt < 0 || leftAt === rightAt) return false;
+  const earlier = leftAt < rightAt ? leftAt : rightAt;
+  const later = leftAt < rightAt ? rightAt : leftAt;
+  const earlierClaim = leftAt < rightAt ? left : right;
+  const laterOp = steps[later]?.op;
+  if (!laterOp || laterOp.op !== "move") return false;
+  if (carryLineage(steps, earlier, earlierClaim.item, carried).some((step) => step.op === laterOp)) return true;
+  const from = steps[earlier]?.op.op === "move" ? steps[earlier].op.from : "";
+  const chain = bookmarkChain(steps, earlierClaim.item, from, carried);
+  return chain.moves.has(laterOp);
+}
+
+/**
+ * Claims that are one bookmark across moves share a row.
+ * The recorded spelling and the creation time are that bookmark, and the moves
+ * have to be one chain. Two steps of that chain then take one entry. Two
+ * bookmarks stay two rows, including when their titles match after trimming
+ * and including when a later title of one is the same word as a title of the
+ * other. The same spelling on two moves that do not continue each other stays
+ * two rows as well. Claims of one move stay separate: that move already
+ * recorded them apart.
+ */
+function clusterArrivalClaims(
+  claims: readonly ArrivalClaim[],
+  steps: readonly ReplayStep[],
+  carried: CarriedByMove | undefined,
+): ArrivalClaim[][] {
   const parent = claims.map((_, index) => index);
   const find = (index: number): number => {
     let root = index;
@@ -3085,7 +3134,8 @@ function clusterArrivalClaims(claims: readonly ArrivalClaim[]): ArrivalClaim[][]
       const b = claims[right];
       if (!a || !b || a.op === b.op) continue;
       if (!sameCreatedBookmark(a.item, b.item)) continue;
-      if (shownTitle(a.item.title) !== shownTitle(b.item.title)) continue;
+      if (recordedTitle(a.item.title) !== recordedTitle(b.item.title)) continue;
+      if (!arrivalClaimsShareChain(a, b, steps, carried)) continue;
       parent[find(left)] = find(right);
     }
   }
@@ -3138,8 +3188,10 @@ function matchClaimsOneToOne(
   claims: readonly ArrivalClaim[],
   entries: readonly Record<string, unknown>[],
   blockers: readonly Record<string, unknown>[],
+  steps: readonly ReplayStep[],
+  carried: CarriedByMove | undefined,
 ): ArrivalClaim[] {
-  const rows = clusterArrivalClaims(claims);
+  const rows = clusterArrivalClaims(claims, steps, carried);
   const arrived: ArrivalClaim[] = [];
   if (!rows.length || !entries.length) return arrived;
   const weights = rows.map((row) => entries.map((entry) => rowStrictWeight(row, entry)));
@@ -3207,7 +3259,7 @@ function arrivedAcrossMoves(
     // A later move of a sibling records this identity as a stranger: same creation
     // time, other title. That record must not hide this identity's own entry.
     const own = strangersAlong(step.op, subsequent, strangers).filter((candidate) =>
-      !known.some((item) => sameCreatedBookmark(item, candidate) && shownTitle(item.title) === shownTitle(candidate.title)));
+      !known.some((item) => sameCreatedBookmark(item, candidate) && recordedTitle(item.title) === recordedTitle(candidate.title)));
     const remembered = links?.get(step.op);
     for (const item of known) {
       const followed = followTreePath(item, subsequent, moveIdentities);
@@ -3231,7 +3283,7 @@ function arrivedAcrossMoves(
     walkBookmarkItems(snapshot, (item) => {
       if ((item.type === "file" || item.type === "folder") && item.path !== path) elsewhere.push(item);
     });
-    for (const claim of matchClaimsOneToOne(claims, here, elsewhere)) {
+    for (const claim of matchClaimsOneToOne(claims, here, elsewhere, steps, moveIdentities)) {
       let got = arrived.get(claim.op);
       if (!got) arrived.set(claim.op, got = new Set());
       got.add(claim.item);
@@ -3405,8 +3457,8 @@ function sameCreatedBookmark(a: Record<string, unknown>, b: Record<string, unkno
 function removalTakes(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>, tracked: Record<string, unknown>): boolean {
   const ident = itemFromSig(op.item.sig);
   const path = typeof tracked.path === "string" ? tracked.path : "";
-  const title = shownTitle(tracked.title);
-  const matches = (candidate: Record<string, unknown>) => sameMovedMember(candidate, tracked, path) && shownTitle(candidate.title) === title;
+  const title = recordedTitle(tracked.title);
+  const matches = (candidate: Record<string, unknown>) => sameMovedMember(candidate, tracked, path) && recordedTitle(candidate.title) === title;
   if (ident && matches(ident)) return true;
   return descendantMembers(before, op).some(matches);
 }
@@ -3425,7 +3477,7 @@ function pathAtDrop(lineage: readonly CoveredStep[], origin: Extract<BookmarkOp,
 }
 
 function coveredCopy(item: Record<string, unknown>): Record<string, unknown> {
-  const copy: Record<string, unknown> = { type: item.type, path: item.path, title: shownTitle(item.title) };
+  const copy: Record<string, unknown> = { type: item.type, path: item.path, title: recordedTitle(item.title) };
   if (item.ctime != null) copy.ctime = item.ctime;
   if (typeof item.subpath === "string" && item.subpath) copy.subpath = item.subpath;
   return copy;
@@ -3441,12 +3493,12 @@ function titleAtRemoval(
   identities: CarriedByMove,
 ): string {
   const paths = chainPathsAfter(item, move, steps, index, dropAt, identities);
-  let title = shownTitle(item.title);
+  let title = recordedTitle(item.title);
   for (let later = index + 1; later < dropAt; later++) {
     const next = steps[later]?.op;
     if (!next || next.op !== "title") continue;
     const named = itemFromSig(next.item.sig);
-    if (!named || shownTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
+    if (!named || recordedTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
     const namedPath = typeof named.path === "string" ? named.path : "";
     if (namedPath && !paths.has(namedPath)) continue;
     title = shownTitle(next.title);
@@ -3480,7 +3532,7 @@ function identitiesCoveredByDrop(
       if (!removalTakes(current.before, drop, tracked)) continue;
       const copy = coveredCopy(item);
       const sameChain = (got: CoveredIdentity) => sameCreatedBookmark(got.item, copy)
-        && shownTitle(got.item.title) === shownTitle(copy.title)
+        && recordedTitle(got.item.title) === recordedTitle(copy.title)
         && got.lineage.length === lineage.length
         && got.lineage.every((entry, at) => entry.op === lineage[at]?.op);
       if (found.some(sameChain)) continue;
@@ -3522,7 +3574,7 @@ function removalEvidenceTakes(prior: readonly CoveredRemoval[] | undefined, snap
     if (removalTargetReturned(drop, snapshot)) return false;
     return drop.taken.some((member) => member.lineage.some((step) => step.op === move)
       && sameCreatedBookmark(member.item, item)
-      && shownTitle(member.item.title) === shownTitle(item.title)
+      && recordedTitle(member.item.title) === recordedTitle(item.title)
       && !bookmarkOnPaths(snapshot, item, chainPaths(drop, member)));
   });
 }
@@ -3615,7 +3667,7 @@ function dropArrivesByEarlierEdit(ident: Record<string, unknown>, snapshot: read
     if (!sameMovedMember(item, ident, typeof item.path === "string" ? item.path : "")) return;
     const path = typeof item.path === "string" ? item.path : "";
     if (!path) return;
-    targets.push({ path, title: shownTitle(item.title) });
+    targets.push({ path, title: recordedTitle(item.title) });
   });
   for (const target of targets) {
     let path = target.path;
@@ -3624,18 +3676,18 @@ function dropArrivesByEarlierEdit(ident: Record<string, unknown>, snapshot: read
       if (op.op === "move") {
         if (op.from !== path || !moveCarriesItem(op, { ...ident, path, title }, carried)) continue;
         const known = carried?.get(op);
-        if (known?.length && !known.some((made) => sameMovedMember({ ...made, path: op.from }, ident, op.from) && shownTitle(made.title) === title)) continue;
+        if (known?.length && !known.some((made) => sameMovedMember({ ...made, path: op.from }, ident, op.from) && recordedTitle(made.title) === title)) continue;
         path = op.to;
         continue;
       }
       if (op.op !== "title") continue;
       const named = itemFromSig(op.item.sig);
-      if (!named || shownTitle(named.title) !== title) continue;
+      if (!named || recordedTitle(named.title) !== title) continue;
       if ((typeof named.path === "string" ? named.path : "") !== path) continue;
       if (!sameMovedMember(named, ident, path)) continue;
       title = shownTitle(op.title);
     }
-    if (path === wanted && shownTitle(ident.title) === title && (path !== target.path || title !== target.title)) return true;
+    if (path === wanted && recordedTitle(ident.title) === title && (path !== target.path || title !== target.title)) return true;
   }
   return false;
 }
@@ -3650,27 +3702,30 @@ function dropTargetPresent(op: Extract<BookmarkOp, { op: "drop" }>, snapshot: re
   const ident = itemFromSig(op.item.sig);
   if (!ident) return signaturePresent(snapshot, op.item.sig);
   const wantedPath = typeof ident.path === "string" ? ident.path : "";
-  const wantedTitle = shownTitle(ident.title);
+  const wantedTitle = recordedTitle(ident.title);
   let found = false;
   walkBookmarkItems(snapshot, (item) => {
     if (found) return;
     const path = typeof item.path === "string" ? item.path : "";
     if (path !== wantedPath || !sameMovedMember(item, ident, path)) return;
-    let title = shownTitle(item.title);
+    let title = recordedTitle(item.title);
     if (title === wantedTitle) {
       found = true;
       return;
     }
-    // A title edit Grove already made explains the name. A move does not: a bookmark
-    // the rename has not put here yet is `dropArrivesByEarlierEdit`, not presence.
+    // A title edit Grove already made explains the name. The edit stores the
+    // trimmed title, and the op may still carry the spaces it was given. A move
+    // does not: a bookmark the rename has not put here yet is
+    // `dropArrivesByEarlierEdit`, not presence.
     for (let index = earlier.length - 1; index >= 0 && !found; index--) {
       const step = earlier[index];
-      if (!step || step.op !== "title" || shownTitle(step.title) !== title) continue;
+      if (!step || step.op !== "title") continue;
+      if (shownTitle(step.title) !== title && recordedTitle(step.title) !== title) continue;
       const named = itemFromSig(step.item.sig);
       if (!named || !sameMovedMember(named, ident, path)) continue;
       const namedPath = typeof named.path === "string" ? named.path : "";
       if (namedPath && namedPath !== path) continue;
-      title = shownTitle(named.title);
+      title = recordedTitle(named.title);
       if (title === wantedTitle) found = true;
     }
   });
@@ -3888,8 +3943,8 @@ function carriesRecordedTitle(
   if (!moveCarriesItem(move, item, carried)) return false;
   const known = carried?.get(move);
   if (!known?.length || !Object.prototype.hasOwnProperty.call(item, "title")) return true;
-  const title = shownTitle(item.title);
-  return known.some((made) => sameCreatedBookmark(made, item) && shownTitle(made.title) === title);
+  const title = recordedTitle(item.title);
+  return known.some((made) => sameCreatedBookmark(made, item) && recordedTitle(made.title) === title);
 }
 
 /** `path` followed through later moves that carried `item`. */
@@ -4072,6 +4127,7 @@ function placementKeys(sig: string): string[] {
 
 /**
  * The title a drop's path floor records. A blank title is absent, as the signature writes it.
+ * Any other spelling stays, so a trim of the title does not share this bookmark's floor.
  * The placement key leaves the title out, so two bookmarks that share a creation time, or
  * that both have none, would retire each other's drops.
  */
@@ -4083,7 +4139,6 @@ function dropPathKey(item: Record<string, unknown>, path: string): string {
   }
   copy.path = path;
   if (typeof copy.title !== "string" || copy.title.trim() === "") delete copy.title;
-  else copy.title = copy.title.trim();
   return `drop-path:${bookmarkSignature(copy)}`;
 }
 
