@@ -737,3 +737,72 @@ A move stays whole for an id that has arrived at this rename while another id it
 An id whose later rename has landed leaves the earlier carried list. The later rename counts as landed only when every id it carried is at the end of that rename. The earlier rename then does not move the id. Keeping it moved a bookmark whose return had already landed (seed 73, once the chain key distinguished the titles). That disagreed with r28.
 
 A title the snapshot already shows at the path it aims at retires every earlier title of that id (`oracleTitleLanded`). A later title that has not landed stays. The write lane can show the later title on the file the flush just wrote while the earlier title is still in the op list. Keeping the earlier title renamed the bookmark back (seed 35).
+
+## Reconciliation r35
+
+The r34 review confirmed both r33 findings and agreed with the r34 model corrections. It found two more of the same kind. One destination entry could satisfy two carried identities, and one replay check could take a creation time from one bookmark and a title from another. Those were the ninth round of pairing a snapshot entry to the wrong bookmark. The split checks are gone. Arrival, containment, retirement and replay share one match.
+
+`matchIdentitiesOneToOne` pairs the entries at one path with the identities the move recorded. An entry matches an identity only when the creation time is that identity's and the shown title is in that identity's own title list. The preferred title weighs more than an earlier name in the same chain. The heaviest set that uses each identity once and each entry once is kept. A file the move already recorded under a different title is not an entry. After those pairs, the r25 retitle remains, and only then: exactly one identity and exactly one entry of that creation time are still unmatched, and that entry takes that identity. Two identities left over do not share the one entry. Two entries do not guess which title moved. An identity that already shows one of its own titles on another path is not competing for the unmatched entry, and it is not marked arrived. A sibling that only shares the creation time does not settle it.
+
+`notThisBookmark`, `unknownSiblingCount`, `uniqueRetitle`, `titlesLinkBookmark`, `replayClaimsBookmark`, `chainArrivedAt`, `titleAfterChain` and `accountedAtResolvedDestination` are gone. `knownStrangers`, `carriesRecordedTitle`, `followTreePath`, `chainPathsAfter` and `titleLinks` stay.
+
+One externally retitled survivor does not retire an omitted sibling's rename. Alpha and Charlie start at X. The creation times match, or both are missing. Rename X to Y and flush. Adopt a snapshot that has only Beta at Y: Charlie was retitled outside Grove and Alpha was omitted. Both identities used to accept that same Beta, the rename retired, and the following stale file left both at X. Beta now pairs with one identity. The other stays unmatched, so the rename stays. Adopting both back at X moves both to Y.
+
+Replay does not join one bookmark's creation time to another's title. Alpha at X has creation time 1. Charlie at X has creation time 2. An unrelated Charlie at Y has creation time 1. Rename X to Z and flush. Adopt all three at X. The unrelated Charlie used to pass one check on Alpha's creation time and the other on the carried Charlie's title, and moved to Z. The creation time and the title have to belong to the same recorded identity. The same holds when Alpha and the unrelated file both have no creation time and the carried Charlie has one. The unrelated file stays at X.
+
+The seeded oracle mixes creation times in every seed: two share one, one has another, and one is missing. A changed snapshot can retitle one carried bookmark and omit another in the same file, and it can copy a carried title onto an unrelated bookmark whose creation time differs. Seeds 1 through 1000 passed. `obsidianStore.test.ts` was 252 tests and 3.12s at that count, which is past the budget, so the file runs seeds 1 through 440 and finished in 1.88s. Every failure past 440 is a named regression below. The r16 through r34 regressions in that file passed with these.
+
+Four corrections, all in the model. The store already behaved this way.
+
+`screenRef` matches the path, the title and the creation time. A snapshot that copies one title onto a file with another creation time is a different bookmark, and the edit names the file it was made against (seed 228).
+
+`oracleResolved` stops at a later rename the snapshot has not contained. Following that open rename made an id that sat at its destination look finished here (seed 335).
+
+`oracleRetarget` requires that later rename to have landed for every id it carried. One id already at the end does not aim the title while another id keeps the rename open. The title stays where it was named (seed 289).
+
+A title whose bookmark is absent from the snapshot stays. The file is gone, so a drop of it is already contained, and the title has not been shown. A later snapshot that brings the old name back still receives it. Dropping the title with the file put the old name back on that snapshot (seed 660). That one is a model correction only, and it has no separate regression.
+
+The oracle also found store bugs. Each has a named regression, once with a shared creation time and once with that creation time missing.
+
+A pending title of a known stranger covers the old name and the new one. The reconstruction already shows the new name. A stale snapshot still shows the old one. Both are the file the move knew, so neither is the unmatched retitle of the bookmark it carried (seed 536).
+
+A restored file is not a sibling that already shows its own title somewhere else. That sibling is settled and does not take the restored entry. The drop of the restored bookmark still removes it (seed 570).
+
+An external retitle still moves when the other file of that creation time is already home under its own title. The home file is not competing for the unmatched entry (seeds 583 and 644). On 644 the flush writes the path-wide move, so the file on disk still has the retitled bookmark on the path the rename left. The screen continues it.
+
+A pending title is not a stranger of the bookmark it renamed. The reconstruction shows the new name while the recorded title is still the old one. That name is the bookmark, not a sibling the move knew under another title (seed 584).
+
+A sibling move's stranger record does not hide this bookmark. The later move stored this identity because the creation time matched and the title did not. Arrival drops a stranger record that is this identity's own creation time and own title (seed 623).
+
+A stranger record does not hide a title the chain has since learned. The entry stays in the pool when this identity's own chain accepts that title (seed 948).
+
+A sibling sitting on the path a move left is not the dropped bookmark still waiting there. Waiting requires the title as well as the creation time (seed 746).
+
+An external retitle of the one bookmark of its creation time keeps the title Grove set. The recorded title stays, and the pair is remembered, so a stale file that still has the old name still matches. Several new titles at once still replace the recorded set: which title became which is not determined (seed 800).
+
+A sibling on a path the chain recorded is not the dropped bookmark coming back. Coming back requires the title. Treating the sibling as the return kept the rename, and the stale file then moved both (seed 979).
+
+Where a bookmark is compared:
+
+- `matchIdentitiesOneToOne`, `strictTitleWeight`, `maximumWeightAssignment`, `createdClassKey`. One entry for one identity, on that identity's creation time and that identity's own titles. The unique retitle is the one identity and one entry still open in the class. New (r35).
+- `arrivedIdentities`, `identitiesAccountedAtDestination`, `waitingOnOriginalPath`. Arrival, containment and retirement use that match. A settled identity is not arrived. New (r35).
+- `replayBookmarkOps`. Replay uses the same match against the path the rename left. Only the claimed entry changes path. New (r35).
+- `expandStrangerTitles`, `strangerTitles`. A pending title of a known stranger covers both names. New (r35).
+- `strangersIn`. A pending title of a carried bookmark is that bookmark, not a stranger. Fixed (r35).
+- `sameIdentityAt`, `bookmarkOnPaths`. The title has to match. A same-creation-time sibling is not this bookmark. Fixed (r35).
+- `retainedMoveIdentities`. One new title for the one bookmark keeps the recorded title and remembers the pair. Fixed (r35).
+
+The named regressions, each checked on disk and on screen except the learned-title case, which checks the screen:
+
+- One retitled survivor does not retire an omitted sibling's rename. Both start at X, rename X to Y, flush, adopt only Beta at Y, then both at X. The screen ends with both at Y.
+- A replay does not join one bookmark's creation time to another's title. The unrelated file that shares one of those facts stays on the path the rename left.
+- A pending title of a known stranger is not the unmatched retitle.
+- A restored file is not a sibling that already shows its own title.
+- An external retitle still moves when the other file of that creation time is already home.
+- A pending title is not a stranger of the bookmark it renamed.
+- A sibling move's stranger record does not hide this bookmark.
+- A retitle still moves when its sibling already shows its own title.
+- A sibling on the path a move left is not the dropped bookmark still waiting.
+- An external retitle keeps the title Grove set on the stale name.
+- A stranger record does not hide a title the chain has learned.
+- A sibling on the chain path is not the dropped bookmark coming back.

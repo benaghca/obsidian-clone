@@ -7609,6 +7609,507 @@ test("an external retitle of the one unmatched file still moves when the creatio
   await externalRetitleMovesTheUnmatchedFile("matching");
 });
 
+// A and C start at X, equal or missing creation times. Rename X to Y and flush.
+// Adopt only Beta at Y: C retitled outside Grove, A omitted. Beta is one entry.
+// It must not retire the rename for both identities. Adopting A and C back at X
+// then moves both to Y.
+async function retitledSurvivorKeepsTheOmittedRename(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const charlie = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Charlie" }
+    : { type: "file" as const, path: "X.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>, title?: string) => ({ ...item, path, ...(title ? { title } : {}) });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [at("Y.md", alpha), at("Y.md", charlie)];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const onlyBeta = [at("Y.md", charlie, "Beta")];
+    await adopt(onlyBeta);
+    expect(onDisk()).toEqual(onlyBeta);
+    expect(settings.bookmarks).toEqual(onlyBeta);
+    const stale = [at("X.md", alpha), at("X.md", charlie)];
+    await adopt(stale);
+    expect(onDisk()).toEqual(stale);
+    expect(settings.bookmarks).toEqual(renamed);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("one retitled survivor does not retire an omitted sibling's rename", async () => {
+  // Neither file has a creation time. Adopting only Beta used to count that one
+  // file as both Alpha and Charlie arriving. The rename retired, and the original
+  // file then left both at X.
+  await retitledSurvivorKeepsTheOmittedRename("absent");
+});
+
+test("one retitled survivor does not retire an omitted sibling's rename when the creation time matches", async () => {
+  // The same omission. A and C are both created at 1. Beta still matches neither
+  // title, so one entry cannot close both identities.
+  await retitledSurvivorKeepsTheOmittedRename("matching");
+});
+
+// Alpha at ctime 1, or with no creation time, and Charlie at ctime 2, both at X.
+// An unrelated Charlie shares Alpha's creation time and sits at Y. Rename X to Z
+// and flush. Adopt all three at X. The unrelated file matches Alpha's creation
+// time and Charlie's title, but not both on one identity, so it stays at X.
+async function replayDoesNotCombineAnotherIdentity(times: "absent" | "distinct") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "absent"
+    ? { type: "file" as const, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" };
+  const charlie = { type: "file" as const, ctime: 2, path: "X.md", title: "Charlie" };
+  const unrelated = times === "absent"
+    ? { type: "file" as const, path: "Y.md", title: "Charlie" }
+    : { type: "file" as const, ctime: 1, path: "Y.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie, unrelated] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const renamed = [at("Z.md", alpha), at("Z.md", charlie), unrelated];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const allAtX = [at("X.md", alpha), at("X.md", charlie), at("X.md", unrelated)];
+    await adopt(allAtX);
+    expect(onDisk()).toEqual(allAtX);
+    expect(settings.bookmarks).toEqual([at("Z.md", alpha), at("Z.md", charlie), at("X.md", unrelated)]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a replay does not join one bookmark's creation time to another's title", async () => {
+  // Alpha was created at 1 and Charlie at 2. The unrelated Charlie was also
+  // created at 1. Adopting all three at X used to move that unrelated file to Z.
+  await replayDoesNotCombineAnotherIdentity("distinct");
+});
+
+test("a replay does not join a missing creation time to another bookmark's title", async () => {
+  // The same replay. Alpha and the unrelated Charlie have no creation time.
+  // Charlie was created at 2. The missing time and Charlie's title are not one identity.
+  await replayDoesNotCombineAnotherIdentity("absent");
+});
+
+function bm(path: string, title: string, ctime?: number) {
+  const item: { type: "file"; path: string; title: string; ctime?: number } = { type: "file", path, title };
+  if (ctime !== undefined) item.ctime = ctime;
+  return item;
+}
+
+function bmKey(item: Record<string, unknown>) {
+  return `${item.ctime ?? ""}|${String(item.path)}|${typeof item.title === "string" ? item.title : ""}`;
+}
+
+type ChainApi = {
+  move: (from: string, to: string) => void;
+  title: (path: string, title: string, next: string) => void;
+  drop: (path: string, title: string) => void;
+  flush: () => Promise<boolean>;
+  adopt: (items: ReturnType<typeof bm>[]) => Promise<void>;
+  expectScreen: (items: ReturnType<typeof bm>[]) => void;
+  expectDisk: (items: ReturnType<typeof bm>[]) => void;
+};
+
+/** One vault, then the edits and the snapshots a regression walks. */
+async function runChain(initial: ReturnType<typeof bm>[], steps: (api: ChainApi) => Promise<void>) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items as Record<string, unknown>[];
+  const keys = (items: readonly unknown[]) => items.map((raw) => bmKey(raw as Record<string, unknown>)).sort();
+  const adopt = async (items: ReturnType<typeof bm>[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  const titled = (path: string, title: string) => refMatching(settings.bookmarks, (item) => item.path === path && (typeof item.title === "string" ? item.title : "") === title);
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    await steps({
+      move: (from, to) => settings.editBookmarks([{ op: "move", from, to }]),
+      title: (path, title, next) => settings.editBookmarks([{ op: "title", item: titled(path, title), title: next }]),
+      drop: (path, title) => settings.editBookmarks([{ op: "drop", item: titled(path, title) }]),
+      flush: () => settings.flush(),
+      adopt,
+      expectScreen: (items) => expect(keys(settings.bookmarks as unknown[])).toEqual(keys(items)),
+      expectDisk: (items) => expect(keys(onDisk())).toEqual(keys(items)),
+    });
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+// A stranger's pending title, then a stale file that still has the old title.
+// That old title is the stranger, not the one unmatched file of the move.
+async function pendingStrangerTitleIsNotTheRetitle(shared?: number) {
+  const other = shared === undefined ? 1 : undefined;
+  const id0 = bm("P0.md", "T0", other);
+  const id1 = bm("P0.md", "T1", 2);
+  const id2 = bm("P3.md", "T2", shared);
+  const id3 = bm("P1.md", "T3", shared);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.title("P1.md", "T3", "T4");
+    api.title("P3.md", "T2", "T5");
+    api.title("P0.md", "T0", "T6");
+    api.move("P1.md", "P3.md");
+    api.move("P0.md", "P1.md");
+    // Titles already applied, paths not yet moved. Field order matches the list on
+    // screen, so this flush leaves the batches in place for the stale file.
+    const checkpoint = [
+      other === undefined
+        ? { type: "file" as const, path: "P0.md", title: "T0" }
+        : { type: "file" as const, path: "P0.md", ctime: other, title: "T0" },
+      { type: "file" as const, path: "P0.md", title: "T1", ctime: 2 },
+      shared === undefined
+        ? { type: "file" as const, path: "P3.md", title: "T5" }
+        : { type: "file" as const, path: "P3.md", ctime: shared, title: "T5" },
+      shared === undefined
+        ? { type: "file" as const, path: "P1.md", title: "T4" }
+        : { type: "file" as const, path: "P1.md", ctime: shared, title: "T4" },
+    ];
+    await api.adopt(checkpoint);
+    const original = [id0, id1, id2, id3];
+    await api.adopt(original);
+    api.expectDisk(original);
+    api.expectScreen([bm("P1.md", "T6", other), bm("P1.md", "T1", 2), bm("P3.md", "T5", shared), bm("P3.md", "T4", shared)]);
+  });
+}
+
+test("a pending title of a known stranger is not the unmatched retitle", async () => {
+  // The stranger and the moved file are both created at 1. The stale file still
+  // has the stranger's old title. That used to count as the moved file arriving,
+  // and the moved file stayed where the stale snapshot had put it.
+  await pendingStrangerTitleIsNotTheRetitle(1);
+});
+
+test("a pending title of a known stranger is not the unmatched retitle when the creation time is missing", async () => {
+  // The same titles. Neither of those two files has a creation time.
+  await pendingStrangerTitleIsNotTheRetitle();
+});
+
+// A dropped file comes back beside a sibling that shares its creation time, or
+// shares having none. The sibling's own title is already at the end of its
+// chain. The restored file is not that sibling's arrival.
+async function restoredFileIsNotTheSettledSibling(shared?: number) {
+  const filler = shared === undefined ? 9 : undefined;
+  const id0 = bm("P0.md", "T0", shared);
+  const id1 = bm("P0.md", "T1", 2);
+  const id2 = bm("P0.md", "T2", filler);
+  const id3 = bm("P2.md", "T3", shared);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P0.md", "P2.md");
+    api.move("P2.md", "P0.md");
+    api.move("P0.md", "P1.md");
+    api.drop("P1.md", "T0");
+    api.move("P1.md", "P0.md");
+    await api.flush();
+    const stale = [id0, id1, id2, id3];
+    await api.adopt(stale);
+    api.expectDisk(stale);
+    api.expectScreen([bm("P0.md", "T1", 2), bm("P0.md", "T2", filler), bm("P0.md", "T3", shared)]);
+  });
+}
+
+test("a restored file is not a sibling that already shows its own title", async () => {
+  // The dropped file and the one left at P2 are both created at 1. Putting the
+  // dropped file back used to take the arrival, and the one at P2 stayed there.
+  await restoredFileIsNotTheSettledSibling(1);
+});
+
+test("a restored file is not a sibling that already shows its own title when the creation time is missing", async () => {
+  // The same restore. Those two files have no creation time.
+  await restoredFileIsNotTheSettledSibling();
+});
+
+// An external retitle of one file, while a same-class sibling is already at
+// the destination under its own title. The retitle still moves.
+async function retitleMovesWhenTheSiblingAlreadyArrived(shared?: number) {
+  const filler = shared === undefined ? 9 : undefined;
+  const id0 = bm("P0.md", "T0", shared);
+  const id1 = bm("P0.md", "T1", filler);
+  const id2 = bm("P3.md", "T2", shared);
+  const id3 = bm("P3.md", "T3", 2);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P3.md", "P0.md");
+    api.move("P0.md", "P3.md");
+    const planted = [bm("P3.md", "T0", shared), bm("P3.md", "T1", filler), bm("P3.md", "T4", shared)];
+    await api.adopt(planted);
+    api.expectDisk(planted);
+    api.expectScreen(planted);
+  });
+}
+
+test("an external retitle still moves when the other file of that creation time is already home", async () => {
+  // Both of the creation time are created at 1. The sibling is omitted. The
+  // retitled file used to stay on the path the first move had left.
+  await retitleMovesWhenTheSiblingAlreadyArrived(1);
+});
+
+test("an external retitle still moves when the other file with no creation time is already home", async () => {
+  // The same retitle. The two files that share having no creation time are the pair.
+  await retitleMovesWhenTheSiblingAlreadyArrived();
+});
+
+// A title Grove set is still the carried bookmark when the reconstruction
+// already shows the new name. It is not a stranger of its own move.
+async function pendingTitleIsNotItsOwnStranger(titled?: number) {
+  const id3ctime = titled === undefined ? 2 : undefined;
+  const id0 = bm("P0.md", "T0", 1);
+  const id1 = bm("P0.md", "T1", titled);
+  const id2 = bm("P1.md", "T2", 1);
+  const id3 = bm("P1.md", "T3", id3ctime);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P0.md", "P3.md");
+    api.move("P3.md", "P0.md");
+    await api.adopt([id0, id1, id2, id3]);
+    api.title("P0.md", "T1", "T4");
+    const parked = [bm("P3.md", "T0", 1), bm("P3.md", "T4", titled), bm("P3.md", "T4", 1), bm("P1.md", "T3", id3ctime)];
+    await api.adopt(parked);
+    await api.adopt(parked);
+    api.expectDisk(parked);
+    api.expectScreen([bm("P0.md", "T0", 1), bm("P0.md", "T4", titled), bm("P3.md", "T4", 1), bm("P1.md", "T3", id3ctime)]);
+  });
+}
+
+test("a pending title is not a stranger of the bookmark it renamed", async () => {
+  // The renamed file was created at 2. Parking it on the path the return left
+  // used to leave it there: the new title was recorded as a different file.
+  await pendingTitleIsNotItsOwnStranger(2);
+});
+
+test("a pending title is not a stranger of the bookmark it renamed when the creation time is missing", async () => {
+  // The same return. The renamed file has no creation time.
+  await pendingTitleIsNotItsOwnStranger();
+});
+
+// A later move of a sibling records this bookmark as a stranger, because the
+// creation time matched and the title did not. That record is not this bookmark.
+async function siblingStrangerDoesNotHideTheBookmark(shared?: number) {
+  const id0ctime = shared === undefined ? 4 : undefined;
+  const id0 = bm("P0.md", "T0", id0ctime);
+  const id1 = bm("P0.md", "T1", 2);
+  const id2 = bm("P3.md", "T2", shared);
+  const id3 = bm("P1.md", "T3", shared);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P3.md", "P2.md");
+    api.move("P1.md", "P2.md");
+    api.move("P2.md", "P1.md");
+    await api.flush();
+    api.move("P0.md", "P1.md");
+    await api.adopt([bm("P1.md", "T4", id0ctime), bm("P1.md", "T2", shared), bm("P1.md", "T3", shared)]);
+    const original = [id0, id1, id2, id3];
+    await api.adopt(original);
+    api.expectDisk(original);
+    api.expectScreen([bm("P1.md", "T0", id0ctime), bm("P1.md", "T1", 2), bm("P3.md", "T2", shared), bm("P1.md", "T3", shared)]);
+  });
+}
+
+test("a sibling move's stranger record does not hide this bookmark", async () => {
+  // The two files are both created at 1. After the later move had landed, a
+  // stale file of this bookmark used to walk only the first step and stop.
+  await siblingStrangerDoesNotHideTheBookmark(1);
+});
+
+test("a sibling move's stranger record does not hide this bookmark when the creation time is missing", async () => {
+  // The same moves. Those two files have no creation time.
+  await siblingStrangerDoesNotHideTheBookmark();
+});
+
+// The sibling of this creation time is already at the destination under its
+// own title. The retitled file on the path the rename left still moves.
+async function retitleReplaysWhenTheSiblingIsHome(shared?: number) {
+  const id3ctime = shared === undefined ? 9 : undefined;
+  const id0 = bm("P0.md", "T0", shared);
+  const id1 = bm("P0.md", "T1", shared);
+  const id2 = bm("P1.md", "T2", 2);
+  const id3 = bm("P1.md", "T3", id3ctime);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P0.md", "P3.md");
+    api.move("P1.md", "P0.md");
+    await api.adopt([
+      bm("P1.md", "T3", shared),
+      bm("P3.md", "T1", shared),
+      bm("P1.md", "T2", 2),
+      bm("P1.md", "T3", id3ctime),
+    ]);
+    api.expectDisk([bm("P0.md", "T3", shared), bm("P3.md", "T1", shared), bm("P0.md", "T2", 2), bm("P0.md", "T3", id3ctime)]);
+    api.expectScreen([bm("P3.md", "T3", shared), bm("P3.md", "T1", shared), bm("P0.md", "T2", 2), bm("P0.md", "T3", id3ctime)]);
+  });
+}
+
+test("a retitle still moves when its sibling already shows its own title", async () => {
+  // The two files are both created at 1. One is already at the destination.
+  // The other, under a title copied from a different file, used to stay behind.
+  await retitleReplaysWhenTheSiblingIsHome(1);
+});
+
+test("a retitle still moves when its sibling already shows its own title and the creation time is missing", async () => {
+  // The same retitle. Those two files have no creation time.
+  await retitleReplaysWhenTheSiblingIsHome();
+});
+
+// A same-class sibling sitting on the path a move left is not the dropped
+// bookmark still waiting there.
+async function siblingOnTheSourceIsNotStillWaiting(shared?: number) {
+  const filler = shared === undefined ? 9 : undefined;
+  const id0 = bm("P0.md", "T0", shared);
+  const id1 = bm("P0.md", "T1", 2);
+  const id2 = bm("P2.md", "T2", filler);
+  const id3 = bm("P1.md", "T3", shared);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    await api.adopt([id0, id1, id2, id3]);
+    api.move("P0.md", "P2.md");
+    await api.adopt([id0, id1, id2, id3]);
+    api.move("P2.md", "P3.md");
+    api.drop("P3.md", "T0");
+    api.move("P3.md", "P0.md");
+    const parked = [bm("P3.md", "T1", 2), bm("P3.md", "T2", filler), bm("P3.md", "T1", shared)];
+    await api.adopt(parked);
+    api.expectDisk([bm("P0.md", "T1", 2), bm("P0.md", "T2", filler), bm("P0.md", "T1", shared)]);
+    api.expectScreen([bm("P0.md", "T1", 2), bm("P0.md", "T2", filler), bm("P0.md", "T1", shared)]);
+  });
+}
+
+test("a sibling on the path a move left is not the dropped bookmark still waiting", async () => {
+  // The dropped file and the one whose title was copied are both created at 1.
+  // The copy used to look like the dropped file still sitting on the old path,
+  // and the copy stayed there instead of following the later move.
+  await siblingOnTheSourceIsNotStillWaiting(1);
+});
+
+test("a sibling on the path a move left is not the dropped bookmark still waiting when the creation time is missing", async () => {
+  // The same drop. Those two files have no creation time.
+  await siblingOnTheSourceIsNotStillWaiting();
+});
+
+// One external retitle of the only file of its creation time is remembered as
+// a pair. The title Grove set still applies to a stale file that has the old name.
+async function recordedTitleSurvivesTheExternalRetitle(unique?: number) {
+  const id1ctime = unique === undefined ? 2 : undefined;
+  const id0 = bm("P0.md", "T0", 1);
+  const id1 = bm("P0.md", "T1", id1ctime);
+  const id2 = bm("P3.md", "T2", unique);
+  const id3 = bm("P3.md", "T3", 1);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    await api.flush();
+    api.move("P3.md", "P1.md");
+    api.move("P1.md", "P3.md");
+    api.title("P3.md", "T2", "T4");
+    api.move("P3.md", "P1.md");
+    await api.adopt([id0, id1, bm("P1.md", "T5", unique)]);
+    const stale = [id0, id1, id2, id3];
+    await api.adopt(stale);
+    api.expectDisk(stale);
+    api.expectScreen([id0, id1, bm("P1.md", "T4", unique), bm("P1.md", "T3", 1)]);
+  });
+}
+
+test("an external retitle keeps the title Grove set on the stale name", async () => {
+  // The file is the only one created at 2. A snapshot renames it again and
+  // drops its sibling. The stale file still says the old name. It used to move
+  // and keep that old name, instead of the title Grove had set.
+  await recordedTitleSurvivesTheExternalRetitle(2);
+});
+
+test("an external retitle keeps the title Grove set on the stale name when the creation time is missing", async () => {
+  // The same retitle. That file has no creation time, and it is the only such file.
+  await recordedTitleSurvivesTheExternalRetitle();
+});
+
+// A stranger recorded under a title the chain has since learned is the bookmark.
+async function learnedTitleIsNotHiddenByTheStranger(unique?: number) {
+  const id1ctime = unique === undefined ? 2 : undefined;
+  const id0 = bm("P0.md", "T0", 1);
+  const id1 = bm("P0.md", "T1", id1ctime);
+  const id2 = bm("P1.md", "T2", 1);
+  const id3 = bm("P0.md", "T3", unique);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P0.md", "P3.md");
+    api.move("P1.md", "P0.md");
+    await api.adopt([bm("P3.md", "T0", 1), bm("P3.md", "T1", id1ctime), bm("P1.md", "T2", 1), bm("P1.md", "T2", unique)]);
+    api.move("P3.md", "P2.md");
+    api.move("P2.md", "P3.md");
+    await api.flush();
+    api.expectScreen([bm("P3.md", "T0", 1), bm("P3.md", "T1", id1ctime), bm("P0.md", "T2", 1), bm("P3.md", "T2", unique)]);
+  });
+}
+
+test("a stranger record does not hide a title the chain has learned", async () => {
+  // The file is the only one created at 2. A snapshot copies another file's
+  // title onto it. The flush used to leave it on the path that title had
+  // belonged to, instead of the path its own move ends on.
+  await learnedTitleIsNotHiddenByTheStranger(2);
+});
+
+test("a stranger record does not hide a title the chain has learned when the creation time is missing", async () => {
+  // The same copy. That file has no creation time, and it is the only such file.
+  await learnedTitleIsNotHiddenByTheStranger();
+});
+
+// A same-class sibling on a path the chain recorded is not the dropped bookmark
+// coming back, so the drop still accounts for the move.
+async function siblingOnTheChainIsNotTheReturn(shared?: number) {
+  const filler = shared === undefined ? 9 : undefined;
+  const id0 = bm("P0.md", "T0", 2);
+  const id1 = bm("P0.md", "T1", filler);
+  const id2 = bm("P1.md", "T2", shared);
+  const id3 = bm("P1.md", "T3", shared);
+  await runChain([id0, id1, id2, id3], async (api) => {
+    api.move("P0.md", "P2.md");
+    api.move("P2.md", "P0.md");
+    await api.adopt([id0, id1, id2, id3]);
+    api.move("P1.md", "P3.md");
+    await api.adopt([id0, id1, id2, id3]);
+    api.drop("P3.md", "T2");
+    await api.adopt([id1, bm("P3.md", "T3", shared)]);
+    const stale = [id0, id1, id2, id3];
+    await api.adopt(stale);
+    api.expectDisk(stale);
+    api.expectScreen(stale);
+  });
+}
+
+test("a sibling on the chain path is not the dropped bookmark coming back", async () => {
+  // The dropped file and the one left beside it are both created at 1. The
+  // sibling used to look like the dropped file returning, and the rename then
+  // ran again.
+  await siblingOnTheChainIsNotTheReturn(1);
+});
+
+test("a sibling on the chain path is not the dropped bookmark coming back when the creation time is missing", async () => {
+  // The same drop. Those two files have no creation time.
+  await siblingOnTheChainIsNotTheReturn();
+});
+
 // Reference model for the seeded oracle below.
 //
 // Each bookmark is one id. A rename carries the ids that were on its path when it
@@ -7619,17 +8120,23 @@ test("an external retitle of the one unmatched file still moves when the creatio
 // Adopting a snapshot replays the ops the snapshot does not already satisfy, in order:
 // a carried id moves when it is sitting on the path the rename left; a title is
 // written onto that id; a drop removes it. An id is already satisfied when the
-// snapshot has it where this op and its own later ops leave it. A round trip back
-// to the path it left counts as arrived. Another id on that path does not, even
-// when the creation time matches or both are missing. Once every id a rename still
-// carries has arrived, or a drop Grove made took it, the rename is done and a later
-// snapshot does not apply it. An id the snapshot omits, with no such drop, does not
-// retire the rename and is not put back. An id whose own later rename has landed
-// leaves this one, so the next snapshot does not move it with a sibling that is
-// still open. An id that has only arrived at this rename stays on it while a
-// sibling is open, and a later snapshot moves it again when it is back on the
-// path it left. A title the snapshot already shows retires every earlier title
-// of that same id. A later title that has not landed stays.
+// snapshot has it where this op leaves it, followed only through later renames that
+// have themselves arrived for every id they carried. An open later rename does not
+// count: this one still ends at its own path, and an id that merely sits where the
+// open rename would take it has not arrived here. A round trip back to the path it
+// left counts as arrived. Another id on that path does not, even when the creation
+// time matches or both are missing. Once every id a rename still carries has arrived,
+// or a drop Grove made took it, the rename is done and a later snapshot does not
+// apply it. An id the snapshot omits, with no such drop, does not retire the rename
+// and is not put back. An id whose own later rename has landed leaves this one, so
+// the next snapshot does not move it with a sibling that is still open. An id that
+// has only arrived at this rename stays on it while a sibling is open, and a later
+// snapshot moves it again when it is back on the path it left. A title is aimed along
+// a later rename only when that rename has arrived for every id it carried. While
+// the rename is open the title stays on the path it named. A title the snapshot
+// already shows retires every earlier title of that same id. A later title that has
+// not landed stays. A title or a drop is aimed at the creation time as well as the
+// title and the path: two files can share a title once a snapshot copies one across.
 //
 // A title or a drop names the list it was made against. It lands on a file, or on a
 // later replay, when that entry is the only one of its kind there, or the list is
@@ -7652,18 +8159,22 @@ test("an external retitle of the one unmatched file still moves when the creatio
 // leaves the file the lane produced. The screen is that file only when the two
 // already matched, or after the ops the file does not contain are replayed.
 //
-// Creation time does not separate these bookmarks: it is shared, or missing on all
-// of them. The id does. A title Grove set, and a title the snapshot changed, stay on
-// that id and do not move a different one.
+// Creation time does not separate these bookmarks by itself. A seed mixes them:
+// two share one, one has another, and one is missing. The id does. A title Grove
+// set, and a title the snapshot changed, stay on that id and do not move a
+// different one. An entry matches an id only when the creation time and the title
+// are both that id's.
 //
 // The changed-snapshot step runs. A roll of 0 through 7 picks it on 7, and the
 // other rolls are a rename, a round trip, a drop, a title, a flush, or a stale
 // checkpoint. The changed file relocates a bookmark, omits one and then adopts a
 // checkpoint that still has that bookmark on the path a pending rename left,
-// retitles one outside Grove, or parks an unrelated bookmark and the rename's own
-// bookmarks on the path that rename left. Seeds 1 through 400.
+// retitles one outside Grove, parks an unrelated bookmark and the rename's own
+// bookmarks on the path that rename left, or retitles and omits several bookmarks
+// that one rename carried. The parked unrelated bookmark can take the title of a
+// carried bookmark whose creation time it does not share. Seeds 1 through 440.
 test("seeded bookmark chains stay on their own ops", async () => {
-  const seeds = 400;
+  const seeds = 440;
   const failures: string[] = [];
   for (let seed = 1; seed <= seeds; seed++) {
     try {
@@ -7709,13 +8220,24 @@ function oracleItems(marks: readonly OracleMark[]) {
   });
 }
 
-function oracleResolved(id: number, fromIndex: number, ops: readonly OracleOp[]) {
+/** Every id this rename carried is where the rename leaves it. An open rename is not. */
+function oracleMoveLanded(index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): boolean {
+  const op = ops[index];
+  if (!op || op.kind !== "move" || !op.carried.length) return false;
+  return op.carried.every((carried) => oracleAccounted(carried.id, index, snapshot, ops));
+}
+
+function oracleResolved(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
   const move = ops[fromIndex];
   if (!move || move.kind !== "move") return "";
   let path = move.to;
   for (let index = fromIndex + 1; index < ops.length; index++) {
     const op = ops[index];
-    if (op.kind === "move" && op.from === path && op.carried.some((carried) => carried.id === id)) path = op.to;
+    if (op.kind !== "move" || op.from !== path || !op.carried.some((carried) => carried.id === id)) continue;
+    // Stop at a rename the snapshot has not contained. Following it made an id
+    // that sat at that open rename's destination look finished here (seed 335).
+    if (!oracleMoveLanded(index, snapshot, ops)) break;
+    path = op.to;
   }
   return path;
 }
@@ -7723,7 +8245,7 @@ function oracleResolved(id: number, fromIndex: number, ops: readonly OracleOp[])
 function oracleAccounted(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
   const mark = snapshot.find((candidate) => candidate.id === id);
   if (!mark) return ops.some((op) => op.kind === "drop" && op.id === id);
-  return mark.path === oracleResolved(id, fromIndex, ops);
+  return mark.path === oracleResolved(id, fromIndex, snapshot, ops);
 }
 
 /**
@@ -7737,7 +8259,10 @@ function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number,
   for (let later = index + 1; later < ops.length; later++) {
     const next = ops[later];
     if (next.kind !== "move" || next.from !== path || !next.carried.some((carried) => carried.id === op.id)) continue;
-    if (!oracleAccounted(op.id, later, snapshot, ops)) break;
+    // One id already at the end does not aim the title while another id keeps the
+    // rename open. The rename still replays, and the title stays where it was named
+    // (seed 289).
+    if (!oracleMoveLanded(later, snapshot, ops)) break;
     path = next.to;
   }
   if (path === op.path) return op;
@@ -7827,7 +8352,11 @@ function oracleRemaining(snapshot: readonly OracleMark[], ops: readonly OracleOp
       const aimed = oracleRetarget(op, index, snapshot, ops);
       const mark = snapshot.find((candidate) => candidate.id === op.id);
       if (!mark) {
-        if (!ops.some((candidate) => candidate.kind === "drop" && candidate.id === op.id)) kept.push(aimed);
+        // The file is gone, so a drop of it is already contained. The title has not
+        // been shown. It stays, and a later snapshot that brings the old name back
+        // still receives it (seed 660). Dropping it with the file put the old name
+        // back on that snapshot.
+        kept.push(aimed);
         continue;
       }
       if (mark.path === aimed.path && mark.title === op.title) continue;
@@ -7908,13 +8437,21 @@ async function runBookmarkOracleSeed(seed: number) {
   setPageVault("/vault-a");
   const rng = oracleMulberry32(seed);
   const pick = (n: number) => Math.floor(rng() * n);
-  const ctime = rng() < 0.5 ? undefined : 1;
-  const count = 2 + pick(3);
+  // Two share a creation time, one has a different one, and one has none.
+  const ctimes: (number | undefined)[] = [1, 1, 2, undefined];
+  for (let index = ctimes.length - 1; index > 0; index--) {
+    const swap = pick(index + 1);
+    const held = ctimes[index];
+    ctimes[index] = ctimes[swap];
+    ctimes[swap] = held;
+  }
+  const count = ctimes.length;
   const paths = ["P0.md", "P1.md", "P2.md", "P3.md"];
   let titleN = 0;
   const freshTitle = () => `T${titleN++}`;
   let marks: OracleMark[] = [];
   for (let id = 0; id < count; id++) {
+    const ctime = ctimes[id];
     marks.push({ id, title: freshTitle(), path: id < 2 ? paths[0] : paths[pick(paths.length)], ...(ctime === undefined ? {} : { ctime }) });
   }
   let diskMarks: OracleMark[] = marks.map((mark) => ({ ...mark }));
@@ -7925,6 +8462,12 @@ async function runBookmarkOracleSeed(seed: number) {
   const snap = () => marks.map((mark) => ({ ...mark }));
   const remember = () => checkpoints.push(snap());
   const shown = () => oracleCanon(settings.bookmarks as unknown[]);
+  // Title and path are not enough once a snapshot copies one title onto a file
+  // with another creation time. The edit names that file (seed 228).
+  const screenRef = (mark: OracleMark) => refMatching(settings.bookmarks, (item) => {
+    const title = typeof item.title === "string" ? item.title : "";
+    return item.path === mark.path && title === mark.title && (item.ctime ?? undefined) === mark.ctime;
+  });
   const expectScreen = (label: string) => {
     const expected = oracleCanon(oracleItems(marks));
     const actual = shown();
@@ -8004,7 +8547,7 @@ async function runBookmarkOracleSeed(seed: number) {
       } else if (roll === 3) {
         if (!marks.length) continue;
         const mark = marks[pick(marks.length)];
-        const ref = refMatching(settings.bookmarks, (item) => item.title === mark.title && item.path === mark.path);
+        const ref = screenRef(mark);
         settings.editBookmarks([{ op: "drop", item: ref }]);
         const drop = {
           kind: "drop" as const,
@@ -8023,7 +8566,7 @@ async function runBookmarkOracleSeed(seed: number) {
       } else if (roll === 4) {
         if (!marks.length) continue;
         const mark = marks[pick(marks.length)];
-        const ref = refMatching(settings.bookmarks, (item) => item.title === mark.title && item.path === mark.path);
+        const ref = screenRef(mark);
         const title = freshTitle();
         settings.editBookmarks([{ op: "title", item: ref, title }]);
         const titled = {
@@ -8062,8 +8605,8 @@ async function runBookmarkOracleSeed(seed: number) {
         const changed = snap();
         if (!changed.length) continue;
         const pendingMoves = ops.filter((op): op is Extract<OracleOp, { kind: "move" }> => op.kind === "move" && op.carried.length > 0);
-        const kind = pick(4);
-        if (kind === 0 || (!pendingMoves.length && kind === 3)) {
+        const kind = pick(5);
+        if (kind === 0 || (!pendingMoves.length && (kind === 3 || kind === 4))) {
           const mark = changed[pick(changed.length)];
           const choices = paths.filter((path) => path !== mark.path);
           mark.path = choices[pick(choices.length)];
@@ -8093,11 +8636,58 @@ async function runBookmarkOracleSeed(seed: number) {
           const mark = changed[pick(changed.length)];
           mark.title = freshTitle();
           log.push(`changed title ${mark.id} ${mark.title}`);
+        } else if (kind === 4) {
+          const groups = pendingMoves
+            .map((op) => ({
+              op,
+              present: op.carried
+                .map((carried) => changed.find((mark) => mark.id === carried.id))
+                .filter((mark): mark is OracleMark => !!mark),
+            }))
+            .filter((group) => group.present.length >= 2);
+          if (!groups.length) {
+            const mark = changed[pick(changed.length)];
+            mark.title = freshTitle();
+            log.push(`changed title ${mark.id} ${mark.title}`);
+          } else {
+            const group = groups[pick(groups.length)];
+            const retitled: number[] = [];
+            const omitted: number[] = [];
+            group.present.forEach((mark, index) => {
+              // One retitle and one omission, then either, so both happen in this snapshot.
+              const omit = index === 1 || (index > 1 && pick(2) === 0);
+              if (!omit) {
+                mark.title = freshTitle();
+                retitled.push(mark.id);
+              } else omitted.push(mark.id);
+            });
+            for (const id of omitted) {
+              const at = changed.findIndex((mark) => mark.id === id);
+              if (at >= 0) changed.splice(at, 1);
+            }
+            log.push(`changed several retitle [${retitled.join(",")}] omit [${omitted.join(",")}]`);
+            await plant(changed, "changed");
+            const homes = checkpoints.filter((list) => omitted.some((id) => list.some((mark) => mark.id === id && mark.path === group.op.from)));
+            if (homes.length) {
+              const prior = homes[pick(homes.length)];
+              log.push(`stale after several ${omitted.join(",")}`);
+              await plant(prior.map((mark) => ({ ...mark })), "stale");
+            }
+            continue;
+          }
         } else {
           const move = pendingMoves[pick(pendingMoves.length)];
           const unrelated = changed.filter((mark) => !move.carried.some((carried) => carried.id === mark.id));
           if (!unrelated.length) continue;
           const stranger = unrelated[pick(unrelated.length)];
+          const donors = move.carried
+            .map((carried) => changed.find((mark) => mark.id === carried.id))
+            .filter((mark): mark is OracleMark => !!mark)
+            .filter((mark) => (mark.ctime ?? null) !== (stranger.ctime ?? null));
+          if (donors.length) {
+            stranger.title = donors[pick(donors.length)].title;
+            log.push(`changed title-cross ${stranger.id} ${stranger.title}`);
+          }
           stranger.path = move.from;
           for (const carried of move.carried) {
             const mark = changed.find((candidate) => candidate.id === carried.id);
