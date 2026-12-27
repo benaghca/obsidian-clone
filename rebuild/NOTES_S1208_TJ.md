@@ -276,3 +276,36 @@ Floor and supersession keys, and whether one can reject or retire a move that ca
 - Covered-removal lineage. A drop accounts for a rename only when that move is in the chain recorded for the bookmark it took. No change (r20).
 
 No other family can reject a move of a different bookmark that only shares a path. `heard()` was left as r21 fixed it.
+
+r23 corrects this list. It names every op inside each family, and it includes titles, which this list left out.
+
+## Reconciliation r23
+
+A covered drop's chain floor stops where `carryLineage` stops. An insert of another bookmark on a path the chain left is a gap, so the walk does not continue into the earlier rename, whether the creation times match or both are missing. Rename X to W to Z, drop G, and adopt A at X. Insert a different bookmark at W into an empty H, with A's creation time and subpath, or with neither creation time and the same heading. Drop H and adopt A at X with H gone. A is still shown at Z. The chain still retires once A is already at Z, and putting A back at X leaves it there.
+
+A title supersedes another title only for the same bookmark: every field but the title, creation time included. Two files at one path that were created apart keep both titles, and so do a file and a folder that share a path, two searches that share a query, and two pages that share an address. That holds when one of them has no creation time. The path, query, or url key still carries the title, so an older removal of that path loses. A drop of a different bookmark that only shares the key does not lose to the title, or to a placement of the other bookmark. A drop of the bookmark that was titled still loses.
+
+Floor and supersession keys. For each op the key carries, whether it can reject or retire an op of a different bookmark:
+
+- `rename-chain`, effect `path`. Raised by a contained move, one key for the move that started the chain. Consulted by a later move of that same chain. A move of a different bookmark is a different op and does not share the key. Two bookmarks one path-wide move carried are that one chain. No change (r21).
+- `path` (`path:` plus a heading). The op kinds:
+  - `add`, effect `presence`. The op names a path. `bookmarkTree` treats creation time as irrelevant for a second file at that path. It rejects an older removal or unrecorded move of the path. It does not reject a title or a placement. No separate identity. No change.
+  - `remove`, effect `absence`. Deletes every plain bookmark on the path. It rejects an older add, insert, drop, or unrecorded move of that path. The conflict is the path, including a drop of one of the files there. No change.
+  - `insert` of a file or folder, effect `presence`. Same path key as an add, and the same rule: a second file at that path is the same insert. No change.
+  - `drop` of a file or folder, effect `absence`. Recorded on the path key, so an older add or unrecorded move of the path still loses and the dropped file is not brought back. A title or a placement on that key used to reject the drop too. A drop now ignores those two effects on the shared key and reads them from the bookmark instead, so a title or a placement of a different file does not reject it. A removal of the path still does.
+  - `place`, effect `placement`, also raised here beside `kind`. Consulted by a remove, an add, an insert, and an unrecorded move, so an older removal of the path loses. A drop does not read placement on this key (see `drop`). Two placements do not consult it. No change to the removal.
+  - `title` of a file or folder, effect `title`, also raised here beside `title-id`. A title does not consult this key for another title (r23). A remove still does, so an older removal of the path loses. A drop does not read title on this key. No other op kind is rejected: title supersedes only a title and an absence.
+  - A move with no recorded chain consults `path` on both ends. It renames every file there, so it should still lose. A remembered move does not consult it. No change.
+- `title-id`. The kind signature, title removed, prefixed so it is not the placement key. Raised by a title. Consulted by an older title, and by a drop of that bookmark. A different creation time does not match, and neither does a missing creation time against one that is present, nor a file against a folder. Two bookmarks that differ only by title share it, including when the creation times are equal or both are missing: the place in the list is not part of the key. A signature that did not parse stays on `sig`, which already names one bookmark. New (r23).
+- `kind`. A placement. Creation time and every field but the title. Consulted by a placement, and by a drop of that bookmark. A different creation time does not match. Moves and titles do not consult it. No change.
+- `group`. The group's creation time. Insert, title, and drop of a group, and the group an insert or a placement names. A different group does not share it. A title of a group consults `title-id` for another title, not this key. No change.
+- `query`. Insert, title, and drop of a search. The same split as `path`: the insert is the query, because a second search of that query is the same insert. The title consults `title-id`, so a different creation time keeps its title. The drop ignores title and placement on this key and reads them from the bookmark. The drop's own absence stays on the query, so an older insert of that query still loses. No separate remove op exists for a search.
+- `url`. Insert, title, and drop of a page. The same split as `query`.
+- `sig`. A signature that did not parse, for whichever op carried it. The text is the whole signature, so a different bookmark does not share it. Two titles of one unparsed bookmark do not share it either, because the title is inside the signature. No change.
+- `member`. The kind signature of an entry a drop took, prefixed. Titles, placements, and drops of that entry. The signature includes the path and the creation time. A different bookmark does not match. Moves do not consult it. No change.
+- `member-path`. The path-only absence floor from a drop, including a path a descendant left. Consulted only by a move with no recorded chain. That move renames every file on the path, so it should still lose. A remembered move does not consult it. No change.
+- `member-path-chain`. Absence for one chain and one path. A remembered move consults it. The chain is the continuous walk `carryLineage` uses. An insert of another bookmark, or any gap, stops the walk, so the floor is not attached to an earlier rename that only shares a creation time or a missing one. Fixed (r23).
+- `member-plain`. A removal. The op names a path and deletes every plain bookmark on it. Moves do not consult it. No separate identity. No change.
+- Covered-removal lineage. A drop accounts for a rename only when that move is in the chain recorded for the bookmark it took. The record already uses `carryLineage`, so a gap was already excluded there. The floor walk now matches it. No change (r20, r23).
+
+`heard()` was left as r21 fixed it.

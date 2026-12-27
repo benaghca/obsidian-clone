@@ -755,9 +755,12 @@ export class SettingsStore {
    * or removal of another file on that path, does not retire an earlier chain that is still
    * open. The path floor that rejects an older removal stays on the path that rename landed
    * on. A drop floors a descendant's path on the chain that carried that bookmark, and on
-   * the path alone. A remembered move of another bookmark that only shares the path is not
-   * rejected. A move with no chain still is, and so is an older edit of the bookmark the
-   * drop took. A placement
+   * the path alone. The chain stops at a gap, so an insert of another bookmark on a path
+   * the chain left is not that chain. A remembered move of another bookmark that only shares
+   * the path is not rejected. A move with no chain still is, and so is an older edit of the
+   * bookmark the drop took. A title supersedes another title only for the same bookmark.
+   * The path, query or url still carries that title, so an older removal of the path loses,
+   * and a drop of a different bookmark that only shares it does not. A placement
    * floor is per bookmark, creation time included, so another file with the same path keeps a move of its own.
    */
   private adoptBookmarks(text: string) {
@@ -789,11 +792,12 @@ export class SettingsStore {
   private bookmarkOpSuperseded(change: SharedChange, op: BookmarkOp, index: number): boolean {
     const order = this.bookmarkOrder(change, op, index);
     const effects = effectsOf(op);
-    const blocked = (key: string, removalOnly: boolean) => {
+    const blocked = (key: string, removalOnly: boolean, except?: ReadonlySet<BookmarkEffect>) => {
       const floors = this.bookmarkFloor.get(key);
       if (!floors) return false;
       for (const [landed, floor] of floors) {
         if (removalOnly && landed !== "absence") continue;
+        if (except?.has(landed)) continue;
         // A removed destination rejects a placement as well as an insert. A removal of the bookmark
         // itself does not: absence does not supersede placement on the bookmark's own key.
         const undone = (earlier: BookmarkEffect) => effectSupersedes(landed, earlier) || (removalOnly && earlier === "placement");
@@ -807,6 +811,16 @@ export class SettingsStore {
     // A move with no recorded chain keeps the path check, so an older path-wide edit still loses.
     if (op.op === "move") {
       if (this.moveSuperseded(change, op, index)) return true;
+    } else if (op.op === "title") {
+      // Title versus title is the bookmark, not the path, query or url it shares.
+      if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
+    } else if (op.op === "drop") {
+      // A title or a placement of this bookmark rejects the drop. One of a different
+      // bookmark that only shares the path, query or url does not. A removal of that
+      // path still does: its effect stays on the path key, which this check still reads.
+      if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
+      if (placementKeys(op.item.sig).some((key) => blocked(key, false))) return true;
+      if (bookmarkOpKeys(op).some((key) => blocked(key, false, PER_BOOKMARK_EFFECTS))) return true;
     } else if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
     // The group an insert or a placement names is shared with every sibling aimed there.
     // Only a removal of that group rejects it, including a group nested inside a drop.
@@ -862,6 +876,9 @@ export class SettingsStore {
     // Placement-versus-placement uses the creation key. The path key still carries the effect so an
     // older removal of that path cannot delete the bookmark the place just landed.
     if (op.op === "place") this.raiseEffectFloor(refKeys(op.item.sig), effectsOf(op), order);
+    // Title versus title uses the bookmark. The path, query or url key above still carries
+    // the title, so an older removal of that path loses.
+    if (op.op === "title") this.raiseEffectFloor(titleIdentityKeys(op.item.sig), ["title"], order);
   }
 
   /**
@@ -1035,8 +1052,9 @@ export class SettingsStore {
         }
         for (const floor of formerDescendantFloors(step.before, step.op, prior)) this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
         // The same paths, on the chain that carried the descendant the list actually held.
-        // A remembered identity that only shares a creation time is not that chain. The path
-        // keys above still reject a move that has no chain.
+        // The walk stops at a gap, so an insert of another bookmark on a path this chain
+        // left is not that chain. A remembered identity that only shares a creation time
+        // is not that chain either. The path keys above still reject a move that has no chain.
         const orderOf = (target: BookmarkOp): BookmarkOrder | null => {
           const found = steps.find((candidate) => candidate.op === target);
           return found ? this.bookmarkOrder(found.change, found.op, found.index) : null;
@@ -1339,6 +1357,9 @@ function effectsOf(op: BookmarkOp): BookmarkEffect[] {
   return ["path"];
 }
 
+/** Title and placement name one bookmark. A drop ignores them on a shared path, query or url. */
+const PER_BOOKMARK_EFFECTS: ReadonlySet<BookmarkEffect> = new Set(["title", "placement"]);
+
 function effectSupersedes(landed: BookmarkEffect, earlier: BookmarkEffect): boolean {
   if (landed === earlier) return true;
   if (landed === "presence") return earlier === "absence" || earlier === "path";
@@ -1520,14 +1541,15 @@ function descendantMutationKeys(op: BookmarkOp): string[] {
 
 /**
  * Member-path floors for bookmarks a drop took, one chain each.
- * The chain is the earliest move that held that bookmark in the list the drop saw, walked the
- * same way as `formerDescendantFloors`. A remembered identity that is not in that list does not
- * get a floor: matching it by creation time would put the floor on a chain that only shared a path.
- * The path at the drop is floored at the drop. Each path a rename left is floored at that rename,
- * so the rename still replays. A move of another chain that only shares the path does not match.
+ * The chain is the earliest move `lineageBack` still includes, the same continuity as
+ * `carryLineage`. A gap stops the walk, so an insert of another bookmark on a path this
+ * chain left is not appended, whether or not the creation times agree. A remembered
+ * identity that is not in that list does not get a floor. The path at the drop is floored
+ * at the drop. Each path a rename left is floored at that rename, so the rename still
+ * replays. A move of another chain that only shares the path does not match.
  */
 function carriedMemberPathFloors(
-  steps: readonly { op: BookmarkOp; before: readonly unknown[] }[],
+  steps: readonly ReplayStep[],
   dropAt: number,
   orderOf: (op: BookmarkOp) => BookmarkOrder | null,
 ): { keys: string[]; order: BookmarkOrder }[] {
@@ -1537,21 +1559,8 @@ function carriedMemberPathFloors(
   const floors: { keys: string[]; order: BookmarkOrder }[] = [];
   for (const member of descendantMembers(current.before, current.op)) {
     if ((member.type !== "file" && member.type !== "folder") || typeof member.path !== "string" || !member.path) continue;
-    const carried: { op: Extract<BookmarkOp, { op: "move" }>; from: string }[] = [];
-    let path = member.path;
-    for (let index = dropAt - 1; index >= 0; index--) {
-      const step = steps[index];
-      if (!step || step.op.op !== "move" || step.op.to !== path) continue;
-      const from = step.op.from;
-      let prior = false;
-      walkBookmarkItems(step.before, (got) => {
-        if (!prior && sameMovedMember(got, member, from)) prior = true;
-      });
-      if (!prior) continue;
-      carried.push({ op: step.op, from });
-      path = from;
-    }
-    const root = carried[carried.length - 1]?.op;
+    const carried = lineageBack(steps, dropAt, member, member.path);
+    const root = carried[0]?.op;
     if (!root) continue;
     const chain = renameChainKey(root);
     for (const step of carried) {
@@ -1717,26 +1726,21 @@ function matchingAt(items: readonly unknown[], path: string, item: Record<string
 }
 
 /**
- * The moves that carried `item` through the rename at `origin`, earliest first.
- * The walk follows each step's list. A move joins only when this bookmark is the one
- * that arrived or left. A file with the same creation time, or with none, that used the
- * path at another time does not. A gap, where this bookmark was not on the path, stops
- * the walk, so an earlier arrival is not picked up later.
+ * Moves that brought `item` onto `start` before `origin`, earliest first.
+ * Continuity is required at every step. A gap, where this bookmark was not on
+ * the path, stops the walk, so an earlier arrival is not picked up later. A
+ * move that meets an arrival already on the path is a different bookmark that
+ * shares a creation time, or shares having none, and stops the walk too.
  */
-function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>): CoveredStep[] {
-  const move = steps[origin]?.op;
-  if (!move || move.op !== "move") return [];
+function lineageBack(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>, start: string): CoveredStep[] {
   const back: CoveredStep[] = [];
-  let path = move.from;
+  let path = start;
   for (let index = origin - 1; index >= 0; index--) {
     const step = steps[index];
     if (!matchingAt(step.after, path, item).length) break;
     if (step.op.op === "move" && step.op.to === path) {
       const already = matchingAt(step.before, path, item).length;
       const fromCount = matchingAt(step.before, step.op.from, item).length;
-      // This move brought the bookmark onto the path. One already sitting there is a
-      // different arrival that shares a creation time, or shares having none: stop,
-      // so that arrival's history is not appended.
       if (already > 0 && fromCount > 0) break;
       if (already === 0 && fromCount > 0) {
         back.push({ op: step.op, from: step.op.from, to: step.op.to });
@@ -1747,8 +1751,22 @@ function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record
     if (!matchingAt(step.before, path, item).length) break;
   }
   back.reverse();
+  return back;
+}
+
+/**
+ * The moves that carried `item` through the rename at `origin`, earliest first.
+ * The walk follows each step's list. A move joins only when this bookmark is the one
+ * that arrived or left. A file with the same creation time, or with none, that used the
+ * path at another time does not. A gap, where this bookmark was not on the path, stops
+ * the walk, so an earlier arrival is not picked up later.
+ */
+function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>): CoveredStep[] {
+  const move = steps[origin]?.op;
+  if (!move || move.op !== "move") return [];
+  const back = lineageBack(steps, origin, item, move.from);
   const forward: CoveredStep[] = [{ op: move, from: move.from, to: move.to }];
-  path = move.to;
+  let path = move.to;
   for (let index = origin + 1; index < steps.length; index++) {
     const step = steps[index];
     if (!matchingAt(step.before, path, item).length) break;
@@ -2402,6 +2420,16 @@ function placementKeys(sig: string): string[] {
   const item = itemFromSig(sig);
   if (!item) return [`sig:${sig}`];
   return [`kind:${bookmarkSignature({ ...item, title: null })}`];
+}
+
+/**
+ * Title versus title, and a title rejecting a drop of this bookmark.
+ * Every field but the title, creation time included, so two bookmarks at one
+ * path, query or url that were created apart do not share it. A signature that
+ * did not parse stays on that sig, which already names one bookmark.
+ */
+function titleIdentityKeys(sig: string): string[] {
+  return placementKeys(sig).map((key) => `title-id:${key}`);
 }
 
 /** A tree ref's signature is the entry's fields, as bookmarkTree's `signature` writes them. Placements use `placementKeys`. */

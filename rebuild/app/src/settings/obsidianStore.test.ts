@@ -4989,6 +4989,231 @@ test("an unrelated group drop's former descendant path does not retire an unreso
   await unrelatedDropLeavesChain("former", "absent");
 });
 
+// H starts empty. After X -> W -> Z, drop G, and adopt A at X, a different bookmark is inserted
+// at W into H. It shares A's creation time, or neither has one and they share a heading. Drop H.
+// The floor walk must not cross that insert and claim A's chain.
+async function insertedDescendantLeavesChain(times: "equal" | "absent") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, ctime: number) => ({ type: "file" as const, ctime, path });
+  const marked = (path: string) => (times === "equal" ? file(path, 1) : { type: "file" as const, path, subpath: "#A" });
+  const a = marked("X.md");
+  const b = file("X.md", 2);
+  const y = file("Y.md", 3);
+  const z = marked("Z.md");
+  const inserted = marked("W.md");
+  const groupG = { type: "group" as const, ctime: 10, title: "G", items: [b] };
+  const groupH = { type: "group" as const, ctime: 11, title: "H", items: [] as unknown[] };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const nudge = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, groupG, y, groupH] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "W.md" }]);
+    settings.editBookmarks([{ op: "move", from: "W.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "G") }]);
+    const open = [z, y, groupH];
+    expect(settings.bookmarks).toEqual(open);
+    await settings.flush();
+    expect(onDisk()).toEqual(open);
+    await nudge([a, y, groupH]);
+    expect(onDisk()).toEqual([a, y, groupH]);
+    expect(settings.bookmarks).toEqual(open);
+    const into = bookmarkRef(settings.bookmarks, "H");
+    settings.editBookmarks([{ op: "insert", item: inserted, into }]);
+    const holding = [z, y, { ...groupH, items: [inserted] }];
+    expect(settings.bookmarks).toEqual(holding);
+    // Flush while H still holds the insert. A later flush of the dropped list would
+    // replay the insert at the root, because H is already gone from that file.
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: holding }, null, 2));
+    await settings.flush();
+    expect(onDisk()).toEqual(holding);
+    settings.editBookmarks([{ op: "drop", item: bookmarkRef(settings.bookmarks, "H") }]);
+    const dropped = [z, y];
+    expect(settings.bookmarks).toEqual(dropped);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: dropped }, null, 2));
+    await settings.flush();
+    expect(onDisk()).toEqual(dropped);
+    expect(settings.bookmarks).toEqual(dropped);
+    await nudge([a, y]);
+    // The insert at W must not floor A's chain, or W -> Z is rejected and A stops at W.
+    expect(settings.bookmarks).toEqual(dropped);
+    const marker = file("M.md", 13);
+    await nudge([z, y, marker]);
+    expect(onDisk()).toEqual([z, y, marker]);
+    expect(settings.bookmarks).toEqual([z, y, marker]);
+    await nudge([a, y, marker]);
+    expect(onDisk()).toEqual([a, y, marker]);
+    expect(settings.bookmarks).toEqual([a, y, marker]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an inserted descendant that shares a creation time does not floor an open rename chain", async () => {
+  // X to W to Z, drop G, and adopt A at X. Insert a different file at W into an empty H,
+  // with A's creation time and no heading. Drop H. Adopting A at X with H gone must still
+  // rename A to Z. A file that already has A at Z retires the chain, and putting A back at X leaves it there.
+  await insertedDescendantLeavesChain("equal");
+});
+
+test("an inserted descendant with no creation time does not floor an open rename chain", async () => {
+  // The same insert, with neither A nor the new file carrying a creation time. They share a
+  // heading, so a missing creation time does not make the insert into B. Adopting A at X still renames A to Z.
+  await insertedDescendantLeavesChain("absent");
+});
+
+function refMatching(items: readonly unknown[], match: (item: Record<string, unknown>) => boolean) {
+  let found: { sig: string; holds: string; whole: string; nth: number } | undefined;
+  walkBookmarks(items, (item, ref) => {
+    if (!found && match(item)) found = ref;
+  });
+  if (!found) throw new Error("no bookmark");
+  return found;
+}
+
+// Two bookmarks share the key a title used to floor (a path, a query, or a url). Each is titled.
+// A changed snapshot contains only the later title. The earlier title has to apply.
+async function earlierTitleSurvives(
+  first: Record<string, unknown>,
+  second: Record<string, unknown>,
+  matchFirst: (item: Record<string, unknown>) => boolean,
+  matchSecond: (item: Record<string, unknown>) => boolean,
+) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const initial = [first, second];
+  const extra = { type: "file" as const, ctime: 9, path: "E.md" };
+  const titled = { ...second, title: "Later" };
+  const early = { ...first, title: "Early" };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      const firstRef = refMatching(settings.bookmarks, matchFirst);
+      const secondRef = refMatching(settings.bookmarks, matchSecond);
+      settings.editBookmarks([{ op: "title", item: secondRef, title: "Later" }]);
+      expect(settings.bookmarks).toEqual([first, titled]);
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [first, titled, extra] }, null, 2));
+      await settings.flush();
+      expect(settings.bookmarks).toEqual([first, titled, extra]);
+      channel.postMessage({
+        vault: "/vault-a",
+        changes: [{ file: "bookmarks.json", key: "items", value: [{ op: "title", item: firstRef, title: "Early" }], at: 1, writer: "window-a" }],
+      });
+      await heard();
+      expect(settings.bookmarks).toEqual([early, titled, extra]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a later title does not reject an earlier title of another file at the same path", async () => {
+  // Two files at X.md, created apart. Each is titled. The snapshot has only the later title.
+  // The earlier title must still land: bookmarkTree tells the two files apart by creation time.
+  const first = { type: "file" as const, ctime: 1, path: "X.md" };
+  const second = { type: "file" as const, ctime: 2, path: "X.md" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("a later title does not reject an earlier title when the other file has no creation time", async () => {
+  // The same path. One file has no creation time and the other does, so they are not one bookmark.
+  const first = { type: "file" as const, path: "X.md" };
+  const second = { type: "file" as const, ctime: 2, path: "X.md" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime == null, (item) => item.ctime === 2);
+});
+
+test("a later title does not reject an earlier title of a folder that shares the file's path and creation time", async () => {
+  // Equal creation times. The path key cannot tell a file from a folder. The titles stay apart.
+  const first = { type: "file" as const, ctime: 1, path: "X.md" };
+  const second = { type: "folder" as const, ctime: 1, path: "X.md" };
+  await earlierTitleSurvives(first, second, (item) => item.type === "file", (item) => item.type === "folder");
+});
+
+test("a later title does not reject an earlier title of a folder that shares the path when neither has a creation time", async () => {
+  // Neither bookmark has a creation time. Type still tells the file from the folder.
+  const first = { type: "file" as const, path: "X.md" };
+  const second = { type: "folder" as const, path: "X.md" };
+  await earlierTitleSurvives(first, second, (item) => item.type === "file", (item) => item.type === "folder");
+});
+
+test("a later title does not reject an earlier title of another search with the same query", async () => {
+  const first = { type: "search" as const, ctime: 1, query: "tag:#x" };
+  const second = { type: "search" as const, ctime: 2, query: "tag:#x" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("a later title does not reject an earlier title of another search that has no creation time", async () => {
+  const first = { type: "search" as const, query: "tag:#x" };
+  const second = { type: "search" as const, ctime: 2, query: "tag:#x" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime == null, (item) => item.ctime === 2);
+});
+
+test("a later title does not reject an earlier title of another page with the same url", async () => {
+  const first = { type: "url" as const, ctime: 1, url: "https://example.com" };
+  const second = { type: "url" as const, ctime: 2, url: "https://example.com" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime === 1, (item) => item.ctime === 2);
+});
+
+test("a later title does not reject an earlier title of another page that has no creation time", async () => {
+  const first = { type: "url" as const, url: "https://example.com" };
+  const second = { type: "url" as const, ctime: 2, url: "https://example.com" };
+  await earlierTitleSurvives(first, second, (item) => item.ctime == null, (item) => item.ctime === 2);
+});
+
+test("a later title still rejects an older removal of that path, and not a drop of the other file", async () => {
+  // The title floor stays on the path, so a remove of X still loses. A drop names one
+  // bookmark. The other file at X is not the one that was titled, so its drop still applies.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, title?: string) => ({ type: "file" as const, ctime, path: "X.md", ...(title ? { title } : {}) });
+  const extra = { type: "file" as const, ctime: 9, path: "E.md" };
+  const initial = [file(1), file(2)];
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const channel = new BroadcastChannel("grove-settings");
+    try {
+      const firstRef = refMatching(settings.bookmarks, (item) => item.ctime === 1);
+      const secondRef = refMatching(settings.bookmarks, (item) => item.ctime === 2);
+      settings.editBookmarks([{ op: "title", item: secondRef, title: "Later" }]);
+      const titled = file(2, "Later");
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file(1), titled, extra] }, null, 2));
+      await settings.flush();
+      expect(settings.bookmarks).toEqual([file(1), titled, extra]);
+      const deliver = (op: BookmarkOp, at: number) => {
+        channel.postMessage({
+          vault: "/vault-a",
+          changes: [{ file: "bookmarks.json", key: "items", value: [op], at, writer: "window-a" }],
+        });
+        return heard();
+      };
+      await deliver({ op: "remove", path: "X.md" }, 1);
+      expect(settings.bookmarks).toEqual([file(1), titled, extra]);
+      await deliver({ op: "drop", item: firstRef }, 2);
+      expect(settings.bookmarks).toEqual([titled, extra]);
+    } finally {
+      channel.close();
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");
