@@ -515,3 +515,33 @@ The three new regressions failed on the store r28 left. Each one adopts A at Z a
 - A, B and C share the first rename. B and C both moved back to Y.
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r30
+
+A finished round trip stayed open. Presence at the path a rename left was judged before that bookmark's own later moves. Rename X to Y for A and B, then Y to X for A. Adopt A at X and B at Y. Both are where their own moves left them. Adopt A at X and B at X. B stays at X. It used to move back to Y: A was on the path the first rename left, so the whole rename was rejected, the later rename dropped A, and the retained op still named B. The same holds when neither file has a creation time, when B is the one that returns, and when a third bookmark stayed at Y. A chain X to Y to Z to X is the same rejection. An unfinished return still moves the bookmark that has not arrived: A at Y and B at X shows A at X and B at Y.
+
+A split has the same shape once the bookmarks meet again. A goes X to Y to Z to Y and rejoins B. Both at Y, then B back at X: B stays. A and B also diverge, A to Z and B to W, and A then moves to W. Both at W retires the shared rename. B back at X stays there. The intermediate step had already been contained and taken out of the batch while the other bookmark was still open. The chain walk only looked at the list in front of it, which no longer held A, so the later step did not count as A's chain and the shared rename kept both. A move that remembers the bookmark, and leaves the path the chain is on, is still that chain when the list does not hold the bookmark. A move with nothing recorded does not jump the gap, and neither does one that remembers a different bookmark. A gap the list does show still stops the walk.
+
+A drop of B, then A's return to X, retires the rename once A is adopted at X: A has arrived and the drop took B. Putting B back at X leaves it there. A title on A, set before the shared rename or after it and before the return, stays on A. B put back at X is not titled. The title and the drop together do the same.
+
+Where a bookmark on the old path is judged, and whether the follow comes first:
+
+- `identitiesAccountedAtDestination` (`waitingOnOriginalPath`). Containment of a rename. Was: any remembered bookmark on the path the move left rejected the whole rename, before the follow. Now each bookmark is followed through the later moves that carried it, and presence on the old path rejects it only when that is not where it ended. Fixed (r30).
+- `movesConsumedByCoveredRemoval`. The same early rejection, so a drop could not retire the rename while the returned bookmark sat on the old path. The follow is the one containment uses. Fixed (r30).
+- `carryLineage` and `lineageBack`. Retirement, the chain keys, `unresolvedCarry`, and the drop's lineage. A gap the list shows still stops the walk. A list that never held the bookmark is not that gap: a remembered move that meets the path stays in the chain. An unrecorded move does not. Fixed (r30). The keys are unchanged (r27).
+- `followTreePath`. Still only a move whose memory names that bookmark. No change (r29). The rejection now runs after it.
+- `carriedDestination`, `absorbIntroduced`, `rewindMoves`, `replayContainedOps`. No change (r29). A place still spares a bookmark the snapshot kept on the old path of the move being replayed. A round trip's first step is that path for the bookmark that came back, and the return step is what puts it there.
+- `replayBookmarkOps`, `movedDropKeys`, `moveSuperseded`, `formerDescendantFloors`, `carriedMemberPathFloors`. No change (r26, r27, r28). The floors still use the chain `carryLineage` records, which now includes the remembered step the list did not show.
+
+The new regressions, each checked on disk and on screen:
+
+- X to Y, then Y to X for A. A at X and B at Y, then B at X, then A at Y and B at X. With creation times, without, and with a third bookmark. Also with B as the one that returns.
+- X to Y to Z to X. The same adopts, and A left on Z with B at X. With and without creation times.
+- A leaves to Z and rejoins B at Y. With and without creation times.
+- A and B diverge to Z and W, then A joins B at W. B back at X stays. A on Z and B on X stay.
+- The return has not landed: A at Y and B at X shows A at X and B at Y.
+- Drop B, return A, adopt A at X, put B back at X. With and without creation times.
+- Title A before the rename, and title A at Y before the return. B stays untitled. Without creation times for the title set first.
+- Title A, drop B, return A. B put back at X stays untitled.
+
+`heard()` was left as r21 fixed it.

@@ -6153,6 +6153,436 @@ test("a completed shared rename stays retired when two other bookmarks come back
   await completedRenameLeavesTheOthers([file(1), file(2), file(3)]);
 });
 
+// After the shared rename, only `walker` keeps moving. `hops` are the paths it
+// travels after Y, each flushed while that bookmark is the only one on the list.
+// Each entry of `adopts` is a path per bookmark. The first is where every move
+// has landed. Each later file must be left as written: a finished rename must
+// not replay.
+async function walkerLeavesTheOthers(
+  atX: Record<string, unknown>[],
+  walker: number,
+  hops: readonly string[],
+  adopts: readonly (readonly string[])[],
+) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const only = (path: string, indexes: number[]) => indexes.map((index) => ({ ...atX[index], path }));
+  const at = (paths: readonly string[]) => paths.map((path, index) => ({ ...atX[index], path }));
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: atX }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = atX.map((item) => ({ ...item, path: "Y.md" }));
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    expect(settings.bookmarks).toEqual(renamed);
+    await adopt(only("X.md", [walker]));
+    expect(onDisk()).toEqual(only("X.md", [walker]));
+    expect(settings.bookmarks).toEqual(only("Y.md", [walker]));
+    let from = "Y.md";
+    for (const hop of hops) {
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: only(from, [walker]) }, null, 2));
+      settings.editBookmarks([{ op: "move", from, to: hop }]);
+      expect(settings.bookmarks).toEqual(only(hop, [walker]));
+      await settings.flush();
+      expect(onDisk()).toEqual(only(hop, [walker]));
+      expect(settings.bookmarks).toEqual(only(hop, [walker]));
+      from = hop;
+    }
+    for (const paths of adopts) {
+      const items = at(paths);
+      await adopt(items);
+      expect(onDisk()).toEqual(items);
+      expect(settings.bookmarks).toEqual(items);
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a round trip back to the original path does not keep the shared rename for the bookmark that stayed", async () => {
+  // Rename X to Y for A and B, then Y to X for A. Adopt A at X and B at Y: both
+  // moves have landed. A is back on the path the first rename left. A later file
+  // puts B at X. B stays at X. It used to move to Y: A being on the old path
+  // rejected the first rename before A's return was followed. Putting A on Y and
+  // B on X afterwards leaves both there, so the return move is retired too.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await walkerLeavesTheOthers([file(1), file(2)], 0, ["X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Y.md", "X.md"],
+  ]);
+});
+
+test("a round trip back to the original path does not keep the shared rename when neither file has a creation time", async () => {
+  // The same return, with no creation time. The headings tell A from B, so A's
+  // move back to X is not B's. B comes back to X and stays there.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await walkerLeavesTheOthers([file("#A"), file("#B")], 0, ["X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Y.md", "X.md"],
+  ]);
+});
+
+test("a round trip back to the original path does not keep the shared rename for two bookmarks that stayed", async () => {
+  // Three bookmarks share the first rename. Only A returns to X. Adopt A at X
+  // and B and C at Y, then a file with B and C at X. Both stay at X.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await walkerLeavesTheOthers([file(1), file(2), file(3)], 0, ["X.md"], [
+    ["X.md", "Y.md", "Y.md"],
+    ["X.md", "X.md", "X.md"],
+    ["Y.md", "X.md", "X.md"],
+  ]);
+});
+
+test("the bookmark that returns to the original path can be the one that was not renamed first on screen", async () => {
+  // The same shared rename, then Y to X for B alone. Adopt A at Y and B at X.
+  // Both have arrived. A later file puts A at X. A stays at X. The rejection
+  // used to see B on the old path and keep the rename for A.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await walkerLeavesTheOthers([file(1), file(2)], 1, ["X.md"], [
+    ["Y.md", "X.md"],
+    ["X.md", "X.md"],
+    ["X.md", "Y.md"],
+  ]);
+});
+
+test("the bookmark that returns to the original path can be the other one when neither file has a creation time", async () => {
+  // B returns, and neither file has a creation time. The headings keep A's
+  // rename from being treated as B's. A later file puts A at X and A stays.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await walkerLeavesTheOthers([file("#A"), file("#B")], 1, ["X.md"], [
+    ["Y.md", "X.md"],
+    ["X.md", "X.md"],
+    ["X.md", "Y.md"],
+  ]);
+});
+
+test("a longer chain that returns to the original path does not keep the shared rename", async () => {
+  // Rename X to Y for A and B, then Y to Z and Z to X for A. Adopt A at X and
+  // B at Y. Both chains have landed. A later file puts B at X. B stays. A on
+  // the path the chain passed, and B on X, stay there too.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await walkerLeavesTheOthers([file(1), file(2)], 0, ["Z.md", "X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("a longer chain that returns to the original path does not keep the shared rename when neither file has a creation time", async () => {
+  // X to Y to Z to X for A, with no creation time. The headings tell A from B.
+  // B comes back to X and stays there.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await walkerLeavesTheOthers([file("#A"), file("#B")], 0, ["Z.md", "X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("a bookmark that leaves the shared path and rejoins it does not keep the rename for the one that stayed", async () => {
+  // Rename X to Y for A and B, then Y to Z and Z to Y for A. A has rejoined B.
+  // Adopt both at Y. A later file puts B at X. B stays at X.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await walkerLeavesTheOthers([file(1), file(2)], 0, ["Z.md", "Y.md"], [
+    ["Y.md", "Y.md"],
+    ["Y.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("a bookmark that leaves the shared path and rejoins it does not keep the rename when neither file has a creation time", async () => {
+  // The same split and rejoin, with no creation time. The headings tell A from
+  // B. B comes back to X and stays there.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await walkerLeavesTheOthers([file("#A"), file("#B")], 0, ["Z.md", "Y.md"], [
+    ["Y.md", "Y.md"],
+    ["Y.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("an unfinished round trip still moves the bookmark that has not arrived", async () => {
+  // Rename X to Y for A and B, then Y to X for A, and flush. Adopt A at Y and
+  // B at X. A's return has not landed, and B has not arrived at Y. The screen
+  // shows A at X and B at Y. Treating A as already home must not drop B's move.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const a = file(1);
+  const b = file(2);
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, b] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    await settings.flush();
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...a, path: "X.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([{ ...a, path: "Y.md" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...a, path: "Y.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "X.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([{ ...a, path: "X.md" }]);
+    const pending = [{ ...a, path: "Y.md" }, { ...b, path: "X.md" }];
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: pending }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(pending);
+    expect(settings.bookmarks).toEqual([{ ...a, path: "X.md" }, { ...b, path: "Y.md" }]);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+// Drop B while the shared rename is still the one that carried both, then send
+// A back to X. Adopting A at X, with B gone, retires the rename: A arrived by
+// the return, and the drop took B. Putting B back at X must leave it there.
+async function roundTripDropLeavesTheOther(atX: Record<string, unknown>[], matchB: (item: Record<string, unknown>) => boolean) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const marker = { type: "file" as const, ctime: 13, path: "M.md" };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: atX }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = atX.map((item) => ({ ...item, path: "Y.md" }));
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    const droppedRef = refMatching(settings.bookmarks, matchB);
+    settings.editBookmarks([{ op: "drop", item: droppedRef }]);
+    expect(settings.bookmarks).toEqual([renamed[0]]);
+    await adopt([{ ...atX[0], path: "X.md" }]);
+    expect(onDisk()).toEqual([{ ...atX[0], path: "X.md" }]);
+    expect(settings.bookmarks).toEqual([{ ...atX[0], path: "Y.md" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...atX[0], path: "Y.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "X.md" }]);
+    expect(settings.bookmarks).toEqual([{ ...atX[0], path: "X.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual([{ ...atX[0], path: "X.md" }]);
+    const arrived = [{ ...atX[0], path: "X.md" }, marker];
+    await adopt(arrived);
+    expect(onDisk()).toEqual(arrived);
+    expect(settings.bookmarks).toEqual(arrived);
+    const returned = [{ ...atX[0], path: "X.md" }, { ...atX[1], path: "X.md" }, marker];
+    await adopt(returned);
+    expect(onDisk()).toEqual(returned);
+    expect(settings.bookmarks).toEqual(returned);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a round trip and a drop of the other bookmark do not replay the shared rename when that bookmark returns", async () => {
+  // Rename X to Y for A and B, drop B, then Y to X for A. Adopt A at X. The
+  // rename is done: A is home, and the drop took B. Putting B back at X leaves
+  // it there. A's presence on the old path used to keep the rename, and the
+  // next file moved B to Y.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await roundTripDropLeavesTheOther([file(1), file(2)], (item) => item.ctime === 2);
+});
+
+test("a round trip and a drop of the other bookmark do not replay the shared rename when neither file has a creation time", async () => {
+  // The same drop and return, with no creation time. The headings tell the
+  // dropped bookmark from the one that came back. Putting the dropped one at
+  // X leaves it there.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await roundTripDropLeavesTheOther([file("#A"), file("#B")], (item) => item.subpath === "#B");
+});
+
+// Title A, share the rename, and send A back to X. The title stays on A. B,
+// put back on X, stays there and does not take A's title.
+async function roundTripKeepsTheTitle(atX: Record<string, unknown>[], matchA: (item: Record<string, unknown>) => boolean, titleFirst: boolean) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const titled = { ...atX[0], path: "X.md", title: "Kept" };
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: atX }, null, 2) });
+    if (titleFirst) {
+      settings.editBookmarks([{ op: "title", item: refMatching(settings.bookmarks, matchA), title: "Kept" }]);
+      expect(settings.bookmarks).toEqual([{ ...atX[0], title: "Kept" }, atX[1]]);
+    }
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = atX.map((item) => ({ ...item, path: "Y.md", ...(titleFirst && item === atX[0] ? { title: "Kept" } : {}) }));
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    if (!titleFirst) {
+      settings.editBookmarks([{ op: "title", item: refMatching(settings.bookmarks, matchA), title: "Kept" }]);
+      expect(settings.bookmarks).toEqual([{ ...renamed[0], title: "Kept" }, renamed[1]]);
+    }
+    await adopt([{ ...atX[0], path: "X.md", ...(titleFirst ? { title: "Kept" } : {}) }]);
+    expect(settings.bookmarks).toEqual([{ ...atX[0], path: "Y.md", title: "Kept" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...atX[0], path: "Y.md", title: "Kept" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "X.md" }]);
+    expect(settings.bookmarks).toEqual([titled]);
+    await settings.flush();
+    expect(onDisk()).toEqual([titled]);
+    const arrived = [titled, { ...atX[1], path: "Y.md" }];
+    await adopt(arrived);
+    expect(onDisk()).toEqual(arrived);
+    expect(settings.bookmarks).toEqual(arrived);
+    const returned = [titled, { ...atX[1], path: "X.md" }];
+    await adopt(returned);
+    expect(onDisk()).toEqual(returned);
+    expect(settings.bookmarks).toEqual(returned);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a title on the bookmark that returns to the original path stays there and the other bookmark stays put", async () => {
+  // A is titled, then X moves to Y for A and B, then A returns to X. Adopt A
+  // at X with the title and B at Y. A later file puts B at X. B stays at X,
+  // without A's title.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await roundTripKeepsTheTitle([file(1), file(2)], (item) => item.ctime === 1, true);
+});
+
+test("a title made after the shared rename follows the bookmark that returns to the original path", async () => {
+  // The title is set on A at Y, after the shared rename and before A returns
+  // to X. It follows A home. B, put back at X, stays there and is not titled.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await roundTripKeepsTheTitle([file(1), file(2)], (item) => item.ctime === 1, false);
+});
+
+test("a title on the bookmark that returns stays there when neither file has a creation time", async () => {
+  // The title is set before the rename. Neither file has a creation time. The
+  // headings tell A from B, so the title does not land on B, and B stays at X.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await roundTripKeepsTheTitle([file("#A"), file("#B")], (item) => item.subpath === "#A", true);
+});
+
+test("bookmarks that diverge and then meet again do not keep the shared rename", async () => {
+  // Rename X to Y for A and B. A goes on to Z. B goes on to W. A then moves
+  // from Z to W, where B already is. Adopt both at W. A later file puts B at
+  // X. B stays at X. A on Z and B on X stay there too.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  const a = file(1);
+  const b = file(2);
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [a, b] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    await settings.flush();
+    await adopt([{ ...a, path: "X.md" }]);
+    expect(settings.bookmarks).toEqual([{ ...a, path: "Y.md" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...a, path: "Y.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "Z.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([{ ...a, path: "Z.md" }]);
+    await adopt([{ ...b, path: "Y.md" }]);
+    expect(onDisk()).toEqual([{ ...b, path: "Y.md" }]);
+    expect(settings.bookmarks).toEqual([{ ...b, path: "Y.md" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...b, path: "Y.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "W.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([{ ...b, path: "W.md" }]);
+    await adopt([{ ...a, path: "Z.md" }]);
+    expect(settings.bookmarks).toEqual([{ ...a, path: "Z.md" }]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...a, path: "Z.md" }] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Z.md", to: "W.md" }]);
+    await settings.flush();
+    expect(settings.bookmarks).toEqual([{ ...a, path: "W.md" }]);
+    const arrived = [{ ...a, path: "W.md" }, { ...b, path: "W.md" }];
+    await adopt(arrived);
+    expect(onDisk()).toEqual(arrived);
+    expect(settings.bookmarks).toEqual(arrived);
+    const returned = [{ ...a, path: "W.md" }, { ...b, path: "X.md" }];
+    await adopt(returned);
+    expect(onDisk()).toEqual(returned);
+    expect(settings.bookmarks).toEqual(returned);
+    const split = [{ ...a, path: "Z.md" }, { ...b, path: "X.md" }];
+    await adopt(split);
+    expect(onDisk()).toEqual(split);
+    expect(settings.bookmarks).toEqual(split);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
+test("a title and a drop together do not replay a shared rename after one bookmark returns to the original path", async () => {
+  // Title A, rename X to Y for A and B, drop B, and return A to X. Adopt A at
+  // X with the title. Putting B back at X leaves B there, untitled. A keeps
+  // the title.
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (ctime: number, path = "X.md", title?: string) => ({ type: "file" as const, ctime, path, ...(title ? { title } : {}) });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file(1), file(2)] }, null, 2) });
+    settings.editBookmarks([{ op: "title", item: refMatching(settings.bookmarks, (item) => item.ctime === 1), title: "Kept" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    await settings.flush();
+    settings.editBookmarks([{ op: "drop", item: refMatching(settings.bookmarks, (item) => item.ctime === 2) }]);
+    expect(settings.bookmarks).toEqual([file(1, "Y.md", "Kept")]);
+    await adopt([file(1, "X.md", "Kept")]);
+    expect(settings.bookmarks).toEqual([file(1, "Y.md", "Kept")]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [file(1, "Y.md", "Kept")] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "X.md" }]);
+    await settings.flush();
+    const marker = file(13, "M.md");
+    const arrived = [file(1, "X.md", "Kept"), marker];
+    await adopt(arrived);
+    expect(onDisk()).toEqual(arrived);
+    expect(settings.bookmarks).toEqual(arrived);
+    const returned = [file(1, "X.md", "Kept"), file(2, "X.md"), marker];
+    await adopt(returned);
+    expect(onDisk()).toEqual(returned);
+    expect(settings.bookmarks).toEqual(returned);
+  } finally {
+    settings.leaveWindows();
+  }
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");
