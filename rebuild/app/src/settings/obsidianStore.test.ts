@@ -7075,6 +7075,605 @@ test("an unrelated bookmark whose pending rename shares a path and a creation ti
   );
 });
 
+// A at X and C at Y, distinct titles. Rename X to Y and flush, so both sit at Y.
+// A stale file still has A at X and C at Y. C was already at Y, so C's presence
+// is not A arriving. The rename replays and A is shown at Y. Disk keeps the file.
+async function preexistingDestinationKeepsTheRename(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const mover = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const resident = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "Y.md", title: "Charlie" }
+    : { type: "file" as const, path: "Y.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [mover, resident] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [at("Y.md", mover), resident];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const stale = [mover, resident];
+    await adopt(stale);
+    expect(onDisk()).toEqual(stale);
+    expect(settings.bookmarks).toEqual(renamed);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an existing bookmark at the destination does not discard a pending rename", async () => {
+  // Neither file has a creation time. The titles are Alpha and Charlie. Adopting
+  // A back at X, with C still at Y, used to retire the rename: C matched A once
+  // titles were ignored, and A stayed at X.
+  await preexistingDestinationKeepsTheRename("absent");
+});
+
+test("an existing bookmark at the destination with the same creation time does not discard a pending rename", async () => {
+  // The same collision. A and C are both created at 1, and the titles still differ.
+  await preexistingDestinationKeepsTheRename("matching");
+});
+
+// A and C start at X. Move both to Y, drop A, then move C off Y and back. Flush.
+// Adopt the list from after the shared move, before the drop. A is still at Y there.
+// C's later moves must not retire A's drop: they share a creation time, or both
+// have none, and the titles differ. A is removed. C stays at Y. Disk keeps the file.
+async function siblingMoveDoesNotRetireTheDrop(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, title: string) => ({
+    type: "file" as const,
+    path,
+    title,
+    ...(times === "matching" ? { ctime: 1 } : {}),
+  });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [file("X.md", "Alpha"), file("X.md", "Charlie")] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const bothAtY = [file("Y.md", "Alpha"), file("Y.md", "Charlie")];
+    expect(settings.bookmarks).toEqual(bothAtY);
+    const drop = refMatching(settings.bookmarks, (item) => item.title === "Alpha");
+    settings.editBookmarks([{ op: "drop", item: drop }]);
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "Z.md" }]);
+    settings.editBookmarks([{ op: "move", from: "Z.md", to: "Y.md" }]);
+    const left = [file("Y.md", "Charlie")];
+    expect(settings.bookmarks).toEqual(left);
+    await settings.flush();
+    expect(onDisk()).toEqual(left);
+    await adopt(bothAtY);
+    expect(onDisk()).toEqual(bothAtY);
+    expect(settings.bookmarks).toEqual(left);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a later move of another bookmark with no creation time does not retire a drop", async () => {
+  // Neither file has a creation time. The titles are Alpha and Charlie. Adopting
+  // both back at Y used to keep Alpha: Charlie's return raised a path floor on the
+  // placement key, and that key ignores the title.
+  await siblingMoveDoesNotRetireTheDrop("absent");
+});
+
+test("a later move of another bookmark with the same creation time does not retire a drop", async () => {
+  // The same drop. A and C are both created at 1, and the titles still differ.
+  await siblingMoveDoesNotRetireTheDrop("matching");
+});
+
+// Move X to Y, flush, and adopt A and C back at X. Then drop A. The snapshot
+// does not have A at Y yet. The pending move brings it there, and the drop
+// removes it. Disk keeps the adopted file.
+async function dropFollowsPendingMove(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (path: string, title: string) => ({
+    type: "file" as const,
+    path,
+    title,
+    ...(times === "matching" ? { ctime: 1 } : {}),
+  });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    const initial = [file("X.md", "Alpha"), file("X.md", "Charlie")];
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const moved = [file("Y.md", "Alpha"), file("Y.md", "Charlie")];
+    expect(settings.bookmarks).toEqual(moved);
+    await settings.flush();
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: initial }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(initial);
+    expect(settings.bookmarks).toEqual(moved);
+    const drop = refMatching(settings.bookmarks, (item) => item.title === "Alpha");
+    settings.editBookmarks([{ op: "drop", item: drop }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(initial);
+    expect(settings.bookmarks).toEqual([file("Y.md", "Charlie")]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a drop still removes a bookmark a pending rename brings to that path", async () => {
+  // Neither file has a creation time. Adopting both back at X, then dropping
+  // Alpha, used to leave Alpha at Y: the drop looked done because Y did not
+  // hold it yet, and the rename then put it there.
+  await dropFollowsPendingMove("absent");
+});
+
+test("a drop still removes a bookmark a pending rename brings to that path when the creation time matches", async () => {
+  // The same drop. A and C are both created at 1, and the titles still differ.
+  await dropFollowsPendingMove("matching");
+});
+
+// Drop A, drop C, and flush, so the file is empty. Adopt A and C back at X.
+// Both drops replay. A later drop must not retire the earlier one.
+async function bothDropsReplay(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const file = (title: string) => ({
+    type: "file" as const,
+    path: "X.md",
+    title,
+    ...(times === "matching" ? { ctime: 1 } : {}),
+  });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  settings.shareWithWindows();
+  try {
+    const initial = [file("Alpha"), file("Charlie")];
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: initial }, null, 2) });
+    const first = refMatching(settings.bookmarks, (item) => item.title === "Alpha");
+    settings.editBookmarks([{ op: "drop", item: first }]);
+    const second = refMatching(settings.bookmarks, (item) => item.title === "Charlie");
+    settings.editBookmarks([{ op: "drop", item: second }]);
+    expect(settings.bookmarks).toEqual([]);
+    await settings.flush();
+    expect(onDisk()).toEqual([]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: initial }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    expect(onDisk()).toEqual(initial);
+    expect(settings.bookmarks).toEqual([]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a later drop does not retire an earlier drop of a bookmark with no creation time", async () => {
+  // Neither file has a creation time. Putting both back used to keep them:
+  // Charlie's drop raised an absence floor on the placement key, which ignores
+  // the title, and Alpha's drop was discarded.
+  await bothDropsReplay("absent");
+});
+
+test("a later drop does not retire an earlier drop of a bookmark with the same creation time", async () => {
+  // The same two drops. A and C are both created at 1, and the titles still differ.
+  await bothDropsReplay("matching");
+});
+
+// Reference model for the seeded oracle below.
+//
+// Each bookmark is one id. A rename carries the ids that were on its path when it
+// was made, and a later replay moves those ids only. A title Grove set is part of
+// that chain. A drop Grove made removes that id when it is still at the path and
+// title the drop named.
+//
+// Adopting a snapshot replays the ops the snapshot does not already satisfy, in order:
+// a carried id moves when it is sitting on the path the rename left; a title is
+// written onto that id; a drop removes it. An id is already satisfied when the
+// snapshot has it where this op and its own later ops leave it. A round trip back
+// to the path it left counts as arrived. Another id on that path does not, even
+// when the creation time matches or both are missing. Once every id a rename still
+// carries has arrived, or a drop Grove made took it, the rename is done and a later
+// snapshot does not apply it. An id the snapshot omits, with no such drop, does not
+// retire the rename and is not put back.
+//
+// A title or a drop names the list it was made against. It lands on a file, or on a
+// later replay, when that entry is the only one of its kind there, or the list is
+// still the one the edit saw. Applying it whenever the id was still present was wrong:
+// a second bookmark that shares the creation time, or shares having none, changes the
+// ref, and the edit does not guess. A title whose bookmark a contained rename has
+// carried is aimed at the path the snapshot holds, when that entry is the only one of
+// its kind there. The first model left the title on the path the edit named, so a
+// finished chain put the old title back.
+//
+// The bytes on disk are a different step. Edits sit in the write lane until a flush.
+// A flush writes that lane onto the file that is already on disk. Planting a snapshot
+// replaces that file first, then the flush writes the lane onto the planted bytes.
+// A move renames every file the file currently has on that path, which is how an
+// unflushed bookmark edit has always been saved. A title or a drop lands only when
+// the id is still at the path and title the edit named. When the written file is
+// already the list on screen, the batches stay and rebuild that list. They are not
+// retired. The first version of this model retired them whenever the file contained
+// them, and it expected every flush to leave the screen's list on disk. A flush
+// leaves the file the lane produced. The screen is that file only when the two
+// already matched, or after the ops the file does not contain are replayed.
+//
+// Creation time does not separate these bookmarks: it is shared, or missing on all
+// of them. The id does. A title Grove set, and a title the snapshot changed, stay on
+// that id and do not move a different one.
+test("seeded bookmark chains stay on their own ops", async () => {
+  const seeds = 200;
+  const failures: string[] = [];
+  for (let seed = 1; seed <= seeds; seed++) {
+    try {
+      await runBookmarkOracleSeed(seed);
+    } catch (err) {
+      failures.push(`seed ${seed}: ${err instanceof Error ? err.message : String(err)}`);
+      if (failures.length >= 5) break;
+    }
+  }
+  expect(failures, failures.join("\n")).toEqual([]);
+}, 60_000);
+
+type OracleMark = { id: number; title: string; path: string; ctime?: number };
+type OracleCarried = { id: number; title: string };
+type OracleOp =
+  | { kind: "move"; from: string; to: string; carried: OracleCarried[] }
+  | { kind: "title"; id: number; title: string; path: string; seen: string; captured: string; unique: boolean }
+  | { kind: "drop"; id: number; title: string; path: string; captured: string; unique: boolean };
+
+function oracleMulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function oracleCanon(items: readonly unknown[]) {
+  return items.map((raw) => {
+    const item = raw as Record<string, unknown>;
+    return `${item.type}|${item.ctime ?? ""}|${item.path ?? ""}|${item.subpath ?? ""}|${typeof item.title === "string" ? item.title : ""}`;
+  });
+}
+
+function oracleItems(marks: readonly OracleMark[]) {
+  return marks.map((mark) => {
+    const item: Record<string, unknown> = { type: "file", path: mark.path };
+    if (mark.ctime !== undefined) item.ctime = mark.ctime;
+    if (mark.title) item.title = mark.title;
+    return item;
+  });
+}
+
+function oracleResolved(id: number, fromIndex: number, ops: readonly OracleOp[]) {
+  const move = ops[fromIndex];
+  if (!move || move.kind !== "move") return "";
+  let path = move.to;
+  for (let index = fromIndex + 1; index < ops.length; index++) {
+    const op = ops[index];
+    if (op.kind === "move" && op.from === path && op.carried.some((carried) => carried.id === id)) path = op.to;
+  }
+  return path;
+}
+
+function oracleAccounted(id: number, fromIndex: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+  const mark = snapshot.find((candidate) => candidate.id === id);
+  if (!mark) return ops.some((op) => op.kind === "drop" && op.id === id);
+  return mark.path === oracleResolved(id, fromIndex, ops);
+}
+
+/**
+ * A covered rename aims a title at the path the snapshot holds.
+ * The follow stops at a later move the snapshot has not contained: that move still replays.
+ * The entry has to be the only one of its kind there. A shared kind keeps the whole-list ref,
+ * which does not survive the aim.
+ */
+function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]): Extract<OracleOp, { kind: "title" }> {
+  let path = op.path;
+  for (let later = index + 1; later < ops.length; later++) {
+    const next = ops[later];
+    if (next.kind !== "move" || next.from !== path || !next.carried.some((carried) => carried.id === op.id)) continue;
+    if (!oracleAccounted(op.id, later, snapshot, ops)) break;
+    path = next.to;
+  }
+  if (path === op.path) return op;
+  const mark = snapshot.find((candidate) => candidate.id === op.id);
+  if (!mark || mark.path !== path || mark.title !== op.seen) return op;
+  if (snapshot.filter((candidate) => oracleKind(candidate) === oracleKind(mark)).length !== 1) return op;
+  return { ...op, path, unique: true };
+}
+
+/** Ops the snapshot does not already satisfy. A move keeps only the ids still open. */
+function oracleRemaining(snapshot: readonly OracleMark[], ops: readonly OracleOp[]): OracleOp[] {
+  const kept: OracleOp[] = [];
+  for (let index = 0; index < ops.length; index++) {
+    const op = ops[index];
+    if (op.kind === "move") {
+      const carried = op.carried.filter((carried) => !oracleAccounted(carried.id, index, snapshot, ops));
+      if (carried.length) kept.push({ ...op, carried });
+      continue;
+    }
+    if (op.kind === "title") {
+      const aimed = oracleRetarget(op, index, snapshot, ops);
+      const mark = snapshot.find((candidate) => candidate.id === op.id);
+      if (!mark) {
+        if (!ops.some((candidate) => candidate.kind === "drop" && candidate.id === op.id)) kept.push(aimed);
+        continue;
+      }
+      if (mark.path === aimed.path && mark.title === op.title) continue;
+      if (mark.title !== op.title || mark.path !== aimed.path) kept.push(aimed);
+      continue;
+    }
+    if (snapshot.some((candidate) => candidate.id === op.id)) kept.push(op);
+  }
+  return kept;
+}
+
+function oracleListCanon(marks: readonly OracleMark[]) {
+  return oracleCanon(oracleItems(marks)).join(",");
+}
+
+function oracleKind(mark: OracleMark) {
+  return `${mark.ctime ?? ""}|${mark.path}`;
+}
+
+/** A title or a drop names one list. It lands when that entry is the only one of its kind, or the list is the one the edit saw. */
+function oracleRefHits(state: readonly OracleMark[], op: Extract<OracleOp, { kind: "title" | "drop" }>) {
+  const seen = op.kind === "title" ? op.seen : op.title;
+  const mark = state.find((candidate) => candidate.id === op.id);
+  if (!mark || mark.path !== op.path || mark.title !== seen) return false;
+  const uniqueNow = state.filter((candidate) => oracleKind(candidate) === oracleKind(mark)).length === 1;
+  if (op.unique && uniqueNow) return true;
+  return oracleListCanon(state) === op.captured;
+}
+
+function oracleProject(snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+  const state = snapshot.map((mark) => ({ ...mark }));
+  const find = (id: number) => state.find((candidate) => candidate.id === id);
+  for (const op of ops) {
+    if (op.kind === "move") {
+      for (const carried of op.carried) {
+        const mark = find(carried.id);
+        if (!mark || mark.path !== op.from) continue;
+        mark.path = op.to;
+      }
+      continue;
+    }
+    if (!oracleRefHits(state, op)) continue;
+    if (op.kind === "title") {
+      const mark = find(op.id);
+      if (mark) mark.title = op.title;
+      continue;
+    }
+    const at = state.findIndex((candidate) => candidate.id === op.id);
+    if (at >= 0) state.splice(at, 1);
+  }
+  return state;
+}
+
+/** The write lane, applied to whatever the file holds. A move is path-wide until it has been saved. */
+function oracleWrite(snapshot: readonly OracleMark[], lane: readonly OracleOp[]) {
+  const state = snapshot.map((mark) => ({ ...mark }));
+  for (const op of lane) {
+    if (op.kind === "move") {
+      for (const mark of state) if (mark.path === op.from) mark.path = op.to;
+      continue;
+    }
+    if (!oracleRefHits(state, op)) continue;
+    if (op.kind === "title") {
+      const mark = state.find((candidate) => candidate.id === op.id);
+      if (mark) mark.title = op.title;
+      continue;
+    }
+    const at = state.findIndex((candidate) => candidate.id === op.id);
+    if (at >= 0) state.splice(at, 1);
+  }
+  return state;
+}
+
+async function runBookmarkOracleSeed(seed: number) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const rng = oracleMulberry32(seed);
+  const pick = (n: number) => Math.floor(rng() * n);
+  const ctime = rng() < 0.5 ? undefined : 1;
+  const count = 2 + pick(3);
+  const paths = ["P0.md", "P1.md", "P2.md", "P3.md"];
+  let titleN = 0;
+  const freshTitle = () => `T${titleN++}`;
+  let marks: OracleMark[] = [];
+  for (let id = 0; id < count; id++) {
+    marks.push({ id, title: freshTitle(), path: id < 2 ? paths[0] : paths[pick(paths.length)], ...(ctime === undefined ? {} : { ctime }) });
+  }
+  let diskMarks: OracleMark[] = marks.map((mark) => ({ ...mark }));
+  let ops: OracleOp[] = [];
+  let lane: OracleOp[] = [];
+  const log: string[] = [];
+  const checkpoints: OracleMark[][] = [];
+  const snap = () => marks.map((mark) => ({ ...mark }));
+  const remember = () => checkpoints.push(snap());
+  const shown = () => oracleCanon(settings.bookmarks as unknown[]);
+  const expectScreen = (label: string) => {
+    const expected = oracleCanon(oracleItems(marks));
+    const actual = shown();
+    if (expected.join(",") !== actual.join(",")) {
+      throw new Error(`${label}\nsteps: ${log.join("; ")}\nexpected: ${expected.join(" ")}\nactual: ${actual.join(" ")}`);
+    }
+  };
+  const settle = (written: readonly OracleMark[]) => {
+    diskMarks = written.map((mark) => ({ ...mark }));
+    if (oracleCanon(oracleItems(diskMarks)).join(",") === oracleCanon(oracleItems(marks)).join(",")) return;
+    const remaining = oracleRemaining(diskMarks, ops);
+    marks = oracleProject(diskMarks, remaining);
+    ops = remaining;
+  };
+  const plant = async (items: readonly OracleMark[], label: string) => {
+    const list = oracleItems(items);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: list }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+    const written = oracleWrite(items, lane);
+    lane = [];
+    const diskItems = oracleCanon(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items);
+    const expectDisk = oracleCanon(oracleItems(written));
+    if (diskItems.join(",") !== expectDisk.join(",")) {
+      throw new Error(`${label} wrote the file\nsteps: ${log.join("; ")}\ndisk: ${diskItems.join(" ")}\nwritten: ${expectDisk.join(" ")}`);
+    }
+    settle(written);
+    expectScreen(label);
+    remember();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: oracleItems(marks) }, null, 2) });
+    expectScreen("open");
+    remember();
+    const steps = 4 + pick(5);
+    for (let step = 0; step < steps; step++) {
+      const roll = pick(7);
+      if (roll === 0 || roll === 1) {
+        const occupied = [...new Set(marks.map((mark) => mark.path))];
+        if (!occupied.length) continue;
+        const from = occupied[pick(occupied.length)];
+        const choices = paths.filter((path) => path !== from);
+        const to = choices[pick(choices.length)];
+        const carried = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title }));
+        if (!carried.length) continue;
+        settings.editBookmarks([{ op: "move", from, to }]);
+        for (const mark of marks) if (mark.path === from) mark.path = to;
+        const move = { kind: "move" as const, from, to, carried };
+        ops.push(move);
+        lane.push(move);
+        log.push(`move ${from} ${to} [${carried.map((carried) => carried.id).join(",")}]`);
+        expectScreen("move");
+        remember();
+      } else if (roll === 2) {
+        const occupied = [...new Set(marks.map((mark) => mark.path))];
+        if (!occupied.length) continue;
+        const from = occupied[pick(occupied.length)];
+        const away = paths.filter((path) => path !== from);
+        const to = away[pick(away.length)];
+        const back = marks.filter((mark) => mark.path === from).map((mark) => ({ id: mark.id, title: mark.title }));
+        if (!back.length) continue;
+        settings.editBookmarks([{ op: "move", from, to }]);
+        for (const mark of marks) if (mark.path === from) mark.path = to;
+        const left = { kind: "move" as const, from, to, carried: back };
+        ops.push(left);
+        lane.push(left);
+        const returned = marks.filter((mark) => mark.path === to).map((mark) => ({ id: mark.id, title: mark.title }));
+        settings.editBookmarks([{ op: "move", from: to, to: from }]);
+        for (const mark of marks) if (mark.path === to) mark.path = from;
+        const backHome = { kind: "move" as const, from: to, to: from, carried: returned };
+        ops.push(backHome);
+        lane.push(backHome);
+        log.push(`round ${from} ${to}`);
+        expectScreen("round");
+        remember();
+      } else if (roll === 3) {
+        if (!marks.length) continue;
+        const mark = marks[pick(marks.length)];
+        const ref = refMatching(settings.bookmarks, (item) => item.title === mark.title && item.path === mark.path);
+        settings.editBookmarks([{ op: "drop", item: ref }]);
+        const drop = {
+          kind: "drop" as const,
+          id: mark.id,
+          title: mark.title,
+          path: mark.path,
+          captured: oracleListCanon(marks),
+          unique: marks.filter((candidate) => oracleKind(candidate) === oracleKind(mark)).length === 1,
+        };
+        marks = marks.filter((candidate) => candidate.id !== mark.id);
+        ops.push(drop);
+        lane.push(drop);
+        log.push(`drop ${mark.id}`);
+        expectScreen("drop");
+        remember();
+      } else if (roll === 4) {
+        if (!marks.length) continue;
+        const mark = marks[pick(marks.length)];
+        const ref = refMatching(settings.bookmarks, (item) => item.title === mark.title && item.path === mark.path);
+        const title = freshTitle();
+        settings.editBookmarks([{ op: "title", item: ref, title }]);
+        const titled = {
+          kind: "title" as const,
+          id: mark.id,
+          title,
+          path: mark.path,
+          seen: mark.title,
+          captured: oracleListCanon(marks),
+          unique: marks.filter((candidate) => oracleKind(candidate) === oracleKind(mark)).length === 1,
+        };
+        mark.title = title;
+        ops.push(titled);
+        lane.push(titled);
+        log.push(`title ${mark.id} ${title}`);
+        expectScreen("title");
+        remember();
+      } else if (roll === 5) {
+        await settings.flush();
+        const written = oracleWrite(diskMarks, lane);
+        lane = [];
+        log.push("flush");
+        const onDisk = oracleCanon(JSON.parse(disk.obsidian!.get("bookmarks.json")!).items);
+        const expected = oracleCanon(oracleItems(written));
+        if (onDisk.join(",") !== expected.join(",")) {
+          throw new Error(`flush\nsteps: ${log.join("; ")}\ndisk: ${onDisk.join(" ")}\nexpected: ${expected.join(" ")}`);
+        }
+        settle(written);
+        expectScreen("flush");
+        remember();
+      } else if (!checkpoints.length) {
+        continue;
+      } else if (roll === 6) {
+        const prior = checkpoints[pick(checkpoints.length)];
+        log.push(`stale ${prior.map((mark) => `${mark.id}@${mark.path}`).join(",")}`);
+        await plant(prior.map((mark) => ({ ...mark })), "stale");
+      } else {
+        const changed = snap();
+        if (!changed.length) continue;
+        const mark = changed[pick(changed.length)];
+        const kind = pick(3);
+        if (kind === 0) {
+          const choices = paths.filter((path) => path !== mark.path);
+          mark.path = choices[pick(choices.length)];
+          log.push(`changed path ${mark.id} ${mark.path}`);
+        } else if (kind === 1) {
+          changed.splice(changed.indexOf(mark), 1);
+          log.push(`changed omit ${mark.id}`);
+        } else {
+          mark.title = freshTitle();
+          log.push(`changed title ${mark.id} ${mark.title}`);
+        }
+        await plant(changed, "changed");
+      }
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

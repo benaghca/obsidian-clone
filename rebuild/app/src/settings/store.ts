@@ -788,7 +788,9 @@ export class SettingsStore {
    * destination loses. The path, query or url still carries that title, so an older removal
    * of the path loses, and a drop of a different bookmark that only shares it does not.
    * A drop rejects another drop only for the same bookmark. A rename rejects a drop only for
-   * a bookmark it carried, not for a different file already at the path it landed on. On a
+   * a bookmark it carried, not for a different file already at the path it landed on. The
+   * floor names the title that move carried, so two bookmarks that share a creation time,
+   * or that both have none, do not retire each other's drops. On a
    * shared path, query or url the drop's own effect still rejects an older add, an older
    * path-wide removal, or an unrecorded move. A removal that really clears the path still
    * rejects an older drop.
@@ -850,12 +852,17 @@ export class SettingsStore {
       if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
     } else if (op.op === "drop") {
       // A title, a placement, or another drop of this bookmark rejects it. A rename rejects
-      // it only for a bookmark that rename carried: `path` on that placement key. The path,
-      // query or url the rename landed on is shared, so this check does not read `path`
-      // there. A different bookmark already at the destination still drops. Absence on that
-      // shared key is a removal of every plain bookmark there, and it still rejects this drop.
+      // it only for a bookmark that rename carried. The path floor names the title that
+      // move carried, and a drop's absence floor names that same title, at the path the
+      // drop names. A different bookmark that shares the creation time, or shares having
+      // none, still drops. The path, query or url the rename landed on is shared, so this
+      // check does not read `path` there. Absence on that shared key is a removal of every
+      // plain bookmark there, and it still rejects this drop.
       if (titleIdentityKeys(op.item.sig).some((key) => blocked(key, false))) return true;
       if (placementKeys(op.item.sig).some((key) => blocked(key, false))) return true;
+      const named = itemFromSig(op.item.sig);
+      const namedPath = named && typeof named.path === "string" ? named.path : "";
+      if (named && namedPath && blocked(dropPathKey(named, namedPath), false)) return true;
       if (bookmarkOpKeys(op).some((key) => blocked(key, false, DROP_SHARED_SKIP))) return true;
     } else if (bookmarkOpKeys(op).some((key) => blocked(key, false))) return true;
     // The group an insert or a placement names is shared with every sibling aimed there.
@@ -901,9 +908,10 @@ export class SettingsStore {
       // The chain, so a later step of the same bookmarks supersedes this one. The path the
       // bookmarks landed on, so an older removal of that path still loses. An intermediate
       // path is not floored: another chain that used it is not this one. Each bookmark the
-      // move carried is floored on its own placement key, at the path it left and the path
+      // move carried is floored on the title it carried, at the path it left and the path
       // it landed on, so an older drop of that bookmark loses and a drop of a different
-      // bookmark at the destination does not.
+      // bookmark at the destination does not. Two that share a creation time, or that both
+      // have none, do not share that floor when their titles differ.
       const keys = this.moveIdentityKeys.get(op);
       if (keys?.length) this.raiseEffectFloor(keys, ["path"], order);
       const landed = this.moveLandedPaths.get(op);
@@ -914,9 +922,12 @@ export class SettingsStore {
       return;
     }
     if (op.op === "drop") {
-      // Drop versus drop is this bookmark, title aside. A different creation time, or a
-      // missing one against a present one, does not share the key.
-      this.raiseEffectFloor(placementKeys(op.item.sig), ["absence"], order);
+      // Drop versus drop is this bookmark. The title stays on the key, so a different
+      // bookmark that shares the creation time, or shares having none, does not lose.
+      // A different creation time, or a missing one against a present one, does not share it.
+      const named = itemFromSig(op.item.sig);
+      const namedPath = named && typeof named.path === "string" ? named.path : "";
+      if (named && namedPath) this.raiseEffectFloor([dropPathKey(named, namedPath)], ["absence"], order);
       const shared: string[] = [];
       const own: string[] = [];
       for (const key of bookmarkOpKeys(op)) (sharedBookmarkKey(key) ? shared : own).push(key);
@@ -1823,13 +1834,14 @@ function bookmarkEffectContained(
   subsequent: readonly BookmarkOp[] = [],
   remembered?: readonly Record<string, unknown>[],
   carried?: CarriedByMove,
+  earlier: readonly BookmarkOp[] = [],
 ): boolean {
   if (stableJson(before) === stableJson(after)) return false;
   if (op.op === "move") return movedEffectContained(op, before, after, snapshot, subsequent, remembered, carried);
   if (op.op === "title") return titledEffectContained(op, snapshot, subsequent, carried);
   if (op.op === "remove") return !plainBookmarkPresent(snapshot, op.path);
   if (op.op === "add" || op.op === "insert") return introducedEffectContained(op, snapshot, subsequent, carried);
-  if (op.op === "drop") return !bookmarkIdentityPresent(snapshot, op.item.sig);
+  if (op.op === "drop") return dropEffectContained(op, snapshot, earlier, carried);
   if (op.op === "place") return placedEffectContained(op, snapshot, subsequent, carried);
   return false;
 }
@@ -2298,8 +2310,11 @@ function movedEffectContained(
  * one, even when it reused the path. Presence at the path this move left is judged after that
  * follow: a later move of the same bookmark may have brought it back, and that path is then
  * the destination. A bookmark that never left, or whose later moves end somewhere else, is
- * not accounted for while it sits on the path this move left. The comparison is the bookmark's
- * identity, title aside. A title the snapshot edited does not keep the move open.
+ * not accounted for while it sits on the path this move left. The bookmark at the destination
+ * has to belong to this chain. A title the snapshot edited does not keep the move open when
+ * this creation time is the only one. Two bookmarks that share a creation time, or that both
+ * have none, do not: the chain recorded the title of the one it carried, and a different
+ * title already at the destination is not this arrival.
  */
 function identitiesAccountedAtDestination(
   identities: readonly Record<string, unknown>[],
@@ -2312,13 +2327,76 @@ function identitiesAccountedAtDestination(
   return identities.every((item) => accountedAtResolvedDestination(item, op, snapshot, subsequent, carried));
 }
 
+/** The title a bookmark shows. A missing title and a blank one are the same. */
+function shownTitle(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Title the chain recorded for `item`, after later titles the snapshot contains.
+ * The move stored the title that kept this bookmark apart from one already at the
+ * destination. A title op names that recorded title, so a different bookmark that
+ * only shares a creation time, or shares having none, is not retitled here.
+ */
+function titleAfterChain(item: Record<string, unknown>, subsequent: readonly BookmarkOp[], carried?: CarriedByMove): string {
+  let title = shownTitle(item.title);
+  let path = typeof item.path === "string" ? item.path : "";
+  const origin = path;
+  for (const op of subsequent) {
+    if (op.op === "move") {
+      if (path && op.from === path && moveCarriesItem(op, item, carried)) path = op.to;
+      continue;
+    }
+    if (op.op !== "title") continue;
+    const ident = itemFromSig(op.item.sig);
+    if (!ident || !sameCreatedBookmark(ident, item)) continue;
+    const named = typeof ident.path === "string" ? ident.path : "";
+    if (named && named !== path && named !== origin) continue;
+    if (shownTitle(ident.title) !== title) continue;
+    title = shownTitle(op.title);
+  }
+  return title;
+}
+
+/**
+ * `path` holds the bookmark this chain carried.
+ * The title the chain recorded is enough. So is the only bookmark with this
+ * creation time, including one the snapshot retitled: a title edit does not
+ * keep the move open. A second bookmark that shares the creation time, or
+ * shares having none, and does not carry that title, is not this arrival.
+ * It was already at the destination, or it is a different file on the path.
+ */
+function chainArrivedAt(
+  snapshot: readonly unknown[],
+  path: string,
+  item: Record<string, unknown>,
+  subsequent: readonly BookmarkOp[],
+  carried?: CarriedByMove,
+): boolean {
+  const expected = titleAfterChain(item, subsequent, carried);
+  const atDest = itemsWithPath(snapshot, path).filter((candidate) => sameMovedMember(candidate, item, path));
+  if (!atDest.length) return false;
+  if (atDest.some((candidate) => shownTitle(candidate.title) === expected)) return true;
+  let siblings = 0;
+  walkBookmarkItems(snapshot, (candidate) => {
+    if (candidate.type !== item.type) return;
+    if ((candidate.subpath ?? "") !== (item.subpath ?? "")) return;
+    const sameTime = candidate.ctime == null || item.ctime == null
+      ? candidate.ctime == null && item.ctime == null
+      : candidate.ctime === item.ctime;
+    if (sameTime) siblings += 1;
+  });
+  return siblings <= 1;
+}
+
 /**
  * `item` sits on the path this move left, and following this bookmark's own later moves
  * does not bring it back there. The move did not land for this bookmark. A round trip
  * that returns to the path it left is the destination, so that presence does not count.
- * So is the bookmark already sitting at the path those later moves leave it on: a file
- * still on the path this move left is then a different bookmark, even when the creation
- * time matches or both are missing.
+ * So is a bookmark already at the path those later moves leave it on, when that bookmark
+ * belongs to this chain: the file left behind is a different bookmark, even when the
+ * creation time matches or both are missing. A bookmark that was already at the
+ * destination is not that evidence. The chain recorded the title of the one it carried.
  */
 function waitingOnOriginalPath(
   item: Record<string, unknown>,
@@ -2331,11 +2409,15 @@ function waitingOnOriginalPath(
   const followed = followTreePath(item, subsequent, carried);
   const path = typeof followed.path === "string" ? followed.path : "";
   if (path === op.from) return false;
-  if (path && sameIdentityAt(snapshot, path, followed)) return false;
+  if (path && chainArrivedAt(snapshot, path, item, subsequent, carried)) return false;
   return true;
 }
 
-/** `item` is at the path its own later moves leave it on. Title aside. */
+/**
+ * `item` is at the path its own later moves leave it on, and the bookmark there belongs
+ * to this chain. Title aside when this creation time is the only one. A different title
+ * that shares the creation time, or shares having none, does not count.
+ */
 function accountedAtResolvedDestination(
   item: Record<string, unknown>,
   op: Extract<BookmarkOp, { op: "move" }>,
@@ -2346,7 +2428,7 @@ function accountedAtResolvedDestination(
   if (waitingOnOriginalPath(item, op, snapshot, subsequent, carried)) return false;
   const followed = followTreePath(item, subsequent, carried);
   const path = typeof followed.path === "string" ? followed.path : "";
-  return !!path && itemsWithPath(snapshot, path).some((candidate) => treeItemMatches(candidate, followed));
+  return !!path && chainArrivedAt(snapshot, path, item, subsequent, carried);
 }
 
 /**
@@ -2626,6 +2708,54 @@ function signaturePresent(items: readonly unknown[], sig: string): boolean {
   return found;
 }
 
+/**
+ * The drop has not landed while an earlier edit still brings this bookmark to the path it names.
+ * The snapshot holds it somewhere else, or under the title it had before. A different bookmark
+ * that only shares a creation time, or shares having none, is not this one: the title is what
+ * the chain recorded. With nothing earlier to bring it here, absence at the named path is enough.
+ */
+function dropArrivesByEarlierEdit(ident: Record<string, unknown>, snapshot: readonly unknown[], earlier: readonly BookmarkOp[], carried?: CarriedByMove): boolean {
+  const wanted = typeof ident.path === "string" ? ident.path : "";
+  if (!wanted || (ident.type !== "file" && ident.type !== "folder")) return false;
+  const targets: { path: string; title: string }[] = [];
+  walkBookmarkItems(snapshot, (item) => {
+    if (!sameMovedMember(item, ident, typeof item.path === "string" ? item.path : "")) return;
+    const path = typeof item.path === "string" ? item.path : "";
+    if (!path) return;
+    targets.push({ path, title: shownTitle(item.title) });
+  });
+  for (const target of targets) {
+    let path = target.path;
+    let title = target.title;
+    for (const op of earlier) {
+      if (op.op === "move") {
+        if (op.from !== path || !moveCarriesItem(op, { ...ident, path, title }, carried)) continue;
+        const known = carried?.get(op);
+        if (known?.length && !known.some((made) => sameMovedMember({ ...made, path: op.from }, ident, op.from) && shownTitle(made.title) === title)) continue;
+        path = op.to;
+        continue;
+      }
+      if (op.op !== "title") continue;
+      const named = itemFromSig(op.item.sig);
+      if (!named || shownTitle(named.title) !== title) continue;
+      if ((typeof named.path === "string" ? named.path : "") !== path) continue;
+      if (!sameMovedMember(named, ident, path)) continue;
+      title = shownTitle(op.title);
+    }
+    if (path === wanted && shownTitle(ident.title) === title && (path !== target.path || title !== target.title)) return true;
+  }
+  return false;
+}
+
+/** A drop landed when the bookmark it names is gone, and no earlier edit in this replay still brings it there. */
+function dropEffectContained(op: Extract<BookmarkOp, { op: "drop" }>, snapshot: unknown[], earlier: readonly BookmarkOp[], carried?: CarriedByMove): boolean {
+  if (bookmarkIdentityPresent(snapshot, op.item.sig)) return false;
+  const ident = itemFromSig(op.item.sig);
+  if (!ident) return !signaturePresent(snapshot, op.item.sig);
+  if (dropArrivesByEarlierEdit(ident, snapshot, earlier, carried)) return false;
+  return true;
+}
+
 /** The entry `sig` names is still in the list, including after a title change. */
 function bookmarkIdentityPresent(items: readonly unknown[], sig: string): boolean {
   const identity = itemFromSig(sig);
@@ -2712,9 +2842,11 @@ function effectsContained(
   for (let i = changed.length - 1; i >= 0; i--) {
     const step = changed[i];
     const remembered = step.op.op === "move" ? moveIdentities?.get(step.op) : undefined;
+    const at = steps.indexOf(step);
+    const earlier = at < 0 ? [] : steps.slice(0, at).map((candidate) => candidate.op);
     const landed = step.op.op === "place"
       ? placedEffectContained(step.op, snapshot, later, moveIdentities)
-      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later, remembered, moveIdentities);
+      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later, remembered, moveIdentities, earlier);
     if (!landed) continue;
     contained.add(step.op);
     later.unshift(step.op);
@@ -2984,19 +3116,37 @@ function placementKeys(sig: string): string[] {
 }
 
 /**
- * Placement keys of the bookmarks `op` carried, at the path each one left and the path it
- * landed on. An older drop names the bookmark by the path it had then. A different creation
- * time does not share the key, so a file already at the destination is not one of these.
+ * The title a drop's path floor records. A blank title is absent, as the signature writes it.
+ * The placement key leaves the title out, so two bookmarks that share a creation time, or
+ * that both have none, would retire each other's drops.
+ */
+function dropPathKey(item: Record<string, unknown>, path: string): string {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(item)) {
+    if (key === "items" || key === "path") continue;
+    copy[key] = item[key];
+  }
+  copy.path = path;
+  if (typeof copy.title !== "string" || copy.title.trim() === "") delete copy.title;
+  else copy.title = copy.title.trim();
+  return `drop-path:${bookmarkSignature(copy)}`;
+}
+
+/**
+ * Path floors of the bookmarks `op` carried, at the path each one left and the path it
+ * landed on. An older drop names the bookmark by the path and the title it had then.
+ * A different creation time does not share the key, and neither does a different title
+ * when the creation time matches or both are missing. A file already at the destination
+ * is not one of these.
  */
 function movedDropKeys(op: { from: string; to: string }, items: readonly Record<string, unknown>[]): string[] {
   const keys: string[] = [];
   const seen = new Set<string>();
   const add = (item: Record<string, unknown>, path: string) => {
-    for (const key of placementKeys(bookmarkSignature({ ...item, path }))) {
-      if (seen.has(key)) continue;
-      seen.add(key);
-      keys.push(key);
-    }
+    const key = dropPathKey(item, path);
+    if (seen.has(key)) return;
+    seen.add(key);
+    keys.push(key);
   };
   for (const item of items) {
     if (typeof item.path !== "string" || !item.path) continue;

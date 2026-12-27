@@ -627,3 +627,58 @@ The new regressions, each checked on disk and on screen, with no creation time a
 - C's pending rename, Q to R. Adopt C at Q. Then A and B at X and C at R. A stays, B moves to Y, C stays at R.
 - C's round trip, Q to R to Q, adopted at R so the return stays open. Then A and B at X and C at Q. A stays, B moves, C stays at Q.
 - C's rename Q to Y, which shares Y with A's chain. Adopt C at Q. Then A and B at X and C at Y. A stays, B moves to Y, C stays at Y.
+
+## Reconciliation r33
+
+The r32 review confirmed r31. It found one regression from r32. An existing bookmark at the destination could discard a pending rename. A starts at X titled Alpha. C starts at Y titled Charlie. The titles differ. The creation times match, or both are missing. Rename X to Y and flush, so both sit at Y. Adopt a stale snapshot that still has A at X and C at Y. A should replay to Y. `waitingOnOriginalPath` treated C's presence at Y as A arriving. `sameMovedMember` ignores the title, containment succeeded, the rename retired, and A stayed at X. `createdByMove` had recorded A on its own, because the full item includes the title, and C was already at Y before the move.
+
+The destination exception now asks for evidence that the bookmark at the destination belongs to the recorded chain. `titleAfterChain` is the title the move stored, walked through later contained titles. A title applies only when it names this chain's current title, the path is the current path or the origin, and the creation time matches, including both missing. A different bookmark that only shares that time is not retitled. `chainArrivedAt` then accepts a candidate at the destination whose shown title equals that. When none does, it still accepts the bookmark if this creation time, type and heading are unique in the whole snapshot. A sole bookmark the snapshot retitled still counts, which is the r25 case. A second bookmark that shares the creation time, or shares having none, and carries a different title, is not this arrival. A round trip whose followed path is the path the move left is still the destination, and that check runs before the title check, so the r32 shared-path returns stay.
+
+The seeded oracle then found three more collisions of the same class. Each one is a store fix.
+
+A later move of a different title could retire a drop that shares the creation time, or shares having none. A and C start at X. Move both to Y, drop A, move C off Y and back, flush, and adopt both still at Y. A should be gone and C should stay. C's return raised `path` on `placementKeys`, and that key forces the title to null, so A's drop shared it. `path` beats `absence`. The floor a move raises for a drop is now `dropPathKey`. The title stays on the key. A blank title is omitted and a title is trimmed. The prefix is `drop-path:`. It is raised at the path the bookmark had, the path it left, and the path it landed on. A different title does not share it. Two untitled bookmarks of the same creation time still share it, which is how an older drop of the same file still loses. Placement keys stay title-stripped, and a place's placement effect still rejects an older drop through them. Title-identity keys stay title-stripped, so a retitle still supersedes.
+
+A later drop could retire an earlier drop the same way. Drop A, drop C, and flush. The file is empty and matches the screen, so the identical adopt keeps the batches and raises floors. Adopt both back. Both drops should replay. Each drop had raised `absence` on the shared title-stripped placement key. The later drop's order won, so A's drop was discarded. C's drop then missed: its ref was captured when C was the only bookmark of that kind, and the planted list has two. Absence for a drop is now raised on `dropPathKey`, with the title kept. The drop check reads that key. A shared path, query or url still gets the effect `drop`, so another drop of a different bookmark is not rejected with an older add or a path-wide removal. Absence on that shared key is a real removal, and it still rejects a drop.
+
+A drop could look finished because the snapshot did not yet have the bookmark at the path the drop names. Move X to Y, flush, adopt both back at X, drop A, and flush. Disk stays the adopted file. The screen should be only C at Y. The drop named A at Y. The snapshot had A at X, so presence at Y was false and the drop was contained. The pending move then replayed and put A at Y. `dropArrivesByEarlierEdit` walks the snapshot items that match this creation time and follows earlier moves and titles in the same replay. A move is taken only when it carries this item, and when the move remembers a title, that title has to be the one being tracked. A title applies only when it names the tracked title at the tracked path. The drop stays open when that walk ends at the path and title the drop names, and the path or the title changed along the way. `effectsContained` passes the earlier ops into that check.
+
+`bookmarkChain` was left as r32 fixed it. `heard()` was left as r21 fixed it.
+
+Where a bookmark is compared:
+
+- `chainArrivedAt` and `titleAfterChain`. The destination belongs to this chain when a candidate shows the title the chain recorded, or when this creation time, type and heading are unique in the snapshot. A second bookmark with a different title is not arrival. New (r33).
+- `waitingOnOriginalPath` and `accountedAtResolvedDestination`. They call `chainArrivedAt` instead of a title-blind match at the followed path. A round trip back to the path the move left is still not waiting. Fixed (r33).
+- `dropPathKey` and `movedDropKeys`. The title stays on the path floor a move raises against a drop. New key (r33). The places it is raised are unchanged: the path the bookmark had, the path it left, and the path it landed on.
+- `raiseBookmarkFloor` for a drop. Absence is raised on `dropPathKey`. The shared path, query or url is raised as `drop`, not as absence. Fixed (r33).
+- `bookmarkOpSuperseded` for a drop. It reads `dropPathKey` as well as the title-identity keys and the placement keys. A sibling drop no longer loses on the title-stripped placement key. Fixed (r33).
+- `dropEffectContained` and `dropArrivesByEarlierEdit`. A drop is not contained while an earlier edit in this replay still brings that titled bookmark to the path it names. New (r33).
+- `placementKeys` and `titleIdentityKeys`. Still title-stripped. A title change does not make a new key, and a place still rejects an older drop. No change.
+- `sameMovedMember`, `sameCreatedBookmark`, `treeItemMatches`. Still ignore the title. The destination check and the drop floors name the title around them. No change.
+- `heard()` is not in `store.ts`. It was left as r21 fixed it.
+
+The named regressions, each with no creation time and with a shared creation time, checked on disk and on screen:
+
+- An existing bookmark at the destination does not discard a pending rename. A at X titled Alpha, C at Y titled Charlie, rename X to Y, flush, adopt A at X and C at Y. Disk stays that file. The screen is both at Y.
+- A later move of another bookmark does not retire a drop. Oracle seed 3. Both start at X, move to Y, drop Alpha, move Charlie off Y and back, flush, adopt both at Y. Disk stays both at Y. The screen is only Charlie at Y.
+- A drop still removes a bookmark a pending rename brings to that path. Oracle seed 89. Move X to Y, flush, adopt both at X, drop Alpha, flush. Disk stays both at X. The screen is only Charlie at Y.
+- A later drop does not retire an earlier drop. Oracle seed 97. Drop Alpha, drop Charlie, flush, adopt both back. Disk stays both. The screen is empty.
+
+The r32 shared-path returns still hold: C's pending rename, C's round trip, and C's rename onto a path A's chain already uses.
+
+### Reference model
+
+`seeded bookmark chains stay on their own ops` in `obsidianStore.test.ts`. The generator is a hand-rolled mulberry32 (`oracleMulberry32`). No new package. Seeds 1 through 200. On a failure it prints the seed and stops after five. Each seed uses two to four bookmarks. Every creation time is missing, or every one is 1. The titles differ. The first two start on the same path. A seed is four to eight steps, chosen from a rename, a round trip, a drop, a title edit, a flush, a stale checkpoint, or a changed snapshot that relocates a bookmark, omits one, or retitles one outside Grove.
+
+Each bookmark is one id. A rename carries the ids that were on its path when it was made, and a later replay moves those ids only. A title Grove set is part of that chain. A drop Grove made removes that id when the ref still hits.
+
+A title or a drop names the list it was made against. The model stores that list's canon and whether the entry was the only one of its kind. Kind is the creation time and the path. The edit lands on a file, or on a later replay, when that entry is the only one of its kind on both the capture list and the current list, or the current list canon equals the captured canon. Applying it whenever the id was still present was a model mistake (seeds 35, 76, 91). A second bookmark that shares the creation time, or shares having none, changes the ref, and the edit does not guess.
+
+A title whose bookmark a contained rename has carried is aimed at the path the snapshot holds, when that entry is the only one of its kind there (`oracleRetarget`). The follow stops at a later move the snapshot has not contained. Leaving the title on the path the edit named was a model mistake (seed 178): the store already aims that title, and a finished chain then kept the new title. The model was corrected. The store was not.
+
+Adopting a snapshot replays the ops the snapshot does not already satisfy. An id is satisfied when the snapshot has it where this op and its own later ops leave it. A round trip back to the path it left counts as arrived. Another id on that path does not, even when the creation time matches or both are missing. Once every id a rename still carries has arrived, or a drop Grove made took it, the rename is done. An id the snapshot omits, with no such drop, does not retire the rename and is not put back.
+
+The bytes on disk are a different step. Edits sit in the write lane until a flush. A flush writes that lane onto the file that is already on disk. Planting a snapshot replaces that file first, then the flush writes the lane onto the planted bytes. A move renames every file the file currently has on that path. That is how an unflushed bookmark save has always been written. A title or a drop lands only when the ref hits. When the written file is already the list on screen, the batches stay and are not retired. Retiring them whenever the file contained them, and expecting every flush to leave the screen's list on disk, was a model mistake (seeds 9, 10, 21 and 28 for the written file; seeds 10, 28, 36 and 70 for identical-snapshot retirement). A flush leaves the file the lane produced. The screen is that file only when the two already matched, or after the ops the file does not contain are replayed.
+
+Creation time does not separate these bookmarks. The id does.
+
+Seeds 1 through 200 passed. `obsidianStore.test.ts` is 216 tests and finished in 1.12s, which includes those seeds. The r16 through r32 regressions in that file passed with them.
