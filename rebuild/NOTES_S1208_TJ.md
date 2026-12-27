@@ -486,3 +486,32 @@ What is replayed or derived from `movedAs`, and whether a superseded bookmark is
 - `path`, `member-path`, `moveLandedPaths`. Not a remembered identity. No change.
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r29
+
+A shared rename that had already landed stayed open, because containment followed another bookmark's later rename. `followTreePath` applied every later contained move to every identity. Rename X to Y for A and B, then Y to Z for A. Adopt A at Z and B at Y. Both bookmarks are where their own moves left them, so both renames are done. Adopt a changed file with A at Z and B at X. B stays at X. It used to move back to Y: the first rename was not contained, r28 dropped A from it, and the retained op still named B. The same holds when neither file has a creation time and the headings differ, and when a third bookmark came along on the first rename. That one stays at X too.
+
+A later move is followed only when it carried that bookmark. Nothing recorded still renames every file on the path, which is how an unremembered move applies. The op is still retired only when every bookmark it remembers has reached its own destination or was taken by a removal.
+
+Every walk of a later move, and whether it follows per bookmark:
+
+- `followTreePath` (`renameCarriedTree`). Containment and consumption of a rename, through `identitiesAccountedAtDestination`. Was every later move whose path matched. Now only a move whose memory names that bookmark. Fixed (r29).
+- `carriedDestination`. A title's aim (`titleAimed`) and a title that is still open (`retargetTitleAfterMoves`). Was every later move of the path. Now only a move that carried that bookmark, so the title floor and the retarget use the same rule. Fixed (r29).
+- `absorbIntroduced`, with `followIntroduced` and `introducedBy`. An add or an insert followed to the path the snapshot holds, and the entries a place strips before it is judged. Was every later move of the path, including a file nested in an introduced group. Now only a bookmark that move carried. A plain add matches on type as well as creation time. Fixed (r29).
+- `rewindMoves`. A place undone back to the path it named. A move with nothing recorded is still path-wide, and it still stops when the same bookmark is on both paths. A move that remembers who it carried rewinds only those bookmarks. Fixed (r29).
+- `replayContainedOps`. The same place played forward again. A remembered move renames only the bookmarks it carried, and still spares one the snapshot has kept on the old path. A move with nothing recorded stays path-wide. Fixed (r29).
+- `rememberMoveLineage`. Where a contained move's bookmarks ended. The walk is `carryLineage`, which already names one bookmark, and it follows only later steps of that lineage. No change.
+- `pathAtDrop`. Follows a lineage already built for one bookmark. No change.
+- `carryLineage`, `lineageBack`, `chainStep`. The continuity check. A gap stops it. Retirement (`retireSupersededMoveIdentities`), `unresolvedCarry`, and the chain keys use this, so a later step still floors only the bookmark it carried. No change (r27, r28).
+- `replayBookmarkOps`. Applies one move, not a later walk. A remembered move renames the identities still on the op. No change (r28).
+- `formerDescendantFloors` and `carriedMemberPathFloors`. `lineageBack`, one bookmark. No change (r24, r27).
+- `movedDropKeys`. The placement key of each bookmark a move carried, at the path it left and the path it landed on. Not a later walk. No change (r26).
+- `moveSuperseded`. One chain key per bookmark. A move with nothing recorded still uses the path. No change (r27).
+
+The three new regressions failed on the store r28 left. Each one adopts A at Z and the others at Y, which already matched, then adopts the others back at X. The screen showed them at Y:
+
+- A and B differ by creation time. B moved back to Y.
+- Neither file has a creation time. The headings differ. B moved back to Y.
+- A, B and C share the first rename. B and C both moved back to Y.
+
+`heard()` was left as r21 fixed it.

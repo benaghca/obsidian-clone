@@ -6082,6 +6082,77 @@ test("a later rename does not retire an earlier rename that still has two other 
   await laterRenameKeepsTheOthers([file(1), file(2), file(3)]);
 });
 
+// The same renames as laterRenameKeepsTheOthers. The next file has each bookmark
+// where its own moves left it: the first at Z, the others at Y. Both renames are
+// done. A later file that puts the others back at X must leave them there. Following
+// the second rename for every identity used to expect the others at Z, keep the
+// first rename for them, and move them back to Y.
+async function completedRenameLeavesTheOthers(atX: Record<string, unknown>[]) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const only = (path: string, indexes: number[]) => indexes.map((index) => ({ ...atX[index], path }));
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: atX }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = atX.map((item) => ({ ...item, path: "Y.md" }));
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    expect(settings.bookmarks).toEqual(renamed);
+    await adopt(only("X.md", [0]));
+    expect(onDisk()).toEqual(only("X.md", [0]));
+    expect(settings.bookmarks).toEqual(only("Y.md", [0]));
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: only("Y.md", [0]) }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "Z.md" }]);
+    expect(settings.bookmarks).toEqual(only("Z.md", [0]));
+    await settings.flush();
+    expect(onDisk()).toEqual(only("Z.md", [0]));
+    expect(settings.bookmarks).toEqual(only("Z.md", [0]));
+    const others = atX.map((_, index) => index).slice(1);
+    const arrived = [...only("Z.md", [0]), ...only("Y.md", others)];
+    await adopt(arrived);
+    expect(onDisk()).toEqual(arrived);
+    expect(settings.bookmarks).toEqual(arrived);
+    const returned = [...only("Z.md", [0]), ...only("X.md", others)];
+    await adopt(returned);
+    expect(onDisk()).toEqual(returned);
+    expect(settings.bookmarks).toEqual(returned);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a completed shared rename stays retired when the other bookmark comes back to the old path", async () => {
+  // Rename X to Y for A and B, then Y to Z for A. Adopt A at Z and B at Y: both
+  // renames have landed. A later file puts B back at X. B stays at X. It used to
+  // move to Y, because the first rename was still waiting on B.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await completedRenameLeavesTheOthers([file(1), file(2)]);
+});
+
+test("a completed shared rename stays retired when the other bookmark comes back and neither file has a creation time", async () => {
+  // The same adoptions with no creation time. The headings tell A from B, so the
+  // second rename is not B's. B comes back at X and stays there.
+  const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
+  await completedRenameLeavesTheOthers([file("#A"), file("#B")]);
+});
+
+test("a completed shared rename stays retired when two other bookmarks come back to the old path", async () => {
+  // Three bookmarks share the first rename. The second carries only A. Adopt A at
+  // Z and B and C at Y, then a file with B and C back at X. Both stay at X.
+  const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
+  await completedRenameLeavesTheOthers([file(1), file(2), file(3)]);
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");
