@@ -545,3 +545,46 @@ The new regressions, each checked on disk and on screen:
 - Title A, drop B, return A. B put back at X stays untitled.
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r31
+
+An unrelated bookmark could stop a finished return from joining the rename it undid. A and B start at X. A has no creation time, B has creation time 2. Rename X to Y for both, then Y to X for A. Adopt only a plain file at Q, also with no creation time. Adopt A and B at X, with that file still at Q. A stays at X and B moves to Y. Both used to move to Y. The file at Q matched A on type, heading and a missing creation time, and the path was not compared, so the walk treated Q as A still being on the list. The return was contained, but its floor used the return itself as the chain root. The shared rename still carried A and replayed it. The same happens when A and the file at Q share a creation time. A longer chain back to X, and a split that rejoins at Y, do the same: after the unrelated file, putting the walker back on a path the shared rename left does not move the walker. The other bookmark still moves.
+
+The list holds the bookmark only when the match sits on a path the recorded chain named. That set is the walk path, the path stored on the bookmark, each end of a move that remembers it, and an end a step shows once the other end is already included. An empty path does not count. A file at any other path is not a gap, so a remembered move that meets the walk can still bridge it. A gap the list shows on a chain path still stops the walk, including an insert of another bookmark on a path the chain left.
+
+A move the replay base did not show is remembered as renaming every file on its path. Adopting only the unrelated file, then merging the next hop onto the walker, used to do that, and the hop then renamed the other bookmark too. When the snapshot holds the bookmark the previous step carried to the old path, and does not still hold it there, that move now carries the same bookmark. With nobody to inherit, it stays unrecorded.
+
+On `d7b0e004`, before this change:
+
+- The round trip, with no creation time and with a shared one, failed when the unrelated file was adopted after the return and both bookmarks were then put at X. The screen moved both to Y.
+- The longer chain failed the same way. So did the rejoin, on the adopt that puts the walker back at X after the other bookmark has moved to Y.
+- Adopting the unrelated file after the walker was alone failed for the chain and the rejoin. The chain's next hops renamed both bookmarks. The rejoin's later adopt moved the walker to Y. The round trip's single return still left the other bookmark's adopt correct at that step, and when the file was adopted before the return. Inserting the file before each hop of the longer chain already left the final adopt correct.
+- A landed adopt, a return that had not been retired, and the unrelated file kept in every list of the existing regressions already held.
+
+Where a bookmark is compared, and whether the path counts:
+
+- `listHoldsBookmark`. Was type, heading and creation time anywhere in the step's lists. A missing creation time matched another missing one, and the path was ignored. Now the match also has to sit on a path `bookmarkChainPaths` recorded. Fixed (r31).
+- `bookmarkChainPaths`. The paths a chain walk will treat as this bookmark. A move contributes its ends only when its memory names the bookmark. Showing the bookmark is `matchingAt`, which includes the path. New (r31).
+- `inheritedMoveIdentities`. A move with nothing recorded yet. The snapshot bookmark has to be at the move's new path, and an earlier move has to have carried that identity to the old path, and the snapshot must not still hold it there. A file at another path cannot inherit. New (r31).
+- `lineageBack` and `carryLineage`. They ask `listHoldsBookmark` before bridging. The bridge is unchanged: the move has to remember the bookmark and meet the walk path. A move with nothing recorded still does not jump a gap. Fixed (r31) by the presence check.
+- `sameCreatedBookmark`. Still type, heading and creation time, without the path, because a chain changes the path. No change (r24).
+- `rememberedBridge`. The memory check is `sameCreatedBookmark`, and the endpoint has to be the walk path. No change (r30).
+- `retainCoveredRemovals`. The member has to be in that move's memory, and the recorded lineage has to include the op. Not a list-presence check. No change.
+- `chainPaths`. The same identity and a shared lineage op, then the paths that lineage named. No change.
+- `recordedLineage`. The same identity, and the lineage has to contain the move. No change.
+- `returnedOnRecord` and `removalTargetReturned`. The same identity, then `bookmarkOnPaths` on the chain's paths. No change.
+- `removalEvidenceTakes`. The lineage has to contain the move, the identity has to match, and the bookmark must not be back on those paths. No change.
+- `identitiesCoveredByDrop`. Dedupes one identity on one lineage. Not list presence. No change.
+- `moveCarriesItem`. The memory check ignores the path on purpose. Callers compare the path first. Nothing recorded still renames every file on the path. No change (r29).
+- `rewindMoves`. The identity check is followed by the path. No change (r29).
+- `replayContainedOps`. The path is checked first, then the identity. No change (r29).
+- `sameMovedMember`, `sameMovedIdentity`, `matchingAt`. Type, path, heading and creation time. Not this hole. No change.
+- `sameBookmark`. A group by creation time, anything else by path, heading, search or address. Not this hole. No change.
+- `sameTitleIdentity`. Every field but the title, path included. Not this hole. No change.
+- `heard()` is not in `store.ts`. It was left as r21 fixed it.
+
+The new regressions, each checked on disk and on screen, with no creation time and with the unrelated file sharing A's creation time:
+
+- Round trip, longer chain, and split/rejoin. The unrelated file is adopted alone after the rename, after the walker is alone, before each later hop, and after the walk. Then the other bookmark is put back at the shared origin while the walker is home. The walker stays. The other bookmark moves.
+- The same moments, then a landed adopt. It stays. A return that has not been retired still replays. On the round trip, once the return hop itself was adopted from the unrelated file, that return has landed: putting the walker back on Y leaves it there, and the other bookmark still moves.
+- The unrelated file kept in every list of those three regressions. Each adopt of the existing sequence stays.

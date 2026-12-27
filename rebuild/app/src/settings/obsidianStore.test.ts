@@ -6583,6 +6583,327 @@ test("a title and a drop together do not replay a shared rename after one bookma
   }
 });
 
+// A and B share X to Y. A then walks `hops` alone. An unrelated file at Q shares
+// A's creation time, or shares having none. `when` adopts that file by itself
+// before the walk continues. Each check is a later file that still holds it.
+// Disk stays the adopted list. The screen is the replay.
+type StrangerWhen = "after-rename" | "after-solo" | "before-hops" | "after-setup";
+
+function strangerFiles(times: "absent" | "matching") {
+  const walker = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md" }
+    : { type: "file" as const, path: "X.md" };
+  const other = { type: "file" as const, ctime: 2, path: "X.md" };
+  const stranger = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "Q.md" }
+    : { type: "file" as const, path: "Q.md" };
+  return { walker, other, stranger };
+}
+
+async function unrelatedFileBesideTheWalk(
+  times: "absent" | "matching",
+  hops: readonly string[],
+  when: StrangerWhen,
+  checks: readonly { adopt: readonly [string, string]; screen: readonly [string, string] }[],
+) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const { walker, other, stranger } = strangerFiles(times);
+  const listed = (paths: readonly [string, string]) => [
+    { ...walker, path: paths[0] },
+    { ...other, path: paths[1] },
+    stranger,
+  ];
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  const onlyStranger = async () => {
+    await adopt([stranger]);
+    expect(onDisk(), when).toEqual([stranger]);
+    expect(settings.bookmarks, when).toEqual([stranger]);
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [walker, other] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    await settings.flush();
+    if (when === "after-rename") await onlyStranger();
+    await adopt([{ ...walker, path: "X.md" }]);
+    if (when === "after-solo") await onlyStranger();
+    let from = "Y.md";
+    for (const hop of hops) {
+      if (when === "before-hops") await onlyStranger();
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [{ ...walker, path: from }] }, null, 2));
+      settings.editBookmarks([{ op: "move", from, to: hop }]);
+      await settings.flush();
+      from = hop;
+    }
+    if (when === "after-setup") await onlyStranger();
+    for (const check of checks) {
+      const adopted = listed(check.adopt);
+      await adopt(adopted);
+      expect(onDisk(), `${when} ${check.adopt.join(" ")}`).toEqual(adopted);
+      expect(settings.bookmarks, `${when} ${check.adopt.join(" ")}`).toEqual(listed(check.screen));
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+// `back` is the other bookmark at X while the walker is already home. Only the
+// other bookmark may move. `open` has not landed, so the replay still runs.
+// `follow` is a later file in that same session. The unrelated file is adopted
+// alone at `when`, then the walk continues the way the round trip already does.
+function strangerAt(
+  hops: readonly string[],
+  back: readonly [string, string],
+  backScreen: readonly [string, string],
+  open: readonly [string, string],
+  openScreen: readonly [string, string],
+  follow?: readonly { adopt: readonly [string, string]; screen: readonly [string, string] }[],
+  whens: readonly StrangerWhen[] = ["after-rename", "after-solo", "before-hops", "after-setup"],
+  openScreenFor?: (when: StrangerWhen) => readonly [string, string],
+) {
+  const finished = hops[hops.length - 1];
+  const landed = [finished, "Y.md"] as [string, string];
+  const backChecks = [{ adopt: back, screen: backScreen }, ...(follow ?? [])];
+  return {
+    back: async (times: "absent" | "matching") => {
+      for (const when of whens) await unrelatedFileBesideTheWalk(times, hops, when, backChecks);
+    },
+    rest: async (times: "absent" | "matching") => {
+      for (const when of whens) {
+        await unrelatedFileBesideTheWalk(times, hops, when, [{ adopt: landed, screen: landed }]);
+        await unrelatedFileBesideTheWalk(times, hops, when, [{ adopt: open, screen: openScreenFor?.(when) ?? openScreen }]);
+      }
+    },
+  };
+}
+
+const roundTripStranger = strangerAt(
+  ["X.md"],
+  ["X.md", "X.md"],
+  ["X.md", "Y.md"],
+  ["Y.md", "X.md"],
+  ["X.md", "Y.md"],
+  undefined,
+  undefined,
+  // The return hop is adopted while the base is the unrelated file, so that
+  // hop already brought A home and retired the return. Putting A back on Y
+  // leaves A there. B still moves to Y.
+  (when) => (when === "after-solo" || when === "before-hops") ? ["Y.md", "Y.md"] : ["X.md", "Y.md"],
+);
+
+const chainStranger = strangerAt(
+  ["Z.md", "X.md"],
+  ["X.md", "X.md"],
+  ["X.md", "Y.md"],
+  ["Z.md", "X.md"],
+  ["X.md", "Y.md"],
+);
+
+const rejoinStranger = strangerAt(
+  ["Z.md", "Y.md"],
+  ["Y.md", "X.md"],
+  ["Y.md", "Y.md"],
+  ["Z.md", "X.md"],
+  ["Y.md", "Y.md"],
+  [{ adopt: ["X.md", "Y.md"], screen: ["X.md", "Y.md"] }],
+);
+
+test("an unrelated bookmark outside the chain does not keep a finished round trip from retiring the bookmark that returned", async () => {
+  // Rename X to Y for A and B, then Y to X for A. Adopt only a plain file at Q.
+  // A has no creation time, and neither does the file at Q. Then adopt A and B
+  // at X, with that file still at Q. A stays at X. B moves to Y. The file at Q
+  // used to count as A, so the return never joined the shared rename and both
+  // moved to Y. The same adopt is repeated when that file shows up after the
+  // rename, after A is alone, or before the return.
+  await roundTripStranger.back("absent");
+});
+
+test("an unrelated bookmark with the same creation time does not keep a finished round trip from retiring the bookmark that returned", async () => {
+  // The same return. A and the file at Q are both created at 1. B is created
+  // at 2. A stays at X and B moves to Y.
+  await roundTripStranger.back("matching");
+});
+
+test("an unrelated bookmark outside a longer chain does not keep the finished return from retiring the bookmark that came back", async () => {
+  // X to Y for A and B, then Y to Z and Z to X for A. Adopt only the file at Q,
+  // which has no creation time, then A and B at X. A stays. B moves to Y.
+  await chainStranger.back("absent");
+});
+
+test("an unrelated bookmark with the same creation time does not keep a longer chain's return from retiring the bookmark that came back", async () => {
+  // The same chain. A and the file at Q share a creation time. A stays at X.
+  await chainStranger.back("matching");
+});
+
+test("an unrelated bookmark outside the chain does not keep a finished rejoin from retiring the bookmark that left", async () => {
+  // X to Y for A and B, then Y to Z and Z to Y for A. Adopt only the file at Q.
+  // A is at Y and B is at X: B moves to Y. Putting A back at X afterwards leaves
+  // A there. It used to move to Y with the shared rename.
+  await rejoinStranger.back("absent");
+});
+
+test("an unrelated bookmark with the same creation time does not keep a finished rejoin from retiring the bookmark that left", async () => {
+  // The same split and rejoin. A and the file at Q share a creation time.
+  // A put back at X stays there.
+  await rejoinStranger.back("matching");
+});
+
+test("an unrelated bookmark beside a finished round trip still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q, with no creation time, is adopted alone at each step. A at X
+  // and B at Y stay. Before the return has been retired, A on Y and B on X shows
+  // A at X and B at Y. Once the return hop itself was adopted from that file, A
+  // is already home, so putting A back on Y leaves A there and B still moves.
+  await roundTripStranger.rest("absent");
+});
+
+test("an unrelated bookmark with the same creation time beside a finished round trip still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q shares A's creation time. The landed rename stays. The return
+  // replays until the hop that brought A home has been adopted.
+  await roundTripStranger.rest("matching");
+});
+
+test("an unrelated bookmark beside a longer chain still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q has no creation time. A at X and B at Y stay. A left on Z
+  // with B at X shows A at X and B at Y.
+  await chainStranger.rest("absent");
+});
+
+test("an unrelated bookmark with the same creation time beside a longer chain still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q shares A's creation time. The landed chain stays, and A left
+  // on Z still comes home.
+  await chainStranger.rest("matching");
+});
+
+test("an unrelated bookmark beside a finished rejoin still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q has no creation time. Both at Y stay. A left on Z and B at X
+  // shows both at Y.
+  await rejoinStranger.rest("absent");
+});
+
+test("an unrelated bookmark with the same creation time beside a finished rejoin still leaves a landed rename and an open return where they are", async () => {
+  // The file at Q shares A's creation time. Both at Y stay, and A on Z still
+  // rejoins B at Y.
+  await rejoinStranger.rest("matching");
+});
+
+// The unrelated file is in the list from the start, through every hop and
+// every adopt of the existing regression. Each of those adopts stays.
+async function strangerStaysBesideTheWalk(
+  times: "absent" | "matching",
+  hops: readonly string[],
+  adopts: readonly (readonly [string, string])[],
+) {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const { walker, other, stranger } = strangerFiles(times);
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    const atX = [walker, other, stranger];
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: atX }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [{ ...walker, path: "Y.md" }, { ...other, path: "Y.md" }, stranger];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    await adopt([{ ...walker, path: "X.md" }, stranger]);
+    expect(onDisk()).toEqual([{ ...walker, path: "X.md" }, stranger]);
+    expect(settings.bookmarks).toEqual([{ ...walker, path: "Y.md" }, stranger]);
+    let from = "Y.md";
+    for (const hop of hops) {
+      const leaving = [{ ...walker, path: from }, stranger];
+      disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: leaving }, null, 2));
+      settings.editBookmarks([{ op: "move", from, to: hop }]);
+      const arrived = [{ ...walker, path: hop }, stranger];
+      expect(settings.bookmarks).toEqual(arrived);
+      await settings.flush();
+      expect(onDisk()).toEqual(arrived);
+      expect(settings.bookmarks).toEqual(arrived);
+      from = hop;
+    }
+    for (const paths of adopts) {
+      const items = [{ ...walker, path: paths[0] }, { ...other, path: paths[1] }, stranger];
+      await adopt(items);
+      expect(onDisk()).toEqual(items);
+      expect(settings.bookmarks).toEqual(items);
+    }
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an unrelated bookmark kept beside a round trip does not move the bookmark that stayed when it comes back", async () => {
+  // The file at Q is in every list. It shares A's missing creation time. The
+  // landed adopt, B back at X, and A back on Y all stay as written.
+  await strangerStaysBesideTheWalk("absent", ["X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Y.md", "X.md"],
+  ]);
+});
+
+test("an unrelated bookmark with the same creation time kept beside a round trip does not move the bookmark that stayed", async () => {
+  // The file at Q shares A's creation time and is in every list. B back at X stays.
+  await strangerStaysBesideTheWalk("matching", ["X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Y.md", "X.md"],
+  ]);
+});
+
+test("an unrelated bookmark kept beside a longer chain does not move the bookmark that stayed when it comes back", async () => {
+  // X to Y to Z to X, with the file at Q in every list and no creation time on
+  // A or that file. B back at X stays.
+  await strangerStaysBesideTheWalk("absent", ["Z.md", "X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("an unrelated bookmark with the same creation time kept beside a longer chain does not move the bookmark that stayed", async () => {
+  // The same chain. The file at Q shares A's creation time. B back at X stays.
+  await strangerStaysBesideTheWalk("matching", ["Z.md", "X.md"], [
+    ["X.md", "Y.md"],
+    ["X.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("an unrelated bookmark kept beside a split and rejoin does not move the bookmark that stayed when it comes back", async () => {
+  // A leaves to Z and rejoins B at Y. The file at Q is in every list. B back
+  // at X stays, and so does A on Z.
+  await strangerStaysBesideTheWalk("absent", ["Z.md", "Y.md"], [
+    ["Y.md", "Y.md"],
+    ["Y.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
+test("an unrelated bookmark with the same creation time kept beside a split and rejoin does not move the bookmark that stayed", async () => {
+  // The same rejoin. The file at Q shares A's creation time. B back at X stays.
+  await strangerStaysBesideTheWalk("matching", ["Z.md", "Y.md"], [
+    ["Y.md", "Y.md"],
+    ["Y.md", "X.md"],
+    ["Z.md", "X.md"],
+  ]);
+});
+
 test("the General page's note on the .obsidian folder reads as a sentence", async () => {
   const { OBSIDIAN_FOLDER_NOTE } = await import("./obsidian");
   expect(OBSIDIAN_FOLDER_NOTE).toContain("Settings that Obsidian also has are read from and saved to this vault's .obsidian folder");

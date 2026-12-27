@@ -771,7 +771,11 @@ export class SettingsStore {
    * on the path that rename landed on. A drop floors a descendant's path on the chain that
    * carried that bookmark, and on
    * the path alone. The chain stops at a gap, so an insert of another bookmark on a path
-   * the chain left is not that chain. A remembered move of another bookmark that only shares
+   * the chain left is not that chain. A file outside the paths that chain recorded is
+   * not that gap either, even when it shares a creation time or has none. A move the
+   * replay base did not show still carries the bookmark the previous step left there,
+   * when the snapshot holds that bookmark at the new path and not at the old one.
+   * Otherwise it would rename every file on the path. A remembered move of another bookmark that only shares
    * the path is not rejected. A move with no chain still is, and so is an older edit of the
    * bookmark the drop took. The former-path floor uses that same walk, so a gap does not
    * raise a member floor for an earlier bookmark that only shares a creation time.
@@ -1077,12 +1081,13 @@ export class SettingsStore {
     // Refresh the memory before judging the snapshot, so containment sees every bookmark the
     // move still remembers. The reconstruction's own `created` set is only who was here this time.
     const remembered = this.movedAs;
-    const identities = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
+    let identities = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
     for (const step of steps) {
       if (step.op.op !== "move") continue;
       const created = createdByMove(step.before, step.after, step.op);
       identities.set(step.op, retainedMoveIdentities(remembered.get(step.op), created));
     }
+    identities = inheritedMoveIdentities(steps, identities, snapshot);
     this.movedAs = identities;
     const landedOps = effectsContained(steps, snapshot, identities);
     this.rememberMoveLineage(steps, landedOps);
@@ -1899,6 +1904,38 @@ function sameMovedIdentity(a: Record<string, unknown>, b: Record<string, unknown
   return sameMovedMember(a, b, typeof a.path === "string" ? a.path : "");
 }
 
+/**
+ * Who an unrecorded move carried when the replay base did not show it.
+ * A bookmark at `to` counts when an earlier move carried it to `from` and the
+ * snapshot no longer holds it there. A file at any other path does not, even
+ * when the creation time matches or both are missing. Nobody inherited leaves
+ * the move unrecorded, so it still renames every file on the path.
+ */
+function inheritedMoveIdentities(
+  steps: readonly ReplayStep[],
+  identities: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+  snapshot: readonly unknown[],
+): Map<BookmarkOp, readonly Record<string, unknown>[]> {
+  const next = new Map(identities);
+  for (const step of steps) {
+    const move = step.op;
+    if (move.op !== "move" || next.get(move)?.length) continue;
+    const inherited: Record<string, unknown>[] = [];
+    for (const arrived of itemsWithPath(snapshot, move.to)) {
+      if (arrived.type !== "file" && arrived.type !== "folder") continue;
+      const fromChain = [...next].some(([op, known]) => op.op === "move"
+        && op !== move
+        && op.to === move.from
+        && known.some((item) => sameCreatedBookmark(item, arrived)));
+      if (!fromChain) continue;
+      if (itemsWithPath(snapshot, move.from).some((left) => sameMovedMember(left, arrived, move.from))) continue;
+      inherited.push({ ...arrived });
+    }
+    if (inherited.length) next.set(move, inherited);
+  }
+  return next;
+}
+
 /** The bookmark `moved` names, sitting at `path` in `items`. Creation time tells a reuse of the path from the one that left it. */
 function sameIdentityAt(items: readonly unknown[], path: string, moved: Record<string, unknown>): boolean {
   return itemsWithPath(items, path).some((candidate) => sameMovedMember(candidate, moved, path));
@@ -1944,23 +1981,28 @@ function chainStep(
 
 /**
  * Moves that brought `item` onto `start` before `origin`, earliest first.
- * Continuity is `chainStep`. A gap stops the walk. When the list does not hold
- * this bookmark at all, a move that remembers it and meets the path is still
- * this chain. A move with nothing recorded does not jump that gap, and neither
- * does one that remembers a different bookmark.
+ * Continuity is `chainStep`. A gap stops the walk. The list holds this bookmark
+ * when a match sits on a path the recorded chain named. A file at any other
+ * path is not that gap, even when the creation time matches or both are missing.
+ * When the list does not hold this bookmark, a move that remembers it and meets
+ * the path is still this chain. A move with nothing recorded does not jump that
+ * gap, and neither does one that remembers a different bookmark.
  */
 function lineageBack(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>, start: string, carried?: CarriedByMove): CoveredStep[] {
   const back: CoveredStep[] = [];
+  const paths = bookmarkChainPaths(steps, item, start, carried);
   let path = start;
   for (let index = origin - 1; index >= 0 && path; index--) {
+    paths.add(path);
     const step = steps[index];
     const next = chainStep(step, path, item, "back");
     if (!next) {
-      if (listHoldsBookmark(step, item)) break;
+      if (listHoldsBookmark(step, item, paths)) break;
       const bridged = rememberedBridge(step, path, item, carried, "back");
       if (bridged) {
         back.push(bridged);
         path = bridged.from;
+        if (path) paths.add(path);
       }
       continue;
     }
@@ -1976,8 +2018,10 @@ function lineageBack(steps: readonly ReplayStep[], origin: number, item: Record<
  * The walk follows each step's list. A move joins only when this bookmark is the one
  * that arrived or left. A file with the same creation time, or with none, that used the
  * path at another time does not. A gap, where this bookmark was not on the path, stops
- * the walk, so an earlier arrival is not picked up later. A list that never held the
- * bookmark is not that gap: a later or earlier move that remembers it, and leaves or
+ * the walk, so an earlier arrival is not picked up later. Holding the bookmark means a
+ * match on a path this chain recorded. A file anywhere else is not that gap, even when
+ * the creation time matches or both are missing. A list that never held the bookmark
+ * is not a gap either: a later or earlier move that remembers it, and leaves or
  * arrives on this path, stays in the chain.
  */
 function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record<string, unknown>, carried?: CarriedByMove): CoveredStep[] {
@@ -1985,16 +2029,20 @@ function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record
   if (!move || move.op !== "move") return [];
   const back = lineageBack(steps, origin, item, move.from, carried);
   const forward: CoveredStep[] = [{ op: move, from: move.from, to: move.to }];
+  const paths = bookmarkChainPaths(steps, item, move.to, carried);
+  if (move.from) paths.add(move.from);
   let path = move.to;
   for (let index = origin + 1; index < steps.length && path; index++) {
+    paths.add(path);
     const step = steps[index];
     const next = chainStep(step, path, item, "forward");
     if (!next) {
-      if (listHoldsBookmark(step, item)) break;
+      if (listHoldsBookmark(step, item, paths)) break;
       const bridged = rememberedBridge(step, path, item, carried, "forward");
       if (bridged) {
         forward.push(bridged);
         path = bridged.to;
+        if (path) paths.add(path);
       }
       continue;
     }
@@ -2004,11 +2052,62 @@ function carryLineage(steps: readonly ReplayStep[], origin: number, item: Record
   return [...back, ...forward];
 }
 
-/** The replay list holds this bookmark on either side of the step. A missing one is not a gap by itself. */
-function listHoldsBookmark(step: ReplayStep, item: Record<string, unknown>): boolean {
+/**
+ * Paths that belong to this bookmark's recorded chain.
+ * The walk path and the path stored on the bookmark count. So does each end of a
+ * move that remembers this bookmark. A step that shows the bookmark on one end of
+ * a move pulls the other end in once that end is already included. A path no
+ * recorded move of this bookmark names stays out, so a file there cannot stand
+ * in for one on the chain.
+ */
+function bookmarkChainPaths(
+  steps: readonly ReplayStep[],
+  item: Record<string, unknown>,
+  walkPath: string,
+  carried?: CarriedByMove,
+): Set<string> {
+  const paths = new Set<string>();
+  if (walkPath) paths.add(walkPath);
+  if (typeof item.path === "string" && item.path) paths.add(item.path);
+  if (carried) {
+    for (const [op, known] of carried) {
+      if (op.op !== "move" || !known.length) continue;
+      if (!known.some((made) => sameCreatedBookmark(made, item))) continue;
+      if (op.from) paths.add(op.from);
+      if (op.to) paths.add(op.to);
+    }
+  }
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const step of steps) {
+      if (step.op.op !== "move") continue;
+      const shown = (at: string) => at.length > 0 && (matchingAt(step.before, at, item).length > 0 || matchingAt(step.after, at, item).length > 0);
+      if (step.op.from && paths.has(step.op.from) && shown(step.op.to) && !paths.has(step.op.to)) {
+        paths.add(step.op.to);
+        grew = true;
+      }
+      if (step.op.to && paths.has(step.op.to) && shown(step.op.from) && !paths.has(step.op.from)) {
+        paths.add(step.op.from);
+        grew = true;
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * The replay list holds this bookmark on a path in `paths`.
+ * Type, heading and creation time still have to match. A match at any other path
+ * is a different bookmark, including when both creation times are missing. An
+ * empty path does not count. A missing bookmark is not a gap by itself.
+ */
+function listHoldsBookmark(step: ReplayStep, item: Record<string, unknown>, paths: ReadonlySet<string>): boolean {
   let found = false;
   const visit = (items: readonly unknown[]) => {
     walkBookmarkItems(items, (got) => {
+      const path = typeof got.path === "string" ? got.path : "";
+      if (!path || !paths.has(path)) return;
       if (sameCreatedBookmark(got, item)) found = true;
     });
   };
