@@ -7277,6 +7277,338 @@ test("a later drop does not retire an earlier drop of a bookmark with the same c
   await bothDropsReplay("matching");
 });
 
+// A at X and C at Y, distinct titles. Rename X to Y and flush, so both sit at Y.
+// Adopt a snapshot that has only C at Y. A is omitted and no drop took A, so the
+// rename stays pending and A is not put back. Adopting the original file then
+// replays A onto Y. C was already at Y, so C's presence is not A arriving.
+async function omittedBookmarkKeepsTheRename(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const mover = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const resident = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "Y.md", title: "Charlie" }
+    : { type: "file" as const, path: "Y.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [mover, resident] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [at("Y.md", mover), resident];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const onlyResident = [resident];
+    await adopt(onlyResident);
+    expect(onDisk()).toEqual(onlyResident);
+    expect(settings.bookmarks).toEqual(onlyResident);
+    const stale = [mover, resident];
+    await adopt(stale);
+    expect(onDisk()).toEqual(stale);
+    expect(settings.bookmarks).toEqual(renamed);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an omitted bookmark does not lose its pending rename", async () => {
+  // Neither file has a creation time. The titles are Alpha and Charlie. Adopting
+  // only Charlie used to retire the rename: Charlie was the only file left, so he
+  // counted as Alpha arriving. The original file then left Alpha at X.
+  await omittedBookmarkKeepsTheRename("absent");
+});
+
+test("an omitted bookmark with the same creation time does not lose its pending rename", async () => {
+  // The same omission. A and C are both created at 1, and the titles still differ.
+  await omittedBookmarkKeepsTheRename("matching");
+});
+
+// A at X and C at Y, distinct titles. Rename X to Z and flush. Adopt a snapshot
+// that puts both files at X. The rename stays pending. Replay moves A to Z and
+// leaves C at X. Sharing the path the rename left is not the chain.
+async function replayLeavesTheStrangerOnTheOriginalPath(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const mover = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const stranger = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "Y.md", title: "Charlie" }
+    : { type: "file" as const, path: "Y.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [mover, stranger] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const renamed = [at("Z.md", mover), stranger];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const bothAtX = [at("X.md", mover), at("X.md", stranger)];
+    await adopt(bothAtX);
+    expect(onDisk()).toEqual(bothAtX);
+    expect(settings.bookmarks).toEqual([at("Z.md", mover), at("X.md", stranger)]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a replay does not move an unrelated bookmark that shares the original path", async () => {
+  // Neither file has a creation time. The titles are Alpha and Charlie. Adopting
+  // both at X used to move Charlie to Z as well: the replay matched on the path
+  // and the missing creation time, and ignored the title.
+  await replayLeavesTheStrangerOnTheOriginalPath("absent");
+});
+
+test("a replay does not move an unrelated bookmark that shares the original path and the creation time", async () => {
+  // The same replay. A and C are both created at 1, and the titles still differ.
+  await replayLeavesTheStrangerOnTheOriginalPath("matching");
+});
+
+// A and C start at X, distinct titles. Rename X to Y and flush, so the rename
+// remembers both. Move only C back to X and flush. Adopt both at X. A goes to Y.
+// C stays at X: that return is C's, and it is not A's chain. Sharing the creation
+// time, or both having none, used to make one chain key, so C's return retired
+// the rename for A as well.
+async function laterReturnKeepsTheOtherTitle(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const charlie = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Charlie" }
+    : { type: "file" as const, path: "X.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [at("Y.md", alpha), at("Y.md", charlie)];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    await adopt([at("X.md", charlie)]);
+    expect(onDisk()).toEqual([at("X.md", charlie)]);
+    expect(settings.bookmarks).toEqual([at("Y.md", charlie)]);
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items: [at("Y.md", charlie)] }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "Y.md", to: "X.md" }]);
+    expect(settings.bookmarks).toEqual([at("X.md", charlie)]);
+    await settings.flush();
+    expect(onDisk()).toEqual([at("X.md", charlie)]);
+    const both = [at("X.md", alpha), at("X.md", charlie)];
+    await adopt(both);
+    expect(onDisk()).toEqual(both);
+    expect(settings.bookmarks).toEqual([at("Y.md", alpha), at("X.md", charlie)]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a later return of one bookmark does not retire the earlier rename of another title", async () => {
+  // Neither file has a creation time. C's return to X used to retire the X to Y
+  // rename for A as well, and A stayed at X.
+  await laterReturnKeepsTheOtherTitle("absent");
+});
+
+test("a later return of one bookmark does not retire the earlier rename of another title with the same creation time", async () => {
+  // The same return. A and C are both created at 1. The titles still differ, so
+  // C's chain is not A's. A moves to Y. C stays at X.
+  await laterReturnKeepsTheOtherTitle("matching");
+});
+
+// A and C start at X, distinct titles. Rename X to Y and flush, so the rename
+// remembers both. Adopt a snapshot that has only C at Y. A is omitted and no
+// drop took A, so the rename stays. C was carried by that rename, and C's title
+// is not A's arrival. Adopt both back at X and both move to Y.
+async function omittedCarriedBookmarkKeepsTheRename(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const charlie = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Charlie" }
+    : { type: "file" as const, path: "X.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>) => ({ ...item, path });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Y.md" }]);
+    const renamed = [at("Y.md", alpha), at("Y.md", charlie)];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const onlyCharlie = [at("Y.md", charlie)];
+    await adopt(onlyCharlie);
+    expect(onDisk()).toEqual(onlyCharlie);
+    expect(settings.bookmarks).toEqual(onlyCharlie);
+    const stale = [at("X.md", alpha), at("X.md", charlie)];
+    await adopt(stale);
+    expect(onDisk()).toEqual(stale);
+    expect(settings.bookmarks).toEqual(renamed);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an omitted bookmark the rename carried does not lose that rename", async () => {
+  // Neither file has a creation time. Adopting only C used to retire the rename:
+  // C was the only file left, so he counted as A arriving. The original file then
+  // left both at X.
+  await omittedCarriedBookmarkKeepsTheRename("absent");
+});
+
+test("an omitted bookmark the rename carried does not lose that rename when the creation time matches", async () => {
+  // The same omission. A and C are both created at 1, and the titles still differ.
+  await omittedCarriedBookmarkKeepsTheRename("matching");
+});
+
+// A at X and C at Y, distinct titles. Title A to Mid, then Mid to Beta, then
+// rename X to Z and flush. Adopt Beta back at X. The titles have landed, so
+// they leave the replay list, and the rename has not, so it puts Beta at Z.
+// Adopt A, still under the old title, and C, both at X. A moves to Z. C stays
+// at X. The rename remembers both title steps. One step used to leave A at X.
+async function rememberedTitleStillMovesTheOldName(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const charlie = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "Y.md", title: "Charlie" }
+    : { type: "file" as const, path: "Y.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>, title: string) => ({ ...item, path, title });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie] }, null, 2) });
+    const named = () => refMatching(settings.bookmarks, (item) => item.path === "X.md");
+    settings.editBookmarks([{ op: "title", item: named(), title: "Mid" }]);
+    settings.editBookmarks([{ op: "title", item: named(), title: "Beta" }]);
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const renamed = [at("Z.md", alpha, "Beta"), charlie];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const titled = [at("X.md", alpha, "Beta"), charlie];
+    await adopt(titled);
+    expect(onDisk()).toEqual(titled);
+    expect(settings.bookmarks).toEqual(renamed);
+    const stale = [at("X.md", alpha, "Alpha"), at("X.md", charlie, "Charlie")];
+    await adopt(stale);
+    expect(onDisk()).toEqual(stale);
+    expect(settings.bookmarks).toEqual([at("Z.md", alpha, "Alpha"), at("X.md", charlie, "Charlie")]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("a landed title chain still moves the bookmark that shows the old title", async () => {
+  // Neither file has a creation time. The titles Alpha, Mid and Beta are one
+  // chain. After they land, a file that still says Alpha moves to Z. C stays at X.
+  await rememberedTitleStillMovesTheOldName("absent");
+});
+
+test("a landed title chain still moves the bookmark that shows the old title when the creation time matches", async () => {
+  // The same chain. A and C are both created at 1. C at X is not the bookmark
+  // the rename recorded under Beta, so C stays at X.
+  await rememberedTitleStillMovesTheOldName("matching");
+});
+
+// A and C start at X, distinct titles. Rename X to Z and flush, so the rename
+// remembers both. Adopt C at X and a file at X titled Beta, which is A under a
+// name the rename did not record. Both move to Z. Beta is the one recorded title
+// that is not on the path, and the one file whose title the rename did not record.
+// Two of either would stay. C's own title is not that pair.
+async function externalRetitleMovesTheUnmatchedFile(times: "absent" | "matching") {
+  vi.useRealTimers();
+  fakeStorage();
+  setBackendRoot("/vault-a");
+  setPageVault("/vault-a");
+  const alpha = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Alpha" }
+    : { type: "file" as const, path: "X.md", title: "Alpha" };
+  const charlie = times === "matching"
+    ? { type: "file" as const, ctime: 1, path: "X.md", title: "Charlie" }
+    : { type: "file" as const, path: "X.md", title: "Charlie" };
+  const at = (path: string, item: Record<string, unknown>, title?: string) => ({ ...item, path, ...(title ? { title } : {}) });
+  const onDisk = () => JSON.parse(disk.obsidian!.get("bookmarks.json")!).items;
+  const adopt = async (items: unknown[]) => {
+    disk.obsidian!.set("bookmarks.json", JSON.stringify({ items }, null, 2));
+    settings.editBookmarks([{ op: "move", from: "NoSuch.md", to: "AlsoNo.md" }]);
+    await settings.flush();
+  };
+  settings.shareWithWindows();
+  try {
+    await openVault({ ...OBSIDIAN, "bookmarks.json": JSON.stringify({ items: [alpha, charlie] }, null, 2) });
+    settings.editBookmarks([{ op: "move", from: "X.md", to: "Z.md" }]);
+    const renamed = [at("Z.md", alpha), at("Z.md", charlie)];
+    expect(settings.bookmarks).toEqual(renamed);
+    await settings.flush();
+    expect(onDisk()).toEqual(renamed);
+    const retitled = [at("X.md", alpha, "Beta"), at("X.md", charlie)];
+    await adopt(retitled);
+    expect(onDisk()).toEqual(retitled);
+    expect(settings.bookmarks).toEqual([at("Z.md", alpha, "Beta"), at("Z.md", charlie)]);
+  } finally {
+    settings.leaveWindows();
+  }
+}
+
+test("an external retitle of the one unmatched file still moves with the rename", async () => {
+  // Neither file has a creation time. Beta is A under another name. C still has
+  // the title the rename recorded, so C is not that pair. Both move to Z.
+  await externalRetitleMovesTheUnmatchedFile("absent");
+});
+
+test("an external retitle of the one unmatched file still moves when the creation time matches", async () => {
+  // The same retitle. A and C are both created at 1. A second file of that
+  // creation time used to leave Beta at X, because the rename could not tell
+  // which title was the one it recorded.
+  await externalRetitleMovesTheUnmatchedFile("matching");
+});
+
 // Reference model for the seeded oracle below.
 //
 // Each bookmark is one id. A rename carries the ids that were on its path when it
@@ -7292,7 +7624,12 @@ test("a later drop does not retire an earlier drop of a bookmark with the same c
 // when the creation time matches or both are missing. Once every id a rename still
 // carries has arrived, or a drop Grove made took it, the rename is done and a later
 // snapshot does not apply it. An id the snapshot omits, with no such drop, does not
-// retire the rename and is not put back.
+// retire the rename and is not put back. An id whose own later rename has landed
+// leaves this one, so the next snapshot does not move it with a sibling that is
+// still open. An id that has only arrived at this rename stays on it while a
+// sibling is open, and a later snapshot moves it again when it is back on the
+// path it left. A title the snapshot already shows retires every earlier title
+// of that same id. A later title that has not landed stays.
 //
 // A title or a drop names the list it was made against. It lands on a file, or on a
 // later replay, when that entry is the only one of its kind there, or the list is
@@ -7318,8 +7655,15 @@ test("a later drop does not retire an earlier drop of a bookmark with the same c
 // Creation time does not separate these bookmarks: it is shared, or missing on all
 // of them. The id does. A title Grove set, and a title the snapshot changed, stay on
 // that id and do not move a different one.
+//
+// The changed-snapshot step runs. A roll of 0 through 7 picks it on 7, and the
+// other rolls are a rename, a round trip, a drop, a title, a flush, or a stale
+// checkpoint. The changed file relocates a bookmark, omits one and then adopts a
+// checkpoint that still has that bookmark on the path a pending rename left,
+// retitles one outside Grove, or parks an unrelated bookmark and the rename's own
+// bookmarks on the path that rename left. Seeds 1 through 400.
 test("seeded bookmark chains stay on their own ops", async () => {
-  const seeds = 200;
+  const seeds = 400;
   const failures: string[] = [];
   for (let seed = 1; seed <= seeds; seed++) {
     try {
@@ -7403,17 +7747,83 @@ function oracleRetarget(op: Extract<OracleOp, { kind: "title" }>, index: number,
   return { ...op, path, unique: true };
 }
 
-/** Ops the snapshot does not already satisfy. A move keeps only the ids still open. */
+/** The snapshot already shows the title this op set, at the path the op aims at. */
+function oracleTitleLanded(op: Extract<OracleOp, { kind: "title" }>, index: number, snapshot: readonly OracleMark[], ops: readonly OracleOp[]) {
+  const aimed = oracleRetarget(op, index, snapshot, ops);
+  const mark = snapshot.find((candidate) => candidate.id === op.id);
+  return !!mark && mark.path === aimed.path && mark.title === op.title;
+}
+
+/**
+ * Ids a later move has already landed, so an earlier move must not replay them.
+ * The later move is landed only when every id it carried is at the end of that
+ * move. Those ids leave the earlier carried lists. An id that is merely at this
+ * move's own destination stays: a sibling that is still open keeps it, and the
+ * next snapshot moves it again when it is back on the path the rename left.
+ * Dropping that id was a model mistake. Dropping the id whose later step has
+ * landed is the store: the next snapshot must not move it with the sibling.
+ */
+function oracleRetiredIds(snapshot: readonly OracleMark[], ops: readonly OracleOp[]): Map<number, Set<number>> {
+  const landed: number[] = [];
+  for (let index = 0; index < ops.length; index++) {
+    const op = ops[index];
+    if (op.kind !== "move" || !op.carried.length) continue;
+    if (op.carried.every((carried) => oracleAccounted(carried.id, index, snapshot, ops))) landed.push(index);
+  }
+  const retired = new Map<number, Set<number>>();
+  for (const later of landed) {
+    const move = ops[later];
+    if (move.kind !== "move") continue;
+    for (let earlier = 0; earlier < later; earlier++) {
+      const prior = ops[earlier];
+      if (prior.kind !== "move") continue;
+      let gone = retired.get(earlier);
+      for (const carried of move.carried) {
+        if (!prior.carried.some((older) => older.id === carried.id)) continue;
+        if (!gone) retired.set(earlier, gone = new Set());
+        gone.add(carried.id);
+      }
+    }
+  }
+  return retired;
+}
+
+/**
+ * Ops the snapshot does not already satisfy. A move stays while any id it
+ * carried has not arrived and has no later move that already landed. An id
+ * that has arrived stays on that move. An id whose later move landed leaves.
+ * A title the snapshot already shows retires every earlier title of that same id.
+ * The store floors that landed title, and the earlier titles lose. Keeping them
+ * would retitle a later snapshot that still has the title they were waiting to
+ * replace. A later title that has not landed stays, so the chain can still finish.
+ */
 function oracleRemaining(snapshot: readonly OracleMark[], ops: readonly OracleOp[]): OracleOp[] {
+  const superseded = new Set<number>();
+  for (let index = 0; index < ops.length; index++) {
+    const op = ops[index];
+    if (op.kind !== "title" || !oracleTitleLanded(op, index, snapshot, ops)) continue;
+    for (let earlier = 0; earlier < index; earlier++) {
+      const prior = ops[earlier];
+      if (prior.kind === "title" && prior.id === op.id) superseded.add(earlier);
+    }
+  }
+  const retired = oracleRetiredIds(snapshot, ops);
   const kept: OracleOp[] = [];
   for (let index = 0; index < ops.length; index++) {
     const op = ops[index];
     if (op.kind === "move") {
-      const carried = op.carried.filter((carried) => !oracleAccounted(carried.id, index, snapshot, ops));
-      if (carried.length) kept.push({ ...op, carried });
+      const gone = retired.get(index);
+      const carried = gone ? op.carried.filter((item) => !gone.has(item.id)) : op.carried;
+      // No id left: every bookmark this rename carried has a later step that
+      // landed. The rename is done. An empty carried list would rename every
+      // file on the path, which is not this op.
+      if (!carried.length) continue;
+      const pending = carried.some((item) => !oracleAccounted(item.id, index, snapshot, ops));
+      if (pending) kept.push(carried.length === op.carried.length ? op : { ...op, carried });
       continue;
     }
     if (op.kind === "title") {
+      if (superseded.has(index)) continue;
       const aimed = oracleRetarget(op, index, snapshot, ops);
       const mark = snapshot.find((candidate) => candidate.id === op.id);
       if (!mark) {
@@ -7552,7 +7962,7 @@ async function runBookmarkOracleSeed(seed: number) {
     remember();
     const steps = 4 + pick(5);
     for (let step = 0; step < steps; step++) {
-      const roll = pick(7);
+      const roll = pick(8);
       if (roll === 0 || roll === 1) {
         const occupied = [...new Set(marks.map((mark) => mark.path))];
         if (!occupied.length) continue;
@@ -7644,27 +8054,56 @@ async function runBookmarkOracleSeed(seed: number) {
         settle(written);
         expectScreen("flush");
         remember();
-      } else if (!checkpoints.length) {
-        continue;
-      } else if (roll === 6) {
+      } else if (roll === 6 && checkpoints.length) {
         const prior = checkpoints[pick(checkpoints.length)];
         log.push(`stale ${prior.map((mark) => `${mark.id}@${mark.path}`).join(",")}`);
         await plant(prior.map((mark) => ({ ...mark })), "stale");
       } else {
         const changed = snap();
         if (!changed.length) continue;
-        const mark = changed[pick(changed.length)];
-        const kind = pick(3);
-        if (kind === 0) {
+        const pendingMoves = ops.filter((op): op is Extract<OracleOp, { kind: "move" }> => op.kind === "move" && op.carried.length > 0);
+        const kind = pick(4);
+        if (kind === 0 || (!pendingMoves.length && kind === 3)) {
+          const mark = changed[pick(changed.length)];
           const choices = paths.filter((path) => path !== mark.path);
           mark.path = choices[pick(choices.length)];
           log.push(`changed path ${mark.id} ${mark.path}`);
         } else if (kind === 1) {
-          changed.splice(changed.indexOf(mark), 1);
-          log.push(`changed omit ${mark.id}`);
-        } else {
+          const carriedIds = new Set(pendingMoves.flatMap((op) => op.carried.map((carried) => carried.id)));
+          const carriedMarks = changed.filter((mark) => carriedIds.has(mark.id));
+          const pool = carriedMarks.length ? carriedMarks : changed;
+          const victim = pool[pick(pool.length)];
+          const omittedCarried = carriedIds.has(victim.id);
+          changed.splice(changed.indexOf(victim), 1);
+          log.push(`changed omit ${victim.id}`);
+          await plant(changed, "changed");
+          // Omitting the carried bookmark leaves the screen matching even when the
+          // rename was retired. Adopting a checkpoint that still has that bookmark
+          // on the path the rename left is what shows the loss.
+          if (omittedCarried) {
+            const homes = checkpoints.filter((list) => list.some((mark) => mark.id === victim.id && pendingMoves.some((op) => op.carried.some((carried) => carried.id === victim.id) && op.from === mark.path)));
+            if (homes.length) {
+              const prior = homes[pick(homes.length)];
+              log.push(`stale after omit ${victim.id}`);
+              await plant(prior.map((mark) => ({ ...mark })), "stale");
+            }
+          }
+          continue;
+        } else if (kind === 2) {
+          const mark = changed[pick(changed.length)];
           mark.title = freshTitle();
           log.push(`changed title ${mark.id} ${mark.title}`);
+        } else {
+          const move = pendingMoves[pick(pendingMoves.length)];
+          const unrelated = changed.filter((mark) => !move.carried.some((carried) => carried.id === mark.id));
+          if (!unrelated.length) continue;
+          const stranger = unrelated[pick(unrelated.length)];
+          stranger.path = move.from;
+          for (const carried of move.carried) {
+            const mark = changed.find((candidate) => candidate.id === carried.id);
+            if (mark) mark.path = move.from;
+          }
+          log.push(`changed onto ${stranger.id} ${move.from}`);
         }
         await plant(changed, "changed");
       }

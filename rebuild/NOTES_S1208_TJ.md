@@ -682,3 +682,58 @@ The bytes on disk are a different step. Edits sit in the write lane until a flus
 Creation time does not separate these bookmarks. The id does.
 
 Seeds 1 through 200 passed. `obsidianStore.test.ts` is 216 tests and finished in 1.12s, which includes those seeds. The r16 through r32 regressions in that file passed with them.
+
+## Reconciliation r34
+
+The r33 review confirmed the r32 finding and the three oracle discoveries, and it agreed with the r33 reference-model corrections. It found two regressions.
+
+An omitted bookmark could still lose its pending rename. A starts at X titled Alpha. C starts at Y titled Charlie. The titles differ. The creation times match, or both are missing. Rename X to Y and flush, so both sit at Y. Adopt a snapshot that has only C at Y. A is omitted and no drop took A. `chainArrivedAt` accepted C because he was the only file of that creation time left, even though C was already at Y before the rename. The rename retired. Adopting the original file then left A at X. The r25 rule still holds: the sole bookmark of that creation time, including one the snapshot retitled, is the arrival. A bookmark the move already knew is not that sole file. `knownStrangers` records those bookmarks beside `movedAs`, destination residents and any same-creation-time title the move did not carry. `chainArrivedAt` ignores them. Empty strangers leave the r33 check as it was.
+
+A bookmark the same rename carried is not that sole file either. A and C both start at X. Rename X to Y, flush, and adopt only C at Y. C's title is not A's arrival, so the rename stays. Adopting both back at X moves both to Y. `notThisBookmark` adds the other carried titles, followed through later titles the snapshot contains, and leaves this chain's own title out so the r25 retitle still counts.
+
+Replay could still move an unrelated bookmark that shared the path the rename left. A at X titled Alpha, C at Y titled Charlie. Rename X to Z and flush. Adopt both at X. The rename stays pending, and replay moved both to Z. `sameMovedMember` ignores the title. Replay now moves a bookmark only when it is the one the move recorded. The recorded title matches. So does the other title of an edit of that bookmark, pending or already landed, in either direction and through more than one step. So does the one file of this creation time the move did not already know, when the move has exactly one recorded title that is not on the path. Two of either stay: the titles do not say which is which. A title the move knew on a different bookmark stays, including when that bookmark now shares the path.
+
+A landed title used to be written back onto the remembered identity. The title op then left the replay list, and a stale file that still had the old name no longer matched. The recorded title stays. `titleLinks` remembers the pair, including each step of a chain, and replay accepts either name. Replacing the recorded title was rejected.
+
+A later move of one title could carry a different title that shares the creation time, or shares having none. `moveCarriesItem` stays title-blind. A title op named "First" still follows a move that recorded "Second", which is how a retargeted title keeps its batch index. `carriesRecordedTitle` is the narrower check. `followTreePath`, `titleAfterChain`, and `chainPathsAfter` use it, so a later move of Charlie does not aim Alpha. `carriedDestination` stays on `moveCarriesItem`.
+
+The chain key had the same collapse. It was the earliest move, the type, the creation time, and the heading, and not the title. A and C share a creation time, or both have none, and neither has a heading. Rename X to Y for both, then move C back to X. Adopting both at X has to show A at Y and C at X. C's return raised `path` on the one key, `moveSuperseded` treated A's chain as superseded, and A stayed at X. The key now includes the title the earliest move recorded for that bookmark. A later retitle maps back to that title, through a pending edit or a remembered pair, so the later step still floors this bookmark and not the other. `carriedIdentityKey` does not gain the title. `retainedMoveIdentities` pairs a retitle by that key. Putting the title there dropped the retitled bookmark: the created item was a new class with no prior.
+
+An id the oracle had already placed at the end of a later move was still replayed by the earlier rename once the chain key told the two bookmarks apart. The store does not do that. r28 drops a bookmark from the earlier op once that bookmark's later step has landed, and the sibling stays. The model kept every id and moved each one that sat on the path the earlier rename left, so the landed return was undone. The model now drops those ids when the later move has landed for every id it carried. An id that has only arrived at this rename stays on it while a sibling is open. Dropping that id was the other mistake: a survivor that comes back still walks this chain, and a covered drop still sees it. A title the snapshot already shows retires every earlier title of that same id. The write lane can land the later title before the model looks at the file. Keeping the earlier title put the old name back on a later snapshot. A later title that has not landed stays.
+
+`dropTargetPresent` does not rewind moves. A bookmark a pending rename has not put at the drop's path is `dropArrivesByEarlierEdit`, not presence. Rewinding the move made the bookmark look absent, the drop retired, and the rename then left it in place. Presence is the path and the title, or an earlier title edit walked back to the title the drop named. `removalTakes` and `removalEvidenceTakes` require that title. A title-blind removal took every same-creation-time sibling and consumed the whole rename.
+
+The changed-snapshot branch of the seeded oracle had been dead. The roll was `pick(7)`, and roll 6 is the stale checkpoint, so the else never ran. Rolls are `pick(8)`. The changed file relocates a bookmark, omits one and then adopts a checkpoint that still has that bookmark on the path a pending rename left, retitles one outside Grove, or parks an unrelated bookmark and the rename's own bookmarks on the path that rename left. Seeds are 1 through 400. `obsidianStore.test.ts` is 228 tests and finished in 1.51s, which includes those seeds.
+
+`heard()` was left as r21 fixed it. The r16 through r33 regressions in that file passed with these.
+
+Where a bookmark is compared:
+
+- `knownStrangers`, `strangersIn`, `isRecordedStranger`, `chainArrivedAt`. A bookmark the move already knew is not the sole file of this creation time. The r25 retitle still counts when that file is the only one the move did not know. New (r34).
+- `notThisBookmark`. Another bookmark this move carried, or a later move carried, under a different title is not this arrival. This chain's own title is left out. New (r34).
+- `replayClaimsBookmark`, `titlesLinkBookmark`, `uniqueRetitle`. Replay moves the recorded bookmark: by the recorded title, by a title edit of that bookmark, by the one unmatched retitle, or by the sole unknown file. A different title stays. New (r34).
+- `titleLinks`, `rememberTitleLinks`. A landed title is remembered and the recorded title is not replaced. New (r34).
+- `carriesRecordedTitle`. The follow of a later move for containment and for the paths a title belongs to. `moveCarriesItem` stays title-blind. New (r34).
+- `renameChainKey`. The title the earliest move recorded, so one later step does not floor the other bookmark. `carriedIdentityKey` is unchanged. Fixed (r34).
+- `dropTargetPresent`. Title edits explain a name. Moves do not. Fixed (r34).
+- `removalTakes`, `removalEvidenceTakes`. The title at the drop has to match. Fixed (r34).
+- `heard()` is not in `store.ts`. It was left as r21 fixed it.
+
+The named regressions, each with no creation time and with a shared creation time, checked on disk and on screen:
+
+- An omitted bookmark does not lose its pending rename. A at X titled Alpha, C already at Y titled Charlie, rename X to Y, flush, adopt only C at Y, then the original file. Disk stays each file. The screen ends with both at Y.
+- A replay does not move an unrelated bookmark that shares the original path. Rename X to Z, flush, adopt both at X. The screen is A at Z and C at X.
+- A later return of one bookmark does not retire the earlier rename of the other title. Both start at X, rename X to Y, move C back to X, adopt both at X. The screen is A at Y and C at X.
+- An omitted bookmark the rename carried does not lose that rename. Both start at X, rename X to Y, adopt only C at Y, then both at X. The screen ends with both at Y.
+- A landed title chain still moves the bookmark that shows the old title. Alpha, then Mid, then Beta, then X to Z. Adopt Beta at X, which replays Beta to Z. Adopt Alpha and C both at X. The screen is Alpha at Z and C at X.
+- An external retitle of the one unmatched file still moves. Both start at X, rename X to Z, adopt C and Beta at X. The screen is Beta and C at Z.
+
+### Reference model
+
+Seeds 1 through 400. The changed snapshot runs, as the roll above. Two corrections, both in the model. The store already behaved this way.
+
+A move stays whole for an id that has arrived at this rename while another id it carried is still open. Filtering the carried list down to the ids that had not arrived made a survivor that came back skip the chain, and a covered drop lost it. The id stays, and the next snapshot moves it when it is sitting on the path the rename left.
+
+An id whose later rename has landed leaves the earlier carried list. The later rename counts as landed only when every id it carried is at the end of that rename. The earlier rename then does not move the id. Keeping it moved a bookmark whose return had already landed (seed 73, once the chain key distinguished the titles). That disagreed with r28.
+
+A title the snapshot already shows at the path it aims at retires every earlier title of that id (`oracleTitleLanded`). A later title that has not landed stays. The write lane can show the later title on the file the flush just wrote while the earlier title is still in the op list. Keeping the earlier title renamed the bookmark back (seed 35).

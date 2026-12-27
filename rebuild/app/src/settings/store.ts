@@ -160,6 +160,26 @@ export class SettingsStore {
    */
   private movedAs = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
   /**
+   * Bookmarks a move already knew were not the ones it carried. A destination
+   * resident is the reported case: that file was at the new path before the
+   * rename. A file on any other path, with the same creation time or with
+   * none, is the same evidence once a snapshot puts it where this chain is
+   * judged. The title is what tells them apart. A snapshot that omits the
+   * bookmark the move carried can leave one of these as the only file of
+   * that creation time. That file is not the chain arriving, and it is not
+   * the retitle of this chain. Kept the way `movedAs` is kept: a later
+   * reconstruction that no longer shows the file does not forget it.
+   */
+  private knownStrangers = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
+  /**
+   * Title edits a snapshot already showed, remembered on the move that carried
+   * the bookmark. Replay accepts either name. The identity keeps the title the
+   * move recorded, so a stale file that still has that name still matches, and
+   * a file that has the landed name matches too. A different bookmark that only
+   * shares the creation time, or shares having none, is not one of these.
+   */
+  private titleLinks = new Map<BookmarkOp, readonly { source: string; result: string }[]>();
+  /**
    * Covered drops discarded while a rename in `movedAs` still remembers a bookmark they took.
    * Each kept bookmark is that rename identity, path included, so a different file the drop
    * took does not count. The next adoption can retire that rename when the other bookmarks
@@ -363,6 +383,8 @@ export class SettingsStore {
     this.bookmarkBase = structuredClone(this.bookmarkList) as unknown[];
     this.bookmarkBatches = [];
     this.movedAs.clear();
+    this.knownStrangers.clear();
+    this.titleLinks.clear();
     this.coveredRemovals = [];
     this.seenBatch.clear();
     this.bookmarkFloor.clear();
@@ -484,8 +506,63 @@ export class SettingsStore {
 
   /**
    * One batch applied to `list`. Remembered moves rename the identities still on that op.
-   * A bookmark a later step superseded is not among them. Every other op is applied as written.
+   * A bookmark a later step superseded is not among them. The match is the chain's own
+   * bookmark: the title the move recorded, or the only file of that creation time the move
+   * did not already know. A different title the move knew, including one that now shares
+   * the path the rename left, stays. Every other op is applied as written.
    */
+  /**
+   * Remember a contained title on every move that carried that bookmark.
+   * The recorded title stays. Replay accepts the name the edit wrote as well,
+   * including after the op has left the batch list. A stale snapshot that still
+   * has the old name keeps matching the recorded title.
+   */
+  private rememberTitleLinks(
+    steps: readonly { op: BookmarkOp }[],
+    identities: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+    contained: ReadonlySet<BookmarkOp>,
+  ) {
+    for (let index = 0; index < steps.length; index++) {
+      const step = steps[index];
+      if (!step || step.op.op !== "move") continue;
+      const known = identities.get(step.op);
+      if (!known?.length) continue;
+      const links = [...(this.titleLinks.get(step.op) ?? [])];
+      let added = false;
+      for (const item of known) {
+        const paths = chainPathsAfter(item, step.op, steps, index, steps.length, identities);
+        let title = shownTitle(item.title);
+        const seen = new Set<string>([title]);
+        for (let later = index + 1; later < steps.length; later++) {
+          const next = steps[later]?.op;
+          if (!next || next.op !== "title" || !contained.has(next)) continue;
+          const named = itemFromSig(next.item.sig);
+          if (!named || shownTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
+          const namedPath = typeof named.path === "string" ? named.path : "";
+          if (namedPath && !paths.has(namedPath)) continue;
+          const result = shownTitle(next.title);
+          if (!links.some((link) => link.source === title && link.result === result)) {
+            links.push({ source: title, result });
+            added = true;
+          }
+          if (seen.has(result)) break;
+          seen.add(result);
+          title = result;
+        }
+      }
+      if (added) this.titleLinks.set(step.op, links);
+    }
+  }
+
+  /** Title edits still in the replay list. A move uses them to recognise its own bookmark under the other title. */
+  private pendingTitleOps(): Extract<BookmarkOp, { op: "title" }>[] {
+    const out: Extract<BookmarkOp, { op: "title" }>[] = [];
+    for (const change of this.bookmarkBatches) {
+      for (const op of bookmarkOps(change)) if (op.op === "title") out.push(op);
+    }
+    return out;
+  }
+
   private replayBookmarkOps(list: unknown[], ops: readonly BookmarkOp[]): unknown[] {
     let current = list;
     for (const op of ops) {
@@ -495,9 +572,11 @@ export class SettingsStore {
         continue;
       }
       const from = op.from;
+      const strangers = this.knownStrangers.get(op);
+      const titles = this.pendingTitleOps();
+      const links = this.titleLinks.get(op);
       current = mapBookmarkItems(current, (item) => {
-        if ((item.type !== "file" && item.type !== "folder") || item.path !== from) return item;
-        if (!created.some((made) => sameMovedMember(item, made, from))) return item;
+        if (!replayClaimsBookmark(item, created, from, current, strangers, titles, links)) return item;
         return { ...item, path: op.to };
       });
     }
@@ -1011,7 +1090,7 @@ export class SettingsStore {
       for (const item of known) {
         const lineage = carryLineage(steps, index, item, this.movedAs);
         const root = lineage[0]?.op ?? step.op;
-        const key = renameChainKey(root, item);
+        const key = this.moveChainKey(root, item, steps);
         if (!keys.includes(key)) keys.push(key);
         if (!landedOps.has(step.op)) continue;
         let path = step.op.to;
@@ -1100,7 +1179,17 @@ export class SettingsStore {
     }
     identities = inheritedMoveIdentities(steps, identities, snapshot);
     this.movedAs = identities;
-    const landedOps = effectsContained(steps, snapshot, identities);
+    const rememberedStrangers = this.knownStrangers;
+    const strangers = new Map<BookmarkOp, readonly Record<string, unknown>[]>();
+    for (const step of steps) {
+      if (step.op.op !== "move") continue;
+      const known = identities.get(step.op) ?? [];
+      if (!known.length) continue;
+      const next = retainedStrangers(rememberedStrangers.get(step.op), strangersIn(step.before, known));
+      if (next.length) strangers.set(step.op, next);
+    }
+    this.knownStrangers = strangers;
+    const landedOps = effectsContained(steps, snapshot, identities, strangers);
     this.rememberMoveLineage(steps, landedOps);
     const contained = new Set<BookmarkOp>();
     for (const step of steps) {
@@ -1149,7 +1238,7 @@ export class SettingsStore {
         // The same paths, on the chain that carried the descendant the list actually held.
         // A remembered identity that only shares a creation time is not that chain either.
         // The path keys above still reject a move that has no chain.
-        for (const floor of carriedMemberPathFloors(steps, dropAt, orderOf)) {
+        for (const floor of carriedMemberPathFloors(steps, dropAt, orderOf, (root, member) => this.moveChainKey(root, member, steps))) {
           this.raiseEffectFloor(floor.keys, ["absence"], floor.order);
         }
       }
@@ -1162,7 +1251,7 @@ export class SettingsStore {
     }
     // The lineage just recorded is evidence in this pass too. Consumption matches those ops
     // and does not search the step list for another rename that ended on the same path.
-    const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, [...this.coveredRemovals, ...coveredDrops]);
+    const consumed = movesConsumedByCoveredRemoval(steps, landedOps, snapshot, identities, [...this.coveredRemovals, ...coveredDrops], strangers);
     // A title that is still open, whose bookmark a covered move has already carried, is aimed
     // at the path the snapshot holds. The move itself will not replay. Creation time stays on
     // the identity, so a different file that only shared the old path is not the target.
@@ -1178,6 +1267,10 @@ export class SettingsStore {
       const aimed = retargetTitleAfterMoves(step.op, later, snapshot, identities);
       if (aimed !== step.op) retargeted.set(step.op, aimed);
     }
+    // A title the snapshot already shows leaves the move's recorded name in place.
+    // The pair is remembered, so replay accepts either name. Replacing the recorded
+    // title would miss a stale file that still has it.
+    this.rememberTitleLinks(steps, identities, landedOps);
     // Floors for this pass are already raised from the full memory. Replay after this
     // must not apply a bookmark whose later step landed while another bookmark keeps the op.
     this.retireSupersededMoveIdentities(steps);
@@ -1208,7 +1301,7 @@ export class SettingsStore {
       let dropped = false;
       for (const item of known) {
         const lineage = carryLineage(steps, index, item, this.movedAs);
-        const key = renameChainKey(lineage[0]?.op ?? step.op, item);
+        const key = this.moveChainKey(lineage[0]?.op ?? step.op, item, steps);
         if (recorded.includes(key) && this.chainPathSuperseded(key, order)) {
           dropped = true;
           continue;
@@ -1220,6 +1313,87 @@ export class SettingsStore {
       this.movedAs.set(step.op, kept);
       this.moveIdentityKeys.set(step.op, keys);
     }
+  }
+
+  /**
+   * The chain key for `item` on `root`, the earliest move of that bookmark.
+   * The title is the one `root` recorded. A later retitle stays on that key, so
+   * the later step still floors this bookmark and not a different one that only
+   * shares the creation time, or shares having none.
+   */
+  private moveChainKey(root: BookmarkOp, item: Record<string, unknown>, steps: readonly { op: BookmarkOp }[]): string {
+    return renameChainKey(root, item, this.chainTitle(root, item, steps));
+  }
+
+  /** Title `root` recorded for `item`. A later title of that same bookmark maps back to it. */
+  private chainTitle(root: BookmarkOp, item: Record<string, unknown>, steps: readonly { op: BookmarkOp }[]): string {
+    const current = shownTitle(item.title);
+    if (root.op !== "move") return current;
+    const known = this.movedAs.get(root);
+    if (!known?.length) return current;
+    const same = known.filter((made) => sameCreatedBookmark(made, item));
+    if (!same.length) return current;
+    if (same.some((made) => shownTitle(made.title) === current)) return current;
+    if (same.length === 1) return shownTitle(same[0]?.title);
+    const edges = this.chainTitleEdges(item, steps);
+    const linked = same.filter((made) => titleReachable(shownTitle(made.title), current, edges));
+    if (linked.length === 1) return shownTitle(linked[0]?.title);
+    return current;
+  }
+
+  /**
+   * Title edits that belong to `item`'s creation time.
+   * A pending edit names the title it read. A landed edit is a pair remembered
+   * on a move, and it counts only inside a component that holds one recorded title
+   * of this class, so two bookmarks that share the creation time do not bridge.
+   */
+  private chainTitleEdges(item: Record<string, unknown>, steps: readonly { op: BookmarkOp }[]): [string, string][] {
+    const edges: [string, string][] = [];
+    for (const step of steps) {
+      const op = step.op;
+      if (op.op !== "title") continue;
+      const named = itemFromSig(op.item.sig);
+      if (!named || !sameCreatedBookmark(named, item)) continue;
+      edges.push([shownTitle(named.title), shownTitle(op.title)]);
+    }
+    for (const [move, pairs] of this.titleLinks) {
+      if (move.op !== "move") continue;
+      const known = (this.movedAs.get(move) ?? []).filter((made) => sameCreatedBookmark(made, item));
+      if (!known.length || !pairs.length) continue;
+      const recorded = new Set(known.map((made) => shownTitle(made.title)));
+      const seen = new Set<number>();
+      for (let start = 0; start < pairs.length; start++) {
+        if (seen.has(start)) continue;
+        const component: number[] = [];
+        const titles = new Set<string>();
+        const queue = [start];
+        seen.add(start);
+        while (queue.length) {
+          const index = queue.pop();
+          if (index == null) continue;
+          component.push(index);
+          const pair = pairs[index];
+          if (!pair) continue;
+          titles.add(pair.source);
+          titles.add(pair.result);
+          for (let other = 0; other < pairs.length; other++) {
+            if (seen.has(other)) continue;
+            const next = pairs[other];
+            if (!next || (!titles.has(next.source) && !titles.has(next.result))) continue;
+            seen.add(other);
+            queue.push(other);
+          }
+        }
+        let hits = 0;
+        for (const title of titles) if (recorded.has(title)) hits += 1;
+        if (hits !== 1) continue;
+        for (const index of component) {
+          const pair = pairs[index];
+          if (pair) edges.push([pair.source, pair.result]);
+        }
+      }
+    }
+    return edges;
   }
 
   /**
@@ -1490,6 +1664,7 @@ function renameChainId(root: BookmarkOp): number {
  * The bookmark a chain carries, without the path: a chain changes the path.
  * Type, creation time and heading, as `sameCreatedBookmark` compares them.
  * A missing creation time does not match a present one. Two with none still differ by heading.
+ * The title is not in this key. `retainedMoveIdentities` pairs a retitle by it.
  */
 function carriedIdentityKey(item: Record<string, unknown>): string {
   const type = typeof item.type === "string" ? item.type : "";
@@ -1498,8 +1673,35 @@ function carriedIdentityKey(item: Record<string, unknown>): string {
   return JSON.stringify([type, ctime, sub]);
 }
 
-function renameChainKey(root: BookmarkOp, item: Record<string, unknown>): string {
-  return `rename-chain:${renameChainId(root)}:${carriedIdentityKey(item)}`;
+/**
+ * One chain for one bookmark. The title is the one the earliest move recorded,
+ * so a later step of Alpha does not floor Charlie when they share a creation
+ * time, or both have none. A retitle keeps the earliest title, so the later
+ * step still meets this key.
+ */
+function renameChainKey(root: BookmarkOp, item: Record<string, unknown>, title: string): string {
+  return `rename-chain:${renameChainId(root)}:${carriedIdentityKey(item)}:${title}`;
+}
+
+/** `from` and `to` are two titles of one edit, in either direction, including through a chain of edits. */
+function titleReachable(from: string, to: string, edges: readonly [string, string][]): boolean {
+  if (from === to) return true;
+  const seen = new Set<string>([from]);
+  let frontier = [from];
+  while (frontier.length) {
+    const next: string[] = [];
+    for (const title of frontier) {
+      for (const [source, result] of edges) {
+        const other = source === title ? result : result === title ? source : "";
+        if (!other || seen.has(other)) continue;
+        if (other === to) return true;
+        seen.add(other);
+        next.push(other);
+      }
+    }
+    frontier = next;
+  }
+  return false;
 }
 
 function resetBookmarkOpEpoch() {
@@ -1743,6 +1945,7 @@ function carriedMemberPathFloors(
   steps: readonly ReplayStep[],
   dropAt: number,
   orderOf: (op: BookmarkOp) => BookmarkOrder | null,
+  chainKey: (root: BookmarkOp, member: Record<string, unknown>) => string,
 ): { keys: string[]; order: BookmarkOrder }[] {
   const current = steps[dropAt];
   if (!current || current.op.op !== "drop") return [];
@@ -1754,7 +1957,8 @@ function carriedMemberPathFloors(
     const root = carried[0]?.op;
     if (!root) continue;
     // The bookmark, not only the earliest move. Two bookmarks that move carried do not share this floor.
-    const chain = renameChainKey(root, member);
+    // The title is the one the earliest move recorded, so a different title is not this chain.
+    const chain = chainKey(root, member);
     for (const step of carried) {
       const at = orderOf(step.op);
       if (!at || !step.from) continue;
@@ -1835,9 +2039,10 @@ function bookmarkEffectContained(
   remembered?: readonly Record<string, unknown>[],
   carried?: CarriedByMove,
   earlier: readonly BookmarkOp[] = [],
+  strangers?: CarriedByMove,
 ): boolean {
   if (stableJson(before) === stableJson(after)) return false;
-  if (op.op === "move") return movedEffectContained(op, before, after, snapshot, subsequent, remembered, carried);
+  if (op.op === "move") return movedEffectContained(op, before, after, snapshot, subsequent, remembered, carried, strangers);
   if (op.op === "title") return titledEffectContained(op, snapshot, subsequent, carried);
   if (op.op === "remove") return !plainBookmarkPresent(snapshot, op.path);
   if (op.op === "add" || op.op === "insert") return introducedEffectContained(op, snapshot, subsequent, carried);
@@ -1892,28 +2097,92 @@ function createdByMove(before: readonly unknown[], after: readonly unknown[], op
 }
 
 /**
+ * Files the move did not carry that share a carried bookmark's creation time,
+ * including one that was already at the destination. The title is kept, so a
+ * later snapshot can tell that file from the chain. A carried bookmark whose
+ * title matches is not one of these: that is the chain itself.
+ */
+function strangersIn(before: readonly unknown[], carried: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  walkBookmarkItems(before, (candidate) => {
+    if (candidate.type !== "file" && candidate.type !== "folder") return;
+    if (!carried.some((item) => sameCreatedBookmark(candidate, item))) return;
+    if (carried.some((item) => sameCreatedBookmark(candidate, item) && shownTitle(candidate.title) === shownTitle(item.title))) return;
+    if (found.some((old) => sameCreatedBookmark(old, candidate) && shownTitle(old.title) === shownTitle(candidate.title))) return;
+    found.push({ ...candidate });
+  });
+  return found;
+}
+
+/** Strangers already recorded, plus any this reconstruction still shows. */
+function retainedStrangers(
+  prior: readonly Record<string, unknown>[] | undefined,
+  seen: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  if (!prior?.length) return seen.map((item) => ({ ...item }));
+  const kept = prior.map((item) => ({ ...item }));
+  for (const candidate of seen) {
+    if (kept.some((old) => sameCreatedBookmark(old, candidate) && shownTitle(old.title) === shownTitle(candidate.title))) continue;
+    kept.push({ ...candidate });
+  }
+  return kept;
+}
+
+/**
  * Who a remembered move renames, after one reconstruction. Nothing remembered yet: whoever this
  * reconstruction placed at the new path, which is the list the move was first applied to.
  * Already remembered: those identities, as this reconstruction moved them when they were here.
  * A file this reconstruction also placed there, but the memory does not name, is not added.
  * An identity this list does not hold is kept, so the next replay does not rename every file
- * on the path.
+ * on the path. Two bookmarks that share a creation time, or that both have none, are not one
+ * identity: the title tells them apart. A reconstruction that shows only one keeps the other.
+ * A title this reconstruction shows replaces the remembered title when it is the only one of
+ * that creation time left to pair, or when every bookmark in the class was moved here.
  */
 function retainedMoveIdentities(
   prior: readonly Record<string, unknown>[] | undefined,
   created: readonly Record<string, unknown>[],
 ): Record<string, unknown>[] {
   if (!prior?.length) return created.map((item) => ({ ...item }));
-  const kept = created.filter((item) => prior.some((old) => sameMovedIdentity(item, old))).map((item) => ({ ...item }));
-  for (const item of prior) {
-    if (!kept.some((got) => sameMovedIdentity(got, item))) kept.push({ ...item });
+  const classes = new Map<string, { prior: Record<string, unknown>[]; created: Record<string, unknown>[] }>();
+  const bucket = (item: Record<string, unknown>) => {
+    const key = carriedIdentityKey(item);
+    let found = classes.get(key);
+    if (!found) classes.set(key, found = { prior: [], created: [] });
+    return found;
+  };
+  for (const item of prior) bucket(item).prior.push(item);
+  for (const item of created) {
+    const found = bucket(item);
+    if (found.prior.length) found.created.push(item);
+  }
+  const kept: Record<string, unknown>[] = [];
+  for (const group of classes.values()) {
+    if (!group.created.length) {
+      kept.push(...group.prior.map((item) => ({ ...item })));
+      continue;
+    }
+    const priorTitles = group.prior.map((item) => shownTitle(item.title));
+    const renamed: Record<string, unknown>[] = [];
+    for (const item of group.created) {
+      const title = shownTitle(item.title);
+      const at = priorTitles.indexOf(title);
+      if (at < 0) renamed.push(item);
+      else {
+        priorTitles.splice(at, 1);
+        kept.push({ ...item });
+      }
+    }
+    if (renamed.length && renamed.length === priorTitles.length) {
+      kept.push(...renamed.map((item) => ({ ...item })));
+      continue;
+    }
+    for (const title of priorTitles) {
+      const item = group.prior.find((old) => shownTitle(old.title) === title);
+      if (item) kept.push({ ...item });
+    }
   }
   return kept;
-}
-
-/** The same moved file or folder: type, creation time and heading. The path compared is `a's`. */
-function sameMovedIdentity(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  return sameMovedMember(a, b, typeof a.path === "string" ? a.path : "");
 }
 
 /**
@@ -2299,9 +2568,10 @@ function movedEffectContained(
   subsequent: readonly BookmarkOp[] = [],
   remembered?: readonly Record<string, unknown>[],
   carried?: CarriedByMove,
+  strangers?: CarriedByMove,
 ): boolean {
   const known = remembered ?? createdByMove(before, after, op);
-  return identitiesAccountedAtDestination(known, op, snapshot, subsequent, carried);
+  return identitiesAccountedAtDestination(known, op, snapshot, subsequent, carried, strangers);
 }
 
 /**
@@ -2322,9 +2592,10 @@ function identitiesAccountedAtDestination(
   snapshot: unknown[],
   subsequent: readonly BookmarkOp[],
   carried?: CarriedByMove,
+  strangers?: CarriedByMove,
 ): boolean {
   if (!identities.length) return false;
-  return identities.every((item) => accountedAtResolvedDestination(item, op, snapshot, subsequent, carried));
+  return identities.every((item) => accountedAtResolvedDestination(item, op, snapshot, subsequent, carried, strangers));
 }
 
 /** The title a bookmark shows. A missing title and a blank one are the same. */
@@ -2344,7 +2615,7 @@ function titleAfterChain(item: Record<string, unknown>, subsequent: readonly Boo
   const origin = path;
   for (const op of subsequent) {
     if (op.op === "move") {
-      if (path && op.from === path && moveCarriesItem(op, item, carried)) path = op.to;
+      if (path && op.from === path && carriesRecordedTitle(op, item, carried)) path = op.to;
       continue;
     }
     if (op.op !== "title") continue;
@@ -2359,12 +2630,218 @@ function titleAfterChain(item: Record<string, unknown>, subsequent: readonly Boo
 }
 
 /**
+ * Paths this move and the later moves that carry `item` name.
+ * A title edited on one of those paths is this bookmark's title, including when
+ * the path is not the one stored on the remembered item.
+ */
+function chainPathsAfter(
+  item: Record<string, unknown>,
+  move: Extract<BookmarkOp, { op: "move" }>,
+  steps: readonly { op: BookmarkOp }[],
+  index: number,
+  until: number,
+  carried: CarriedByMove | undefined,
+): Set<string> {
+  const paths = new Set<string>([move.from, move.to]);
+  if (typeof item.path === "string" && item.path) paths.add(item.path);
+  let cursor = move.to;
+  for (let later = index + 1; later < until; later++) {
+    const next = steps[later]?.op;
+    if (!next || next.op !== "move" || next.from !== cursor || !carriesRecordedTitle(next, item, carried)) continue;
+    paths.add(next.from);
+    paths.add(next.to);
+    cursor = next.to;
+  }
+  return paths;
+}
+
+/**
+ * A file the move already knew was not the one it carried.
+ * The title is the one that file had. A destination resident is included,
+ * and so is a file that was on another path. A retitle of the chain's own
+ * bookmark does not match: that title was not one of these.
+ */
+function isRecordedStranger(candidate: Record<string, unknown>, strangers: readonly Record<string, unknown>[] | undefined): boolean {
+  if (!strangers?.length) return false;
+  const title = shownTitle(candidate.title);
+  return strangers.some((known) => sameCreatedBookmark(known, candidate) && shownTitle(known.title) === title);
+}
+
+/** Bookmarks of this creation time the move did not already know, the chain's own file included. */
+function unknownSiblingCount(
+  list: readonly unknown[],
+  item: Record<string, unknown>,
+  strangers: readonly Record<string, unknown>[] | undefined,
+): number {
+  let count = 0;
+  walkBookmarkItems(list, (candidate) => {
+    if (!sameCreatedBookmark(candidate, item)) return;
+    if (isRecordedStranger(candidate, strangers)) return;
+    count += 1;
+  });
+  return count;
+}
+
+/**
+ * Strangers recorded for this move and for later moves the follow already resolved.
+ * A file known there is not evidence that this chain arrived.
+ */
+function strangersAlong(
+  op: BookmarkOp,
+  subsequent: readonly BookmarkOp[],
+  strangers: CarriedByMove | undefined,
+): readonly Record<string, unknown>[] {
+  if (!strangers) return [];
+  const out: Record<string, unknown>[] = [];
+  const take = (move: BookmarkOp) => {
+    const known = strangers.get(move);
+    if (known?.length) out.push(...known);
+  };
+  take(op);
+  for (const later of subsequent) if (later.op === "move") take(later);
+  return out;
+}
+
+/**
+ * Bookmarks that must not count as `item` arriving or as its retitle.
+ * Strangers the move already recorded are included. So is every other bookmark
+ * this move carried, and one a later move carried, when its title is not this
+ * chain's title. The title is the one that chain recorded, followed through
+ * later titles the snapshot contains. This chain's own bookmark is left out,
+ * including after one of those titles, so a retitle of this chain still counts
+ * when it is the only file the move did not already know.
+ */
+function notThisBookmark(
+  item: Record<string, unknown>,
+  op: BookmarkOp,
+  subsequent: readonly BookmarkOp[],
+  carried?: CarriedByMove,
+  strangers?: CarriedByMove,
+): readonly Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [...strangersAlong(op, subsequent, strangers)];
+  const own = shownTitle(item.title);
+  const expected = titleAfterChain(item, subsequent, carried);
+  const moves: BookmarkOp[] = [op];
+  for (const later of subsequent) if (later.op === "move" && !moves.includes(later)) moves.push(later);
+  for (const move of moves) {
+    const known = carried?.get(move);
+    if (!known?.length) continue;
+    for (const other of known) {
+      if (!sameCreatedBookmark(other, item)) continue;
+      if (shownTitle(other.title) === own || shownTitle(other.title) === expected) continue;
+      const title = titleAfterChain(other, subsequent, carried);
+      if (title === own || title === expected) continue;
+      if (out.some((old) => sameCreatedBookmark(old, other) && shownTitle(old.title) === title)) continue;
+      out.push({ ...other, title });
+    }
+  }
+  return out;
+}
+
+/**
+ * This bookmark is one the remembered move carried, so replay renames it.
+ * The title the move recorded is enough. So is the title a pending edit renames
+ * that one to, or renames back: the snapshot may still show the name from before
+ * the edit, or the move may have remembered the name from after it. So is the
+ * only file of this creation time the move did not already know, which is the
+ * snapshot retitling that file. A title the move knew on a different bookmark
+ * stays, including when that bookmark now shares the path and the creation time,
+ * or both have none.
+ */
+function replayClaimsBookmark(
+  candidate: Record<string, unknown>,
+  made: readonly Record<string, unknown>[],
+  path: string,
+  list: readonly unknown[],
+  strangers: readonly Record<string, unknown>[] | undefined,
+  titles: readonly Extract<BookmarkOp, { op: "title" }>[] | undefined,
+  links: readonly { source: string; result: string }[] | undefined,
+): boolean {
+  if ((candidate.type !== "file" && candidate.type !== "folder") || candidate.path !== path) return false;
+  if (!made.some((item) => sameMovedMember(candidate, item, path))) return false;
+  if (made.some((item) => shownTitle(item.title) === shownTitle(candidate.title))) return true;
+  if (isRecordedStranger(candidate, strangers)) return false;
+  if (titlesLinkBookmark(candidate, made, titles, links)) return true;
+  if (uniqueRetitle(candidate, made, path, list, strangers)) return true;
+  return unknownSiblingCount(list, candidate, strangers) <= 1;
+}
+
+/**
+ * The one file on this path whose title the move did not record, when the move
+ * also has one recorded title that is not on the path. An external retitle, or
+ * one Grove made under another name, leaves exactly that pair. Two of either
+ * are left alone: the titles do not say which is which. A file the move already
+ * knew is not this pair.
+ */
+function uniqueRetitle(
+  candidate: Record<string, unknown>,
+  made: readonly Record<string, unknown>[],
+  path: string,
+  list: readonly unknown[],
+  strangers: readonly Record<string, unknown>[] | undefined,
+): boolean {
+  const atPath = itemsWithPath(list, path).filter((item) => made.some((recorded) => sameMovedMember(item, recorded, path)));
+  const unmatchedFiles = atPath.filter((item) => !isRecordedStranger(item, strangers) && !made.some((recorded) => shownTitle(recorded.title) === shownTitle(item.title)));
+  const unmatchedMemory = made.filter((recorded) => !atPath.some((item) => shownTitle(item.title) === shownTitle(recorded.title)));
+  if (unmatchedFiles.length !== 1 || unmatchedMemory.length !== 1) return false;
+  return shownTitle(unmatchedFiles[0]?.title) === shownTitle(candidate.title);
+}
+
+/**
+ * `candidate` is a bookmark this move recorded, under the other title of an edit.
+ * The edit names one title and writes the other. A landed edit is remembered on the
+ * move after the op leaves the replay list. A pending one is still in that list.
+ * Either direction matches, so a stale file keeps the old name and a file that
+ * already shows the new name both belong to the chain. A different bookmark that
+ * only shares the creation time, or shares having none, is not linked.
+ */
+function titlesLinkBookmark(
+  candidate: Record<string, unknown>,
+  made: readonly Record<string, unknown>[],
+  titles: readonly Extract<BookmarkOp, { op: "title" }>[] | undefined,
+  links: readonly { source: string; result: string }[] | undefined,
+): boolean {
+  const shown = shownTitle(candidate.title);
+  const edges: [string, string][] = [];
+  for (const link of links ?? []) edges.push([link.source, link.result]);
+  for (const op of titles ?? []) {
+    const named = itemFromSig(op.item.sig);
+    if (!named || !sameCreatedBookmark(named, candidate)) continue;
+    edges.push([shownTitle(named.title), shownTitle(op.title)]);
+  }
+  if (!edges.length) return false;
+  for (const recorded of made) {
+    if (!sameCreatedBookmark(recorded, candidate)) continue;
+    const had = shownTitle(recorded.title);
+    if (had === shown) continue;
+    const seen = new Set<string>([had]);
+    let frontier = [had];
+    while (frontier.length) {
+      const next: string[] = [];
+      for (const title of frontier) {
+        for (const [source, result] of edges) {
+          const other = source === title ? result : result === title ? source : "";
+          if (!other || seen.has(other)) continue;
+          if (other === shown) return true;
+          seen.add(other);
+          next.push(other);
+        }
+      }
+      frontier = next;
+    }
+  }
+  return false;
+}
+
+/**
  * `path` holds the bookmark this chain carried.
- * The title the chain recorded is enough. So is the only bookmark with this
- * creation time, including one the snapshot retitled: a title edit does not
- * keep the move open. A second bookmark that shares the creation time, or
- * shares having none, and does not carry that title, is not this arrival.
- * It was already at the destination, or it is a different file on the path.
+ * The title the chain recorded is enough. So is the only bookmark of this
+ * creation time the move did not already know, including one the snapshot
+ * retitled: a title edit does not keep the move open. A bookmark the move
+ * already knew, destination resident or not, is not that sole file. Neither
+ * is another bookmark this move carried, or a later move carried, under a
+ * different title. Omitting the chain's bookmark does not make that title
+ * into the arrival.
  */
 function chainArrivedAt(
   snapshot: readonly unknown[],
@@ -2372,21 +2849,14 @@ function chainArrivedAt(
   item: Record<string, unknown>,
   subsequent: readonly BookmarkOp[],
   carried?: CarriedByMove,
+  strangers?: readonly Record<string, unknown>[],
 ): boolean {
   const expected = titleAfterChain(item, subsequent, carried);
   const atDest = itemsWithPath(snapshot, path).filter((candidate) => sameMovedMember(candidate, item, path));
   if (!atDest.length) return false;
   if (atDest.some((candidate) => shownTitle(candidate.title) === expected)) return true;
-  let siblings = 0;
-  walkBookmarkItems(snapshot, (candidate) => {
-    if (candidate.type !== item.type) return;
-    if ((candidate.subpath ?? "") !== (item.subpath ?? "")) return;
-    const sameTime = candidate.ctime == null || item.ctime == null
-      ? candidate.ctime == null && item.ctime == null
-      : candidate.ctime === item.ctime;
-    if (sameTime) siblings += 1;
-  });
-  return siblings <= 1;
+  if (atDest.every((candidate) => isRecordedStranger(candidate, strangers))) return false;
+  return unknownSiblingCount(snapshot, item, strangers) <= 1;
 }
 
 /**
@@ -2404,12 +2874,13 @@ function waitingOnOriginalPath(
   snapshot: readonly unknown[],
   subsequent: readonly BookmarkOp[],
   carried?: CarriedByMove,
+  strangers?: CarriedByMove,
 ): boolean {
   if (!sameIdentityAt(snapshot, op.from, item)) return false;
   const followed = followTreePath(item, subsequent, carried);
   const path = typeof followed.path === "string" ? followed.path : "";
   if (path === op.from) return false;
-  if (path && chainArrivedAt(snapshot, path, item, subsequent, carried)) return false;
+  if (path && chainArrivedAt(snapshot, path, item, subsequent, carried, notThisBookmark(item, op, subsequent, carried, strangers))) return false;
   return true;
 }
 
@@ -2424,11 +2895,12 @@ function accountedAtResolvedDestination(
   snapshot: readonly unknown[],
   subsequent: readonly BookmarkOp[],
   carried?: CarriedByMove,
+  strangers?: CarriedByMove,
 ): boolean {
-  if (waitingOnOriginalPath(item, op, snapshot, subsequent, carried)) return false;
+  if (waitingOnOriginalPath(item, op, snapshot, subsequent, carried, strangers)) return false;
   const followed = followTreePath(item, subsequent, carried);
   const path = typeof followed.path === "string" ? followed.path : "";
-  return !!path && chainArrivedAt(snapshot, path, item, subsequent, carried);
+  return !!path && chainArrivedAt(snapshot, path, item, subsequent, carried, notThisBookmark(item, op, subsequent, carried, strangers));
 }
 
 /**
@@ -2457,6 +2929,7 @@ function movesConsumedByCoveredRemoval(
   snapshot: unknown[],
   remembered?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
   priorRemovals?: readonly CoveredRemoval[],
+  strangers?: CarriedByMove,
 ): Set<BookmarkOp> {
   const consumed = new Set<BookmarkOp>();
   for (let index = steps.length - 1; index >= 0; index--) {
@@ -2468,12 +2941,12 @@ function movesConsumedByCoveredRemoval(
     const subsequent = laterContainedOps(steps, index, landed, consumed);
     // Still on the path this move left, after this bookmark's own later moves. A round
     // trip that returns there has arrived, and does not keep the rename for the others.
-    if (known.some((item) => waitingOnOriginalPath(item, op, snapshot, subsequent, remembered))) continue;
+    if (known.some((item) => waitingOnOriginalPath(item, op, snapshot, subsequent, remembered, strangers))) continue;
     const taken = known.every((item) => {
       // At the destination, followed through later renames this pass already resolved
       // that carried this bookmark. One of those that is still open would move this
       // survivor again, so this rename stays.
-      if (identitiesAccountedAtDestination([item], op, snapshot, subsequent, remembered)) {
+      if (identitiesAccountedAtDestination([item], op, snapshot, subsequent, remembered, strangers)) {
         return !unresolvedCarry(steps, index, item, landed, consumed, priorRemovals, remembered);
       }
       // Back on a path this bookmark's own chain recorded. Another file is not this one.
@@ -2535,12 +3008,18 @@ function sameCreatedBookmark(a: Record<string, unknown>, b: Record<string, unkno
   return a.ctime === b.ctime;
 }
 
-/** True when `drop` removed `tracked`, the dropped entry itself or a descendant, nested groups included. */
+/**
+ * True when `drop` removed `tracked`, the dropped entry itself or a descendant, nested groups included.
+ * The title is the one the chain had at the drop. A different bookmark that shares the path and the
+ * creation time, or shares having none, is not this removal.
+ */
 function removalTakes(before: readonly unknown[], op: Extract<BookmarkOp, { op: "drop" }>, tracked: Record<string, unknown>): boolean {
   const ident = itemFromSig(op.item.sig);
   const path = typeof tracked.path === "string" ? tracked.path : "";
-  if (ident && sameMovedMember(ident, tracked, path)) return true;
-  return descendantMembers(before, op).some((member) => sameMovedMember(member, tracked, path));
+  const title = shownTitle(tracked.title);
+  const matches = (candidate: Record<string, unknown>) => sameMovedMember(candidate, tracked, path) && shownTitle(candidate.title) === title;
+  if (ident && matches(ident)) return true;
+  return descendantMembers(before, op).some(matches);
 }
 
 /** Where `origin` left `item` by the time of the drop, following only later moves in `lineage`. */
@@ -2557,10 +3036,33 @@ function pathAtDrop(lineage: readonly CoveredStep[], origin: Extract<BookmarkOp,
 }
 
 function coveredCopy(item: Record<string, unknown>): Record<string, unknown> {
-  const copy: Record<string, unknown> = { type: item.type, path: item.path };
+  const copy: Record<string, unknown> = { type: item.type, path: item.path, title: shownTitle(item.title) };
   if (item.ctime != null) copy.ctime = item.ctime;
   if (typeof item.subpath === "string" && item.subpath) copy.subpath = item.subpath;
   return copy;
+}
+
+/** The title the chain had when the drop took it, after title edits between the move and the drop. */
+function titleAtRemoval(
+  item: Record<string, unknown>,
+  move: Extract<BookmarkOp, { op: "move" }>,
+  steps: readonly ReplayStep[],
+  index: number,
+  dropAt: number,
+  identities: CarriedByMove,
+): string {
+  const paths = chainPathsAfter(item, move, steps, index, dropAt, identities);
+  let title = shownTitle(item.title);
+  for (let later = index + 1; later < dropAt; later++) {
+    const next = steps[later]?.op;
+    if (!next || next.op !== "title") continue;
+    const named = itemFromSig(next.item.sig);
+    if (!named || shownTitle(named.title) !== title || !sameCreatedBookmark(named, item)) continue;
+    const namedPath = typeof named.path === "string" ? named.path : "";
+    if (namedPath && !paths.has(namedPath)) continue;
+    title = shownTitle(next.title);
+  }
+  return title;
 }
 
 /**
@@ -2585,10 +3087,11 @@ function identitiesCoveredByDrop(
     for (const item of known) {
       if ((item.type !== "file" && item.type !== "folder") || typeof item.path !== "string") continue;
       const lineage = carryLineage(steps, index, item, identities);
-      const tracked = { ...item, path: pathAtDrop(lineage, step.op, steps, dropAt) };
+      const tracked = { ...item, path: pathAtDrop(lineage, step.op, steps, dropAt), title: titleAtRemoval(item, step.op, steps, index, dropAt, identities) };
       if (!removalTakes(current.before, drop, tracked)) continue;
       const copy = coveredCopy(item);
       const sameChain = (got: CoveredIdentity) => sameCreatedBookmark(got.item, copy)
+        && shownTitle(got.item.title) === shownTitle(copy.title)
         && got.lineage.length === lineage.length
         && got.lineage.every((entry, at) => entry.op === lineage[at]?.op);
       if (found.some(sameChain)) continue;
@@ -2630,6 +3133,7 @@ function removalEvidenceTakes(prior: readonly CoveredRemoval[] | undefined, snap
     if (removalTargetReturned(drop, snapshot)) return false;
     return drop.taken.some((member) => member.lineage.some((step) => step.op === move)
       && sameCreatedBookmark(member.item, item)
+      && shownTitle(member.item.title) === shownTitle(item.title)
       && !bookmarkOnPaths(snapshot, item, chainPaths(drop, member)));
   });
 }
@@ -2747,9 +3251,46 @@ function dropArrivesByEarlierEdit(ident: Record<string, unknown>, snapshot: read
   return false;
 }
 
+/**
+ * The bookmark the drop names is still in the snapshot.
+ * The title has to match, or an earlier title edit has to explain the name the snapshot shows.
+ * A different bookmark that shares the path and the creation time, or shares having none, is not
+ * this one: its title was not the one the drop recorded, and no edit renamed it to that.
+ */
+function dropTargetPresent(op: Extract<BookmarkOp, { op: "drop" }>, snapshot: readonly unknown[], earlier: readonly BookmarkOp[]): boolean {
+  const ident = itemFromSig(op.item.sig);
+  if (!ident) return signaturePresent(snapshot, op.item.sig);
+  const wantedPath = typeof ident.path === "string" ? ident.path : "";
+  const wantedTitle = shownTitle(ident.title);
+  let found = false;
+  walkBookmarkItems(snapshot, (item) => {
+    if (found) return;
+    const path = typeof item.path === "string" ? item.path : "";
+    if (path !== wantedPath || !sameMovedMember(item, ident, path)) return;
+    let title = shownTitle(item.title);
+    if (title === wantedTitle) {
+      found = true;
+      return;
+    }
+    // A title edit Grove already made explains the name. A move does not: a bookmark
+    // the rename has not put here yet is `dropArrivesByEarlierEdit`, not presence.
+    for (let index = earlier.length - 1; index >= 0 && !found; index--) {
+      const step = earlier[index];
+      if (!step || step.op !== "title" || shownTitle(step.title) !== title) continue;
+      const named = itemFromSig(step.item.sig);
+      if (!named || !sameMovedMember(named, ident, path)) continue;
+      const namedPath = typeof named.path === "string" ? named.path : "";
+      if (namedPath && namedPath !== path) continue;
+      title = shownTitle(named.title);
+      if (title === wantedTitle) found = true;
+    }
+  });
+  return found;
+}
+
 /** A drop landed when the bookmark it names is gone, and no earlier edit in this replay still brings it there. */
 function dropEffectContained(op: Extract<BookmarkOp, { op: "drop" }>, snapshot: unknown[], earlier: readonly BookmarkOp[], carried?: CarriedByMove): boolean {
-  if (bookmarkIdentityPresent(snapshot, op.item.sig)) return false;
+  if (dropTargetPresent(op, snapshot, earlier)) return false;
   const ident = itemFromSig(op.item.sig);
   if (!ident) return !signaturePresent(snapshot, op.item.sig);
   if (dropArrivesByEarlierEdit(ident, snapshot, earlier, carried)) return false;
@@ -2835,6 +3376,7 @@ function effectsContained(
   steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
   snapshot: unknown[],
   moveIdentities?: ReadonlyMap<BookmarkOp, readonly Record<string, unknown>[]>,
+  strangers?: CarriedByMove,
 ): Set<BookmarkOp> {
   const changed = steps.filter((step) => stableJson(step.before) !== stableJson(step.after));
   const contained = new Set<BookmarkOp>();
@@ -2846,7 +3388,7 @@ function effectsContained(
     const earlier = at < 0 ? [] : steps.slice(0, at).map((candidate) => candidate.op);
     const landed = step.op.op === "place"
       ? placedEffectContained(step.op, snapshot, later, moveIdentities)
-      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later, remembered, moveIdentities, earlier);
+      : bookmarkEffectContained(step.op, step.before, step.after, snapshot, later, remembered, moveIdentities, earlier, strangers);
     if (!landed) continue;
     contained.add(step.op);
     later.unshift(step.op);
@@ -2861,7 +3403,7 @@ function effectsContained(
     const known = moveIdentities?.get(step.op);
     if (!known?.length) continue;
     const subsequent = laterContainedOps(steps, i, contained);
-    if (movedEffectContained(step.op, step.before, step.after, snapshot, subsequent, known, moveIdentities)) contained.add(step.op);
+    if (movedEffectContained(step.op, step.before, step.after, snapshot, subsequent, known, moveIdentities, strangers)) contained.add(step.op);
   }
   return contained;
 }
@@ -2927,7 +3469,9 @@ function absorbIntroduced(items: Introduced[], op: BookmarkOp, carried?: Carried
  * A later move takes `item` when its memory names that bookmark.
  * Nothing recorded renames every file on the path. A memory that names other
  * bookmarks does not take this one, even when the path matches. The path is not
- * part of the comparison: a chain changes it.
+ * part of the comparison: a chain changes it. The title is not part of it either:
+ * a title edit between the two moves renames the bookmark the move recorded, and
+ * the callers that already know the title use `carriesRecordedTitle`.
  */
 function moveCarriesItem(
   move: Extract<BookmarkOp, { op: "move" }>,
@@ -2938,6 +3482,23 @@ function moveCarriesItem(
   const known = carried.get(move);
   if (!known?.length) return true;
   return known.some((made) => sameCreatedBookmark(made, item));
+}
+
+/**
+ * `move` recorded this bookmark's title, not only its creation time.
+ * A later move of a different title that shares the creation time, or shares
+ * having none, does not carry this one. No recorded title keeps `moveCarriesItem`.
+ */
+function carriesRecordedTitle(
+  move: Extract<BookmarkOp, { op: "move" }>,
+  item: Record<string, unknown>,
+  carried: CarriedByMove | undefined,
+): boolean {
+  if (!moveCarriesItem(move, item, carried)) return false;
+  const known = carried?.get(move);
+  if (!known?.length || !Object.prototype.hasOwnProperty.call(item, "title")) return true;
+  const title = shownTitle(item.title);
+  return known.some((made) => sameCreatedBookmark(made, item) && shownTitle(made.title) === title);
 }
 
 /** `path` followed through later moves that carried `item`. */
@@ -2972,7 +3533,10 @@ function renameCarriedTree(item: Record<string, unknown>, move: Extract<Bookmark
 /** Where `item` sits after later moves that carried it, nested files included. */
 function followTreePath(item: Record<string, unknown>, subsequent: readonly BookmarkOp[], carried?: CarriedByMove): Record<string, unknown> {
   let current = item;
-  for (const op of subsequent) if (op.op === "move") current = renameCarriedTree(current, op, carried);
+  for (const op of subsequent) {
+    if (op.op !== "move" || !carriesRecordedTitle(op, current, carried)) continue;
+    current = renameCarriedTree(current, op, carried);
+  }
   return current;
 }
 
