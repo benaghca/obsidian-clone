@@ -421,3 +421,30 @@ Already passed, and they still have to:
 - A covered drop still rejects an older removal and an unrecorded move of that path, and a covered drop of the only file still rejects an older add of that path.
 
 `heard()` was left as r21 fixed it.
+
+## Reconciliation r26
+
+A covered rename of B from Y to X raised `path` on X. An older drop of A, the file already at X, read that effect. `path` beats `absence`, so the drop was rejected and A stayed. The rename now floors each bookmark it carried on that bookmark's placement key, at the path it left and the path it landed on. A drop reads `path` there, so a drop of B still loses, including once B is put back on the path the drop named. A drop does not read `path` on the shared path, query, or url. A removal that clears every plain bookmark on the path still rejects the drop: that floor is `absence`, and the drop still reads it.
+
+A title that is still open is retargeted by building a new op. The new op was stamped with its place in the batch after earlier ops had been removed, so a later clear lost to an older title. Every derived op copies the stamp from the op it was built from. A pass that filters, and a later pass that derives again, both keep the index the batch delivered.
+
+Effect pairs in `effectSupersedes`. The pair is not the identity. The key that carries the effect is. The same effect wins. The r25 list stands, with this pair added:
+
+- `path` beats a drop of a bookmark the move carried, and does not beat a drop that only shares the path the move landed on. The carried bookmark's key is its placement key, at the path it left and the path it landed on. The shared path still carries `path` for a removal of every plain bookmark there, and the drop still reads that `absence`. A move with nothing recorded still raises `path` on the path, which is path-wide for a removal, and a drop does not treat that as its own bookmark. New (r26).
+
+Where one op rejects another. The r25 rows stand, except:
+
+- A title. `title-id` of the signature the caller passes. During adoption that is the signature after the covered move has aimed it. The index is the stamp on the op that was delivered, copied onto each derived op, so a pass that already removed earlier ops does not renumber it. A later clear of that bookmark still wins. Fixed (r26). The path key is not read for another title.
+- A drop. `title-id`, then the placement key, then `bookmarkOpKeys` with `title`, `placement`, `drop`, and `path` skipped. The placement key carries absence for this bookmark, and `path` for a rename that carried it. A drop of a different bookmark shares the path, query, or url only as effect `drop` or `path`, which this check skips. Absence left on that shared key is a removal of every plain bookmark there, and it still rejects the drop. Fixed (r26).
+
+Floors a contained op raises. The r25 rows stand, except:
+
+- A move. `rename-chain`, the path the bookmarks landed on, and the placement key of each bookmark carried, at the path it left and the path it landed on. The path key is what an older removal of that path loses to. The placement key is what an older drop of that bookmark loses to. An intermediate path is not floored on the path key. Fixed (r26).
+
+Regressions that failed on the store r25 left. Each one adopts twice, so an earlier pass has already filtered the batch:
+
+- A covered rename of B onto X does not reject an older drop of A, the file that was already there. A stayed.
+- That rename still rejects an older drop of B. Putting B back on Y used to let the drop remove it.
+- A title changed from "First" to "Second" before X moves to Z keeps the index it was delivered with after an earlier adoption removed two unrelated adds. The second adoption has Z titled "First". "Second" was numbered by what remained, and "First" stayed.
+
+`heard()` was left as r21 fixed it.
