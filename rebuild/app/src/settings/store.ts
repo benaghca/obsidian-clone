@@ -149,8 +149,10 @@ export class SettingsStore {
    * path, including a path a chain passed through, stays where the snapshot put it.
    * A later adoption replays by this memory before refreshing it, and does not add a file
    * that memory does not already name. An identity the list no longer holds is kept, so the
-   * next replay does not rename every file on the path. The rename is retired only when
-   * every identity kept here is accounted for: at the new path, or taken by a removal the
+   * next replay does not rename every file on the path. A bookmark whose own later step
+   * has already landed is dropped from this memory even while another bookmark keeps the
+   * rename, so the next replay does not move it. The rename is retired only when every
+   * identity still kept here is accounted for: at the new path, or taken by a removal the
    * snapshot contains. One that is back on the old path keeps the rename. A removal that
    * left the replay while this rename is still open stays in `coveredRemovals`.
    */
@@ -205,8 +207,10 @@ export class SettingsStore {
    * Chain key for each bookmark a remembered move carried. The key is the earliest move of that
    * bookmark's chain and the bookmark itself. Two bookmarks one path-wide move carried do not
    * share a key, so a later step that carried only one of them does not retire the other.
-   * Two moves share a key only when they carried that same bookmark. A later chain that reused a
-   * path does not. Rebuilt whenever covered floors are recorded.
+   * That bookmark's key is removed while the op stays, so a member-path floor on it does
+   * not reject the bookmarks still on the op. Two moves share a key only when they carried
+   * that same bookmark. A later chain that reused a path does not. Rebuilt whenever covered
+   * floors are recorded, then trimmed to the bookmarks the op still replays.
    */
   private moveIdentityKeys = new Map<BookmarkOp, readonly string[]>();
   /** Where each contained move's bookmarks ended, followed through later contained steps of that chain. */
@@ -476,7 +480,10 @@ export class SettingsStore {
     this.bookmarkList = list;
   }
 
-  /** One batch applied to `list`. Remembered moves rename by identity; every other op is applied as written. */
+  /**
+   * One batch applied to `list`. Remembered moves rename the identities still on that op.
+   * A bookmark a later step superseded is not among them. Every other op is applied as written.
+   */
   private replayBookmarkOps(list: unknown[], ops: readonly BookmarkOp[]): unknown[] {
     let current = list;
     for (const op of ops) {
@@ -755,8 +762,10 @@ export class SettingsStore {
    * none, is not that return. A rename is superseded by the chain that carried its bookmarks,
    * not by a path it used. A later rename that shares a path, one that ends there, or an add
    * or removal of another file on that path, does not retire an earlier chain that is still
-   * open. The path floor that rejects an older removal stays on the path that rename landed
-   * on. A drop floors a descendant's path on the chain that carried that bookmark, and on
+   * open. A bookmark that chain carried whose later step has landed is dropped from the
+   * rename, and the others stay on it. The path floor that rejects an older removal stays
+   * on the path that rename landed on. A drop floors a descendant's path on the chain that
+   * carried that bookmark, and on
    * the path alone. The chain stops at a gap, so an insert of another bookmark on a path
    * the chain left is not that chain. A remembered move of another bookmark that only shares
    * the path is not rejected. A move with no chain still is, and so is an older edit of the
@@ -919,21 +928,23 @@ export class SettingsStore {
     if (op.op === "title") this.raiseEffectFloor(titleIdentityKeys(op.item.sig), ["title"], order);
   }
 
+  /** True when a later step has already raised `path` on this bookmark's chain. */
+  private chainPathSuperseded(key: string, order: BookmarkOrder): boolean {
+    const floor = this.bookmarkFloor.get(key)?.get("path");
+    return !!floor && bookmarkOrderBefore(order, floor);
+  }
+
   /**
-   * True when a later step of a chain this move carried has already landed.
-   * Every such chain has to have moved on. One bookmark still on this move keeps it,
-   * including when another bookmark it also carried has a later step.
+   * True when a later step of every chain this move still carries has already landed.
+   * One bookmark with no later step keeps the op. A bookmark that has one is removed
+   * from the op by `retireSupersededMoveIdentities`, so this check does not have to
+   * drop the op to stop that bookmark being replayed.
    * Nothing recorded yet: an older path-wide move loses to a later effect on either path.
    */
   private moveSuperseded(change: SharedChange, op: Extract<BookmarkOp, { op: "move" }>, index: number): boolean {
     const order = this.bookmarkOrder(change, op, index);
     const keys = this.moveIdentityKeys.get(op);
-    if (keys?.length) {
-      return keys.every((key) => {
-        const floor = this.bookmarkFloor.get(key)?.get("path");
-        return !!floor && bookmarkOrderBefore(order, floor);
-      });
-    }
+    if (keys?.length) return keys.every((key) => this.chainPathSuperseded(key, order));
     return [op.from, op.to].some((path) => {
       const floors = this.bookmarkFloor.get(pathKey(path));
       if (!floors) return false;
@@ -962,7 +973,8 @@ export class SettingsStore {
    * Record which chain each move carried, and where a contained move's bookmarks ended.
    * The chain is the earliest move `carryLineage` still includes, so a gap on the path
    * starts a new chain. The key names that bookmark too: one move can carry several, and a
-   * later step retires only the ones it carried. A later adoption uses that key instead of the path.
+   * later step floors only the ones it carried. `retireSupersededMoveIdentities` then drops
+   * those bookmarks from the op. A later adoption uses that key instead of the path.
    */
   private rememberMoveLineage(
     steps: readonly { op: BookmarkOp; before: unknown[]; after: unknown[] }[],
@@ -1023,6 +1035,9 @@ export class SettingsStore {
    * reused a path is not added to it. An identity this list does not hold is not dropped from it.
    * Containment of a rename uses that whole memory. A reconstruction that moved only some of
    * the bookmarks does not retire it while another remembered bookmark is still unaccounted for.
+   * After that judgment, a bookmark a later step has superseded is removed from the memory.
+   * The op stays while another bookmark is unresolved, and the next replay does not move
+   * the one that was removed.
    * A chain is judged from its last rename back, so an earlier rename follows one a covered
    * drop already consumed. A survivor that later rename has not contained keeps the earlier one.
    * A covered drop this snapshot contains is returned as well, each bookmark tied to the
@@ -1143,7 +1158,48 @@ export class SettingsStore {
       const aimed = retargetTitleAfterMoves(step.op, later, snapshot);
       if (aimed !== step.op) retargeted.set(step.op, aimed);
     }
+    // Floors for this pass are already raised from the full memory. Replay after this
+    // must not apply a bookmark whose later step landed while another bookmark keeps the op.
+    this.retireSupersededMoveIdentities(steps);
     return { contained, consumed, coveredDrops, retargeted };
+  }
+
+  /**
+   * A rename kept for the bookmarks that have no later step must not keep replaying the
+   * ones that do. Drop those from `movedAs`, and drop their chain keys, so the next replay
+   * and a member-path floor see only the bookmarks still on the op. The chain key is the
+   * one `rememberMoveLineage` just recorded: the earliest move of that bookmark. When every
+   * bookmark is superseded the op itself is dropped, and this memory is left in place so
+   * that check still sees every key. Empty memory would make the next replay rename every
+   * file on the path.
+   */
+  private retireSupersededMoveIdentities(
+    steps: readonly { change: SharedChange; op: BookmarkOp; index: number; before: unknown[]; after: unknown[] }[],
+  ) {
+    for (let index = 0; index < steps.length; index++) {
+      const step = steps[index];
+      if (step.op.op !== "move") continue;
+      const known = this.movedAs.get(step.op);
+      const recorded = this.moveIdentityKeys.get(step.op);
+      if (!known?.length || !recorded?.length) continue;
+      const order = this.bookmarkOrder(step.change, step.op, step.index);
+      const kept: Record<string, unknown>[] = [];
+      const keys: string[] = [];
+      let dropped = false;
+      for (const item of known) {
+        const lineage = carryLineage(steps, index, item);
+        const key = renameChainKey(lineage[0]?.op ?? step.op, item);
+        if (recorded.includes(key) && this.chainPathSuperseded(key, order)) {
+          dropped = true;
+          continue;
+        }
+        kept.push(item);
+        if (recorded.includes(key) && !keys.includes(key)) keys.push(key);
+      }
+      if (!dropped || !kept.length || !keys.length) continue;
+      this.movedAs.set(step.op, kept);
+      this.moveIdentityKeys.set(step.op, keys);
+    }
   }
 
   /**
@@ -1183,8 +1239,10 @@ export class SettingsStore {
    * in the snapshot already took is dropped too, when the bookmark it renamed is gone: the file now at
    * the old path is a different one, and replaying the rename would change it. The same bookmark still
    * at that path keeps the rename, and so does one of several the rename remembers when this
-   * reconstruction moved only the others. The rename is dropped once every remembered bookmark
-   * is at the new path or was taken by a removal the snapshot contains. An earlier rename in
+   * reconstruction moved only the others. A bookmark a later step has superseded is no longer
+   * one of those, so a replay does not move it while the others stay. The rename is dropped
+   * once every remembered bookmark is at the new path or was taken by a removal the snapshot
+   * contains. An earlier rename in
    * a chain is dropped the same way once a later consumed rename carried every survivor to
    * its destination, or the drop took them. One that later rename has not contained stays.
    * A covered drop removed here while such a rename stays is remembered by the bookmarks it

@@ -6010,6 +6010,9 @@ test("a retargeted title keeps its batch index after an earlier adoption filters
 // and the others back on the original path. Each of the others must take the first
 // rename. The second rename used to retire the first: every bookmark shared one
 // chain key, the earliest move, so one later step counted as every chain.
+// Then adopt the first back on the original path and the others where the first
+// rename left them. The first stays: its later rename already landed. The retained
+// first rename used to remember it too, and moved it onto the others' path.
 async function laterRenameKeepsTheOthers(atX: Record<string, unknown>[]) {
   vi.useRealTimers();
   fakeStorage();
@@ -6046,6 +6049,10 @@ async function laterRenameKeepsTheOthers(atX: Record<string, unknown>[]) {
     await adopt(returned);
     expect(onDisk()).toEqual(returned);
     expect(settings.bookmarks).toEqual([...only("Z.md", [0]), ...only("Y.md", others)]);
+    const settled = [...only("X.md", [0]), ...only("Y.md", others)];
+    await adopt(settled);
+    expect(onDisk()).toEqual(settled);
+    expect(settings.bookmarks).toEqual(settled);
   } finally {
     settings.leaveWindows();
   }
@@ -6054,6 +6061,7 @@ async function laterRenameKeepsTheOthers(atX: Record<string, unknown>[]) {
 test("a later rename does not retire an earlier rename that still has another bookmark to move", async () => {
   // A and B share X and differ by when they were created. The second rename carries
   // only A. B comes back at X and has to move to Y. It used to stay at X.
+  // A later file puts A back at X and B at Y. A stays at X. It used to move to Y.
   const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
   await laterRenameKeepsTheOthers([file(1), file(2)]);
 });
@@ -6061,6 +6069,7 @@ test("a later rename does not retire an earlier rename that still has another bo
 test("a later rename does not retire an earlier rename that still has another bookmark to move when neither has a creation time", async () => {
   // The same sequence with no creation time on either file. The headings tell them
   // apart, so a missing creation time does not make B into A. B still has to move to Y.
+  // A later file puts A back at X and B at Y. A stays at X. It used to move to Y.
   const file = (subpath: string, path = "X.md") => ({ type: "file" as const, path, subpath });
   await laterRenameKeepsTheOthers([file("#A"), file("#B")]);
 });
@@ -6068,7 +6077,7 @@ test("a later rename does not retire an earlier rename that still has another bo
 test("a later rename does not retire an earlier rename that still has two other bookmarks to move", async () => {
   // Three bookmarks share the first rename. The second carries only A. B and C both
   // come back at X, and both have to move to Y. One chain key used to drop the first
-  // rename for all three.
+  // rename for all three. A later file puts A back at X and B and C at Y. A stays at X.
   const file = (ctime: number, path = "X.md") => ({ type: "file" as const, ctime, path });
   await laterRenameKeepsTheOthers([file(1), file(2), file(3)]);
 });

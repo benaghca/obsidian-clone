@@ -453,17 +453,36 @@ Regressions that failed on the store r25 left. Each one adopts twice, so an earl
 
 A path-wide rename remembers every bookmark it carried. A later rename of only one of them used the same `rename-chain` key, because the key was the earliest move and nothing else. That later step raised `path` on the one key, `moveSuperseded` treated every chain as superseded, and the first rename was dropped while another bookmark it carried was still on the old path.
 
-Rename X to Y for A and B, flush, and adopt only A back at X. The first rename stays and shows A at Y. Rename Y to Z and flush. That step remembers only A. Adopt A at Z and B back at X. B is shown at Y. The same holds when neither file has a creation time and the headings differ, and when a third bookmark came along on the first rename and is back at X too. Both of those move to Y. The first rename is retired only when every bookmark it carried has a later step.
+Rename X to Y for A and B, flush, and adopt only A back at X. The first rename stays and shows A at Y. Rename Y to Z and flush. That step remembers only A. Adopt A at Z and B back at X. B is shown at Y. The same holds when neither file has a creation time and the headings differ, and when a third bookmark came along on the first rename and is back at X too. Both of those move to Y. The first rename stays while any bookmark it carried has no later step. That kept the superseded bookmark on the op, and the next file moved it again (r28).
 
 The chain key is the earliest move and the bookmark: type, creation time and heading. The path is not part of it. A missing creation time does not match a present one.
 
 Keys built from a move, and whether two bookmarks that move carried collapse into one:
 
-- `rename-chain`, effect `path`. Was one key for the earliest move, so every bookmark it carried shared it. Now one key per bookmark. A later step floors only the bookmarks it carried. The move is retired when every one of those keys has a later step. Fixed (r27).
-- `member-path-chain`. Built from that chain key. It had the same collapse, so a drop of one bookmark floored the chain of the others. The floor is now that bookmark's chain. A move that did not carry the dropped bookmark does not match. A move that did is still rejected when that bookmark's chain has the floor on the path it leaves: the op would rename it too. Fixed (r27).
+- `rename-chain`, effect `path`. Was one key for the earliest move, so every bookmark it carried shared it. Now one key per bookmark. A later step floors only the bookmarks it carried. The move is retired when every one of those keys has a later step. A key that already has a later step stayed on the op, and replay still renamed that bookmark. Corrected in r28.
+- `member-path-chain`. Built from that chain key. It had the same collapse, so a drop of one bookmark floored the chain of the others. The floor is now that bookmark's chain. A move that did not carry the dropped bookmark does not match. A move that still carries it is rejected when that bookmark's chain has the floor on the path it leaves: the op would rename it too. Fixed (r27). A bookmark a later step has removed from the op no longer carries the key, so the floor does not reject the others (r28).
 - `movedDropKeys`, the placement key of each bookmark a move carried, at the path it left and the path it landed on. Already one key per bookmark. A different creation time does not match, and a missing one does not match a present one. Two with none still differ by type and heading. No change (r26).
 - `path`, the path the bookmarks landed on. Path-wide on purpose: an older removal of every plain bookmark there still loses. A remembered move does not consult it for its own supersession. A drop does not read `path` there. No change (r26).
 - `member-path`. The path alone, for a move with nothing recorded. That move renames every file on the path, so it should still lose. Not a remembered identity. No change.
 - `moveLandedPaths`. The paths a contained move reached, not a bookmark key. It feeds the path floor above. No change.
+
+`heard()` was left as r21 fixed it.
+
+## Reconciliation r28
+
+A path-wide rename that stays open because one bookmark has no later step still remembered the bookmarks that did. Replay renamed those too. `moveSuperseded` asks whether every chain key has a later step, and keeping the op kept every identity in `movedAs`.
+
+Rename X to Y for A and B, then Y to Z for A. Adopt A at Z and B at X: A is shown at Z and B at Y. Adopt a changed file with A at X and B at Y. A used to move back to Y, because the retained X to Y op still named both. A stays at X. The later rename already landed, so A is no longer on the first op. B stays at Y. The same holds when neither file has a creation time and the headings differ, and when a third bookmark came along on the first rename: that one stays at Y, and A stays at X.
+
+The op is still retired only when every bookmark it still remembers has a later step. A bookmark whose later step has landed is dropped from the op while the others remain, including one the list does not hold and one still on the old path. That happens after containment, so a move still floors every bookmark it carried. Replay, the next reconstruction, and the chain keys all use the shorter memory. A member-path floor on a bookmark that memory no longer names does not reject the ones that remain. A drop kept for a rename still open does not stay on account of a bookmark the op no longer names. Emptying the memory is not how the op is retired: an empty rename would rename every file on the path.
+
+What is replayed or derived from `movedAs`, and whether a superseded bookmark is still in it:
+
+- `movedAs`, read by `replayBookmarkOps`. Was every bookmark the move carried, until the whole op was retired. A later step now drops that bookmark. The next replay does not rename it. Fixed (r28).
+- The refresh in `noteCoveredBookmarkFloors` (`retainedMoveIdentities`). The prior memory is that shorter list, so a file this reconstruction placed at the new path is not added back. Fixed (r28).
+- `rememberMoveLineage`, which builds `rename-chain` and then `member-path-chain`. The keys of bookmarks dropped from the memory are dropped with them. A floor on a retired bookmark's chain does not reject the op. The op is superseded when every key it still has has a later step. No change to the key (r27). The memory now follows it (r28).
+- `raiseBookmarkFloor` via `movedDropKeys`. A contained move still floors every bookmark it carried, at the path it left and the path it landed on. The retirement runs after that floor is raised. No change (r26).
+- `retainCoveredRemovals`. A covered drop stays while a rename that still replays remembers a bookmark it took. A bookmark just dropped from that memory no longer keeps the drop. The bookmarks still on the op do. Fixed (r28).
+- `path`, `member-path`, `moveLandedPaths`. Not a remembered identity. No change.
 
 `heard()` was left as r21 fixed it.
