@@ -1,3 +1,4 @@
+import { markdownLanguage } from "@codemirror/lang-markdown";
 import { expect, test } from "vitest";
 import { formatLink, linkResolver, linkTargets, markdownDest, newNoteTarget, relativePath, resolveLink, rewriteLinks } from "./internal";
 
@@ -445,8 +446,92 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "five spaces of padding is not a fence", lines: ["-     ```", "      [[Old]]"], want: ["-     ```", "      [[New]]"] },
     { name: "the quote ends and the link left in the item follows", lines: ["- item", "  > ```", "  > [[Old]]", "  [[Old]]", "  > [[Old]]"], want: ["- item", "  > ```", "  > [[Old]]", "  [[New]]", "  > [[New]]"] },
     { name: "a list marker three columns in", lines: ["   - ```", "     [[Old]]", "     ```", "[[Old]]"], want: ["   - ```", "     [[Old]]", "     ```", "[[New]]"] },
+    // One tab reaches column 4, which is both items' content column. The link stays code (S1208 TK r4).
+    { name: "a tab reaches column four for both list items", lines: ["- outer", "  - ```", "\t[[Old]]", "\t```", "[[Old]]"], want: ["- outer", "  - ```", "\t[[Old]]", "\t```", "[[New]]"] },
+    { name: "a space and a tab reach column four for both list items", lines: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[Old]]"], want: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[New]]"] },
+    { name: "two spaces and a tab reach column four for both list items", lines: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[Old]]"], want: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[New]]"] },
+    { name: "a tab leaves the fence more than three columns in", lines: ["- item", "\t  ```", "\t  [[Old]]", "\t  ```", "[[Old]]"], want: ["- item", "\t  ```", "\t  [[New]]", "\t  ```", "[[New]]"] },
+    { name: "a tab after > is the quote's optional space", lines: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[Old]]"], want: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[New]]"] },
   ];
-  for (const c of cases) expect(rewrite(c.lines), c.name).toEqual(c.want);
+  // The rows above are what the editor's Markdown parser treats as a fence. A tab is columns: it
+  // advances to the next multiple of four, and `mixed` spends a space before a tab so the tab
+  // starts off a stop. Where a row has no room for that, its indent is rounded up to a tab stop.
+  const editor = markdownLanguage.parser;
+  const keptByEditor = (lines: string[]) => {
+    const tree = editor.parse(lines.join("\n"));
+    let off = 0;
+    return lines.map((line) => {
+      const at = line.indexOf("[[Old]]");
+      let fenced = false;
+      if (at >= 0) {
+        const pos = off + at;
+        tree.iterate({ enter: (n) => void (n.name === "FencedCode" && n.from <= pos && pos < n.to && (fenced = true)) });
+      }
+      off += line.length + 1;
+      return at >= 0 && !fenced ? line.replace("[[Old]]", "[[New]]") : line;
+    });
+  };
+  const encode = (start: number, n: number, mixed: boolean) => {
+    let col = start, left = n, out = "";
+    const tab = () => { const w = 4 - (col % 4); out += "\t"; col += w; left -= w; };
+    if (mixed && left >= 2) {
+      const w = 4 - ((col + 1) % 4);
+      if (1 + w <= left) { out += " "; col++; left--; tab(); }
+    }
+    while (left > 0) {
+      const w = 4 - (col % 4);
+      if (w <= left) tab();
+      else { out += " "; col++; left--; }
+    }
+    return out;
+  };
+  const retab = (line: string, mixed: boolean) => {
+    let i = 0, col = 0, out = "";
+    while (i < line.length) {
+      if (line[i] === "\t") { col += 4 - (col % 4); out += "\t"; i++; continue; }
+      if (line[i] !== " ") { out += line[i]; col++; i++; continue; }
+      const at = col;
+      while (i < line.length && line[i] === " ") { i++; col++; }
+      out += encode(at, col - at, mixed);
+    }
+    return out;
+  };
+  // Replace the first tab wider than one column with a space and a tab that cover the same columns.
+  const splitTab = (line: string) => {
+    let col = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] !== "\t") { col++; continue; }
+      if (4 - (col % 4) < 2) return line;
+      return line.slice(0, i) + " \t" + line.slice(i + 1);
+    }
+    return line;
+  };
+  const bump = (line: string, mixed: boolean) => {
+    const n = line.match(/^ */)?.[0].length ?? 0;
+    if (!n) return line;
+    const goal = Math.ceil(n / 4) * 4;
+    const indent = encode(0, goal === n ? n : goal, mixed);
+    return indent === line.slice(0, n) ? line : indent + line.slice(n);
+  };
+  const vary = (lines: string[], mixed: boolean) => {
+    let out = lines.map((line) => retab(line, mixed));
+    if (!out.some((line) => line.includes("\t"))) out = lines.map((line) => bump(line, mixed));
+    if (mixed) {
+      const split = out.map(splitTab);
+      out = split.some((line, i) => line !== out[i]) ? split : out.map((line) => bump(line, true));
+    }
+    return out;
+  };
+  for (const c of cases) {
+    expect(rewrite(c.lines), c.name).toEqual(c.want);
+    expect(keptByEditor(c.lines), `${c.name} (editor)`).toEqual(c.want);
+    const tab = vary(c.lines, false), mixed = vary(c.lines, true);
+    expect(tab.some((line) => line.includes("\t")), `${c.name} (tabs)`).toBe(true);
+    expect(mixed.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
+    expect(mixed.join("\n"), `${c.name} (mixed differs)`).not.toBe(tab.join("\n"));
+    expect(rewrite(tab), `${c.name} (tabs)`).toEqual(keptByEditor(tab));
+    expect(rewrite(mixed), `${c.name} (mixed)`).toEqual(keptByEditor(mixed));
+  }
 });
 
 test("links to files that did not move keep opening them (S1208 TI)", () => {

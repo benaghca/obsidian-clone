@@ -297,6 +297,12 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
  * in. A quote that is already open continues when `>` is the first non-space, however far in, which is how
  * the editor's Markdown parser keeps the block. A list item's content column is measured from that edge,
  * so it follows a quote marker that does or doesn't take its optional space.
+ *
+ * A tab advances to the next multiple of four. A list, quote or fence that needs only some of those
+ * columns leaves the rest for whatever is nested in it: the cursor stays on the tab (S1208 TK r4).
+ * Obsidian indents a nested list with a tab, and one tab can be enough for two items. The optional
+ * space after `>` may be a tab. A quote that is opening leaves that tab as indent; a quote that is
+ * already open takes every column of it.
  */
 function fenceReader(): (line: string) => boolean {
   // `extra` is how far the item's text sits past the parent edge. The edge is column 0, or just after
@@ -304,15 +310,23 @@ function fenceReader(): (line: string) => boolean {
   const boxes: ({ kind: "quote" } | { kind: "item"; extra: number })[] = [];
   let fence: { marker: string; len: number; depth: number } | null = null;
 
+  // Stop at `goal`. A tab that would pass it is left in place, so the columns past `goal` still
+  // count for the next container. Callers that outrun a short line raise the column themselves.
   const advanceTo = (line: string, pos: number, col: number, goal: number) => {
     while (pos < line.length && col < goal) {
-      col += line[pos] === "\t" ? 4 - (col % 4) : 1;
+      const ch = line[pos];
+      if (ch !== " " && ch !== "\t") break;
+      const w = ch === "\t" ? 4 - (col % 4) : 1;
+      if (col + w > goal) return { pos, col: goal };
+      col += w;
       pos++;
     }
     return { pos, col };
   };
   // `opening` stops at three columns, and takes one real space after `>`. A tab there stays indent
-  // in front of the next marker. A quote already open also takes one tab, as the editor's parser does.
+  // in front of the next marker. A quote already open takes the next tab as its optional space and
+  // keeps every column of that tab, as the editor's parser does. A tab an outer list has already
+  // partly used contributes only the columns left, counted from the column where the list stopped.
   const takeQuote = (line: string, pos: number, col: number, opening: boolean) => {
     let i = pos, c = col, used = 0;
     while (i < line.length && (line[i] === " " || line[i] === "\t")) {
