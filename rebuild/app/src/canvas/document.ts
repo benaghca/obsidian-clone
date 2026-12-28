@@ -161,7 +161,7 @@ export function retargetFileCards(source: string, from: string, to: string): str
 interface FileCard { path: string; start: number; end: number; id: string | null }
 
 /** File-card moves read from a board's change: old path to new path, and the cards that moved. */
-export interface FileMoves { paths: Map<string, string>; cards: Set<string> }
+export interface FileMoves { paths: Map<string, string>; cards: Set<string>; targets: Map<string, string> }
 
 /**
  * The moves of file cards (old path to new path) that turn `before` into `after`, when that is all
@@ -171,7 +171,7 @@ export interface FileMoves { paths: Map<string, string>; cards: Set<string> }
  * another card on the old path, one the user added since, keeps the file the user chose.
  */
 export function filePathMoves(before: string, after: string): FileMoves | null {
-  if (before === after) return { paths: new Map(), cards: new Set() };
+  if (before === after) return { paths: new Map(), cards: new Set(), targets: new Map() };
   let a: FileCard[], b: FileCard[];
   try { a = fileCards(before); b = fileCards(after); } catch { return null; }
   if (a.length !== b.length) return null;
@@ -181,21 +181,44 @@ export function filePathMoves(before: string, after: string): FileMoves | null {
     return out + text.slice(at);
   };
   if (blank(before, a) !== blank(after, b)) return null;
-  const moves = new Map<string, string>(), cards = new Set<string>();
+  const moves = new Map<string, string>(), cards = new Set<string>(), targets = new Map<string, string>();
   for (let k = 0; k < a.length; k++) {
     const from = a[k].path, to = b[k].path;
-    if (from === to) continue;
+    // A changed escape spelling is an external byte edit too. Only infer
+    // substitutions that can reconstruct every file field exactly.
+    const raw = after.slice(b[k].start, b[k].end);
+    if (from === to) {
+      if (raw !== before.slice(a[k].start, a[k].end)) return null;
+      continue;
+    }
+    if (raw !== JSON.stringify(to)) return null;
     if (moves.has(from) && moves.get(from) !== to) return null;
     // A card with no id can't be told from another on its path: not read as a move.
-    if (a[k].id === null || a[k].id !== b[k].id) return null;
+    const id = a[k].id;
+    if (id === null || id !== b[k].id || targets.has(id)) return null;
     moves.set(from, to);
-    cards.add(a[k].id!);
+    cards.add(id);
+    targets.set(id, to);
   }
   for (const to of moves.values()) if (moves.has(to)) return null;
   // A move moves every card on its path (S1208 SK review r4): a change that left another card on
   // a path it moved is a change to those cards, not a move, so it is not read as one.
   for (let k = 0; k < a.length; k++) if ((moves.get(a[k].path) ?? a[k].path) !== b[k].path) return null;
-  return { paths: moves, cards };
+  return { paths: moves, cards, targets };
+}
+
+/** A split may have already followed a different rename. Verify every changed
+ * card by id before treating a path substitution as a merge. */
+export function canApplyFileMoves(text: string, moves: FileMoves): boolean {
+  let cards: FileCard[];
+  try { cards = fileCards(text); } catch { return false; }
+  const found = new Set<string>();
+  for (const { id, path } of cards) {
+    if (id === null || !moves.targets.has(id)) continue;
+    if (found.has(id) || (moves.paths.get(path) ?? path) !== moves.targets.get(id)) return false;
+    found.add(id);
+  }
+  return found.size === moves.targets.size;
 }
 
 /** `text` with each card `moves` names, still on its old path, put on its new path; null when none is. */

@@ -1,7 +1,7 @@
 // Canvas and drawing views share a checked writer per path. The disk base belongs
 // to every split, so a fresh read must reach all of them before that base advances.
 import { api } from "./api";
-import { createOwnedSaves, type OwnedHandle, type OwnedHooks } from "./ownedSave";
+import { createOwnedSaves, type OwnedHandle } from "./ownedSave";
 import { pageOwnsDisk } from "./vaultRoot";
 
 type Change = (text: string) => string | null;
@@ -20,13 +20,15 @@ interface BoardRead { waiting: { take: (text: string) => void; failed: () => voi
 const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 const matches = (base: string | null, disk: string) => base !== null && (base === disk || plain(base) === plain(disk));
 
-export function createSurfaceSaves(fileMoves?: (before: string, after: string) => Change | null) {
+export function createSurfaceSaves(fileMoves?: (before: string, after: string, models: string[]) => Change | null) {
   const open = new Set<SurfaceView>();
   const inflight = new Set<{ path: string; work: Promise<void> }>();
   const reads = new Map<string, BoardRead>();
   const staged = new Map<string, string>();
   const owned = createOwnedSaves(300, {
     loaded: reconcile,
+    postpone: path => staged.has(path),
+    settled: resumeReads,
     conflict: (path, disk) => reconcile(path, disk) ? owned.held(path) : null,
   });
   let keepCopy: KeepCopy | null = null;
@@ -43,7 +45,10 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
   function reconcile(path: string, disk: string): boolean {
     const base = owned.base(path);
     if (matches(base, disk) || matches(owned.sending(path), disk) || matches(staged.get(path) ?? null, disk)) return true;
-    const change = base === null ? null : fileMoves?.(plain(base), plain(disk));
+    const pending = owned.held(path);
+    const models = owned.models(path);
+    if (pending !== null) models.push(pending);
+    const change = base === null ? null : fileMoves?.(plain(base), plain(disk), models);
     if (change) {
       move(path, change);
       owned.setBase(path, disk);
@@ -85,11 +90,22 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
     sendRead(path, request);
   }
 
+  function resumeReads(path: string) {
+    const waiting = reads.get(path);
+    if (!waiting) return;
+    // A reply sent before a checked write (including a refused one)
+    // must not race this fresh read of the surviving file.
+    const request = { waiting: waiting.waiting };
+    reads.set(path, request);
+    sendRead(path, request);
+  }
+
   function sendRead(path: string, request: BoardRead): void {
-    if (staged.has(path)) return;
+    if (staged.has(path) || owned.sending(path) !== null) return;
     const at = owned.published(path);
     void api.readNote(path).then((text) => {
       if (reads.get(path) !== request) return;
+      if (owned.sending(path) !== null) return;
       if (owned.published(path) !== at) { sendRead(path, request); return; }
       reads.delete(path);
       for (const w of request.waiting) w.take(text);
@@ -107,21 +123,39 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
     }, undefined, "check");
   }
 
+  function cardsUnchanged(path: string, text: string) {
+    // The file may have been redirected before the move. The scan
+    // could be stale, so use the shared read ordering for adoption.
+    const base = owned.base(path);
+    if (base !== null && !matches(base, text)) check(path);
+  }
+
+  // File cards follow immediately in memory. A successful versioned
+  // write confirms the actual result even without a watcher. Otherwise
+  // changing the card back to the old path looks like an echo of the base.
+  function cardsWritten(path: string, text: string) {
+    if (staged.has(path) || owned.sending(path) !== null) return check(path);
+    if (owned.base(path) !== null) reconcile(path, text.replace(/^\uFEFF/, ""));
+    resumeReads(path);
+  }
+
   function load(handle: OwnedHandle, take: (text: string) => void, failed: () => void) {
-    if (handle.dirty) return take(handle.text());
+    const adopt = (text: string) => {
+      handle.setBase(text);
+      take(text);
+    };
+    if (handle.dirty) return adopt(handle.text());
     const path = handle.path();
     read(path, (text) => {
       if (handle.path() !== path || !pageOwnsDisk()) return;
-      if (handle.dirty) return take(handle.text());
-      handle.setBase(text);
-      take(text);
+      adopt(handle.dirty ? handle.text() : text);
     }, failed);
   }
 
   // Keep a proposed echo separate from the actual save base. Delay new saves
   // and re-read any outstanding watcher/first reads after the attempt settles.
   function stageLinks(path: string, disk: string, next: string | null, change: Change) {
-    if (staged.has(path)) throw new Error(`Already updating links in ${path}`);
+    if (staged.has(path) || owned.sending(path) !== null) throw new Error(`Already updating links in ${path}`);
     if (owned.base(path) !== null) reconcile(path, disk.replace(/^\uFEFF/, ""));
     // Even when another writer already fixed the link, a first read in
     // flight could still deliver the board from before that writer's edit.
@@ -135,19 +169,47 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
         move(path, change);
         if (next !== null && matches(owned.base(path), disk)) owned.setBase(path, next);
       } finally {
-        const waiting = reads.get(path);
-        if (waiting) sendRead(path, waiting);
+        resumeReads(path);
       }
     };
     if (next === null) return finish(true);
     return finish;
   }
 
-  function attach(path: string, hooks?: OwnedHooks): OwnedHandle {
-    const handle: OwnedHandle = owned.attach(path, {
-      ...hooks, postpone: () => staged.has(handle.path()) || !!hooks?.postpone?.(),
+  // A refused journal entry is still an outstanding edit. Retain the
+  // actual branch until creation succeeds, including across a failed flush.
+  type Branch = { path: string; text: string; work?: Promise<boolean> };
+  const branches = new Set<Branch>();
+  function preserve(branch: Branch): true | Promise<boolean> {
+    if (branch.work) return branch.work;
+    if (!keepCopy) throw new Error(`No place to keep the unsaved edits of ${branch.path}`);
+    const result = keepCopy(branch.path, branch.text);
+    if (result === true) {
+      branches.delete(branch);
+      return true;
+    }
+    branches.add(branch);
+    return branch.work = result.catch(() => false).then(ok => {
+      if (ok) branches.delete(branch);
+      else branch.work = undefined;
+      return ok;
     });
-    return handle;
+  }
+
+  // A drawing is a whole scene. Unlike a canvas patch, an edit on an older
+  // split cannot be applied to its sibling's pending snapshot. Keep that
+  // branch separately, including when endLive commits it during replacement.
+  function commitScene(handle: OwnedHandle, before: string, next: string): string {
+    const path = handle.path();
+    const shared = handle.dirty ? handle.text() : handle.base;
+    if (shared === null) throw new Error(`Cannot edit unread drawing ${path}`);
+    if (!matches(before, shared) && !matches(next, shared)) {
+      preserve({ path, text: next });
+      return shared;
+    }
+    handle.setText(next);
+    handle.touch();
+    return next;
   }
 
   function track(view: SurfaceView) {
@@ -168,7 +230,8 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
       ...[...inflight].filter((entry) => which(entry.path)).map((entry) => entry.work),
     ];
     const [saved] = await Promise.all([owned.save(which), Promise.all(jobs)]);
-    return saved;
+    const copies = await Promise.all([...branches].filter(b => which(b.path)).map(preserve));
+    return saved && copies.every(Boolean);
   }
 
   function moveAll(change: Change) {
@@ -177,9 +240,12 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string) =
   }
 
   function useCopies(keep: KeepCopy) { keepCopy = keep; }
-  const { hold, release, retarget, discard, pending, snapshot } = owned;
+  const { attach, hold, release, retarget, discard, snapshot } = owned;
+  function pending(which: (path: string) => boolean = () => true) {
+    return owned.pending(which) || [...branches].some(b => which(b.path));
+  }
   return {
-    attach, track, holdWrite, save, move, moveAll, useCopies, reconcile, read, check, load, stageLinks,
+    attach, track, holdWrite, save, commitScene, cardsUnchanged, cardsWritten, move, moveAll, useCopies, reconcile, read, check, load, stageLinks,
     hold, release, retarget, discard, pending, snapshot,
   };
 }

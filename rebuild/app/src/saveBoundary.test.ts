@@ -386,9 +386,11 @@ test("eager flushes after rename ingress do not recreate the old path", async ()
   await notes.load("Notes/Old.md");
   notes.change("Notes/Old.md", { changes: { from: 0, to: 3, insert: "v1" } });
   const board = attachCanvas("Notes/Old.canvas");
+  board.setBase("{}");
   board.setText('{"nodes":[{"id":"a"}]}');
   board.touch();
   const drawing = attachDrawing("Notes/Old.excalidraw");
+  drawing.setBase(emptyDrawing());
   drawing.setText(emptyDrawing());
   drawing.touch();
   const peer = editors();
@@ -453,6 +455,8 @@ test("a clean sibling adopts a saved element before its own edit", async () => {
     prepare: () => sourceB,
     adopt: (text) => { sourceB = text; },
   });
+  boardA.setBase(sourceA);
+  boardB.setBase(sourceB);
   sourceA = editCanvas(sourceA, [], undefined, [node("alpha")]);
   boardA.setText(sourceA);
   boardA.touch();
@@ -490,6 +494,8 @@ test("a clean sibling adopts a saved element before its own edit", async () => {
       sceneB.scene.dirty = true;
     },
   });
+  drawA.setBase(emptyDrawing());
+  drawB.setBase(emptyDrawing());
   drawA.setText(serializeScene(sceneA.scene));
   drawA.touch();
   await drawA.flush();

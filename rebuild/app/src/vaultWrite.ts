@@ -7,7 +7,7 @@
 
 import { Text } from "@codemirror/state";
 import { api, type DiskVersion, type FileEntry } from "./api";
-import { applyFileMoves, filePathMoves } from "./canvas/document";
+import { applyFileMoves, canApplyFileMoves, filePathMoves } from "./canvas/document";
 import { conflictCopyStem, merge3 } from "./editor/merge3";
 import { normalizeLineBreaks } from "./editor/minimalChange";
 import { retryDelay } from "./fileSave";
@@ -1776,7 +1776,7 @@ async function replayOverBase(flight: Flight, text: string, base: string): Promi
 async function mergeOnto(path: string, text: string, base: string, found: string): Promise<{ text: string; base: string } | "kept" | null> {
   if (UNMERGED.test(path)) {
     const moved = /\.canvas$/i.test(path) && filePathMoves(editorForm(base), found);
-    if (moved) return { text: applyFileMoves(text, moved) ?? text, base: found };
+    if (moved && canApplyFileMoves(text, moved)) return { text: applyFileMoves(text, moved) ?? text, base: found };
     return boardCopier && await boardCopier(path, text) === true ? "kept" : null;
   }
   // Compared and merged in editor form (no BOM, "\n" breaks), as the backend compares; it

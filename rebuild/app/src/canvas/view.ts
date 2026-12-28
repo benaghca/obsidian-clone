@@ -75,6 +75,13 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
   let gone = false, generation = 0, source = "";
+  // No empty editable placeholder, even when another split has a valid base.
+  el.inert = true;
+  const failure = h("div", { role: "alert" }, "This canvas couldn’t be read.");
+  function loaded() {
+    el.inert = false;
+    failure.remove();
+  }
   // Files moved while this view was open. Each undo or redo step records how many it has already
   // seen, and takes only the later ones when it is used (S1208 SK review r2, r3).
   const moves: ((text: string) => string | null)[] = [];
@@ -105,11 +112,13 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   let input: Input | null = null, rebasing = false;
   let selectAfterDraw: readonly string[] | undefined, editAfterDraw: string | undefined, building = false, cancelAutoEdit = 0;
   const owned = attachCanvas(path, {
+    current: () => el.inert ? null : source,
     onWrote: () => { ws.vault.written(owned.path()); },
     // A sibling pane adopts the saved board. It does not drop, and it does not become dirty. An
     // open editor whose card or field the sibling changed keeps its input first (S1208 SK r5).
     adopt: (text) => {
-      if (text === source) return;
+      if (!el.inert && text === source) return;
+      loaded();
       const before = source;
       source = text;
       undo = [];
@@ -120,7 +129,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   });
   function save() { return owned.flush(); }
   function changed(next: string, drawNow = false, removedEdges?: ReadonlySet<string>) {
-    if (next === source) return;
+    if (el.inert || next === source) return;
     // A closing window takes no edit (a card dropped, a card's text committed): the board goes
     // back to what was accepted, as it would after a refused change (S1208 RA review r8).
     if (editsFrozen()) { void draw(); return; }
@@ -166,7 +175,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const clear = () => { live = null; refreshFrames = () => {}; cardActions.reset(); stopText?.(false); cleanups.splice(0).reverse().forEach(fn => fn()); world.replaceChildren(); };
   const navigation = canvasNavigation(el, world, tab, path, history, () => draw(), () => presentation.start());
   const addCards = (node: CanvasNode | CanvasNode[], edge?: CanvasEdge | CanvasEdge[]) => {
-    if (gone || canvasReadOnly.has(el)) return;
+    if (gone || el.inert || canvasReadOnly.has(el)) return;
     stopText?.();
     const nodes = Array.isArray(node) ? node : [node];
     if (!nodes.length) return;
@@ -228,6 +237,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const openCreateMenu = (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) =>
     cardActions.createMenu({ ...box, atStart: true }, at);
   async function draw() {
+    if (el.inert) return;
     clear();
     const mine = ++generation; building = true;
     const selectedIds = selectAfterDraw ?? [], editId = editAfterDraw;
@@ -758,7 +768,8 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     save: async () => { await save(); },
     move: follow,
     replace(text, before) {
-      if (text === source) return;
+      if (!el.inert && text === source) return;
+      loaded();
       source = text; undo = []; redo = [];
       keepLostInput(text, before);
       historyButtons();
@@ -861,9 +872,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     checkBoard(changedPath);
   });
   loadCanvas(owned, (text) => {
-    if (gone || (text === source && world.childElementCount)) return;
+    if (gone || (!el.inert && text === source)) return;
+    loaded();
     source = text;
     void draw();
-  }, () => { if (!gone && !world.childElementCount) void draw(); });
+  }, () => { if (!gone && el.inert) el.append(failure); });
   return { el, dispose() { gone = true; untrack(); idle.abort(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
 }

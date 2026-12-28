@@ -4,8 +4,8 @@
 import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
-import { attachCanvas, boardChanged, discardCanvases, trackCanvas } from "./canvas/pending";
-import { attachDrawing, discardDrawings, trackDrawing, useDrawingCopies } from "./drawing/pending";
+import { attachCanvas, boardChanged, discardCanvases, holdCanvases, releaseCanvases, trackCanvas, useCanvasCopies } from "./canvas/pending";
+import { attachDrawing, commitDrawing, discardDrawings, drawingsPending, saveDrawings, trackDrawing, useDrawingCopies } from "./drawing/pending";
 import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
 import { keepFailedSave, trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
@@ -339,9 +339,10 @@ test("a flush writes the drawing view that edited, not the one opened later", as
     onWrote: () => { expect(first.echoing).toBe(true); },
   });
   attachDrawing("D.excalidraw", { prepare: () => "scene-b" });
+  first.setBase("original");
   first.touch();
   await first.flush();
-  expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "scene-a");
+  expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "scene-a", undefined, undefined, undefined, "original");
 
   let release!: () => void;
   let held = true;
@@ -552,6 +553,66 @@ test.each([
     untrack();
     owned.detach();
   }
+});
+
+test.each(["held", "disk only"])("a rename accounts for the surviving canvas link (%s)", async mode => {
+  const path = "Pending.canvas", under = (p: string) => p === path;
+  const initial = '{"nodes":[{"id":"a","type":"text","text":"[[Old]]"}],"edges":[]}';
+  const local = initial.replace("[[Old]]", mode === "held" ? "typed [[Old]]" : "typed");
+  let disk = initial.replace("[[Old]]", "outside [[Old]]");
+  const owned = attachCanvas(path);
+  const copies = vi.fn(() => true as const), failed = vi.fn();
+  useCanvasCopies(copies);
+  owned.setBase(initial);
+  owned.setText(local);
+  owned.touch();
+  vi.mocked(api.readNote).mockImplementation(async () => disk);
+  vi.mocked(api.noteVersion).mockImplementation(async () => ({ text: disk, version: { mtime_ms: 2, size: disk.length, dev: 1, ino: 1 } }));
+  vi.mocked(api.writeNote).mockImplementation(async (_path, text) => { disk = text; });
+  const ws = {
+    onMove: () => () => {}, editors: editors(),
+    vault: { notes: [{ path: "New.md", name: "New" }], onModified: () => () => {}, written() {} },
+  } as unknown as Workspace;
+  if (mode === "held") holdCanvases(under);
+  try {
+    const before = [{ path: "Old.md", name: "Old" }, { path, name: "Pending" }];
+    const count = await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, null, failed);
+    if (mode === "held") {
+      expect(count).toBe(0);
+      expect(failed).toHaveBeenCalledWith([path]);
+      expect(api.writeNote).not.toHaveBeenCalled();
+      expect(owned.text()).toBe(local.replace("Old", "New"));
+      expect(owned.base).toBe(initial);
+    } else {
+      expect(count).toBe(1);
+      expect(failed).not.toHaveBeenCalled();
+      expect(disk).toBe(initial.replace("[[Old]]", "outside [[New]]"));
+      expect(copies).toHaveBeenCalledWith(path, local);
+    }
+  } finally {
+    if (mode === "held") releaseCanvases(under);
+    discardCanvases(under);
+  }
+});
+
+test("a refused drawing branch stays pending until a flush can keep it", async () => {
+  const path = "Deferred.excalidraw", original = '{"elements":[]}';
+  const a = attachDrawing(path), b = attachDrawing(path);
+  a.setBase(original);
+  b.setBase(original);
+  const first = '{"elements":[{"id":"first"}]}', second = '{"elements":[{"id":"second"}]}';
+  let writable = false;
+  const keep = vi.fn(async () => writable);
+  useDrawingCopies(keep);
+  commitDrawing(a, original, first);
+  expect(commitDrawing(b, original, second)).toBe(first);
+  expect(await saveDrawings()).toBe(false);
+  expect(drawingsPending()).toBe(true);
+  writable = true;
+  expect(await saveDrawings()).toBe(true);
+  expect(keep).toHaveBeenLastCalledWith(path, second);
+  expect(drawingsPending()).toBe(false);
+  expect(vi.mocked(api.writeNote).mock.calls.map(call => call[1])).toEqual([first]);
 });
 
 test("a drawing save keeps an edit made on an older version as a copy and reconciles both splits", async () => {

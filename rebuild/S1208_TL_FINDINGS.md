@@ -10,7 +10,14 @@ None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voik
 
 ## Data loss
 
-None found. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
+None observed during the original app day. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
+
+### Save races identified in review — fixed in r4
+
+- Fail a canvas read with a loaded sibling. The failed view stays inert and shows the error. A successful watcher read can rebuild it.
+- Redirect a file card from Old to Other on disk, then rename Old to New before watcher delivery. Every changed card must reach the disk target in every split and pending snapshot for a merge to proceed. Otherwise Grove keeps unsaved work in a copy and reloads the outside board.
+- Accept a rename with an unsaved edit and an outside version still linking to Old. The versioned rewrite targets the surviving file. A blocked or failed update is reported.
+- Nudge one drawing split and type in another before an external edit. Each divergent scene gets its own conflict copy. The outside file stays in place.
 
 ### 1. A canvas text card and a drawing's text keep the old wikilink — fixed
 
@@ -72,6 +79,10 @@ A right-click in the file tree is a pointerdown outside the card, so the editor 
 
 The editor stayed open. Its shown text starts `ZZHello`, shows `see Later` and `out Later` (the widget hides the brackets) and still shows the fenced `[[Old]]`. On disk the card is `ZZHello`, `see [[Later]]`, the fence, `out [[Later]]`, and the file card is `TL/Later.md`.
 
+### 7. Save during a link update — checked
+
+The writer keeps a proposed echo separate from the last confirmed disk version. Overlapping reads are repeated and pending saves wait for the link write. The headless script checks recovery from a failed read and two drawing conflict copies. The seeded oracle varies watcher order and injects edits during writes.
+
 ## Rough spots
 
 None new that broke a daily flow. These were already true, or they are limits of this splice, and the day did not lose text because of them.
@@ -81,8 +92,7 @@ None new that broke a daily flow. These were already true, or they are limits of
 - **A drawing `text` that wraps `[[` across lines** can miss that field while `originalText` updates. Each field is rewritten on its own. Not in this vault.
 - **Both `text` and `originalText` count.** One visual link stored twice was two of the seven. A rectangle is not a text element, so its `text` is left alone, and a text element with no `originalText` does not gain one.
 - **There is no undo of the rename in the file explorer** (ROUND20). Undo here is the canvas step stack and the drawing's history, plus renaming the note back, which runs the same update.
-- **A save that starts while a canvas base is staged** for the link write can fail `note-changed-since-read` and retry. The echo has to match the spliced disk text, and a link-only write is not a file-card move, so the base is set before the write. The day did not hit this.
-- **The caret in an open text card** can move when the whole card text is replaced. The browser script's editor stayed on the typed prefix.
+- **Mixed line endings.** The backend normalizes line breaks for a versioned read and restores one style on write. A mix of LF and CRLF may change outside the link spans. Uniform CRLF is covered by the headless script and oracle.
 - **Opening another file in the drawing's pane closes the drawing.** A split keeps it. The day used "Open to the right". The browser script opens the canvas with `{ where: 'right' }` for the same reason.
 
 ## Carried over from TA–TK

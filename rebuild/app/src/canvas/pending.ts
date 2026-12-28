@@ -1,13 +1,15 @@
 import { createSurfaceSaves } from "../surfaceSaves";
-import { applyFileMoves, filePathMoves } from "./document";
+import { applyFileMoves, canApplyFileMoves, filePathMoves } from "./document";
 
 export const {
   attach: attachCanvas, track: trackCanvas, load: loadCanvas, holdWrite: holdCanvasWrite,
   hold: holdCanvases, release: releaseCanvases, retarget: retargetCanvases, discard: discardCanvases,
   pending: canvasesPending, snapshot: snapshotCanvases, save: saveCanvases,
   useCopies: useCanvasCopies, reconcile: boardChanged, check: checkBoard, read: readBoard,
+  cardsUnchanged: fileCardsUnchanged, cardsWritten: fileCardsWritten,
   moveAll: moveOpenCanvases, move: retargetOpenCanvas, stageLinks: stageCanvasLinks,
-} = createSurfaceSaves((before, after) => {
+} = createSurfaceSaves((before, after, models) => {
   const moved = filePathMoves(before, after);
-  return moved && ((text) => applyFileMoves(text, moved));
+  if (!moved || !models.length || !models.every(text => canApplyFileMoves(text, moved))) return null;
+  return (text) => applyFileMoves(text, moved);
 });

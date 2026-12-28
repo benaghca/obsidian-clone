@@ -313,4 +313,71 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     const card = (await board('TL/Splits.canvas')).nodes[0];
     return card.x !== 0 && card.text === 'outside [[Both]]';
   }), `dragging in the first split saves over the reconciled board (${await read('TL/Splits.canvas')})`);
+
+  // A transient failure in one split must not turn it into an empty,
+  // writable canvas even though a sibling already owns the file.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const read = api.readNote;
+    api.readNote = path => path === 'TL/Splits.canvas' ? Promise.reject(new Error('busy')) : read(path);
+    window.resumeReads = () => { api.readNote = read; };
+    ws.split(ws.active, 'bottom');
+  });
+  check(await until(() => run(() => !!document.querySelector('.canvas-view[inert] [role=alert]'))),
+    'a split that failed to read is inert and shows the error');
+  await run(async () => {
+    window.resumeReads();
+    const { api } = await import('/src/api.ts');
+    const { checkBoard } = await import('/src/canvas/pending.ts');
+    const path = 'TL/Splits.canvas';
+    await api.writeNote(path, (await api.readNote(path)).replace('outside', 'recovered'));
+    checkBoard(path);
+  });
+  check(await until(async () => (await splits()).filter(s => s.includes('recovered')).length === 3),
+    'a successful watcher read recovers the failed split with the real cards');
+
+  // Split A has a pending nudge. Split B still has a live text box on the
+  // older scene when another writer saves. Both branches need a copy.
+  await run(async (text) => {
+    const { api } = await import('/src/api.ts');
+    const data = JSON.parse(text);
+    data.elements.length = 1;
+    await api.createNote('TL/Branches.excalidraw', JSON.stringify(data));
+    await ws.vault.refreshFiles();
+    await ws.open('TL/Branches.excalidraw');
+    ws.split(ws.active, 'bottom');
+  }, drawing);
+  check(await until(() => run(() => [...document.querySelectorAll('.drawing-view text')].filter(t => t.textContent.includes('Old')).length === 2)),
+    'both drawing splits loaded');
+  await run(async () => {
+    const { holdDrawings, releaseDrawings } = await import('/src/drawing/pending.ts');
+    const under = p => p === 'TL/Branches.excalidraw';
+    holdDrawings(under);
+    window.releaseBranches = () => releaseDrawings(under);
+    [...document.querySelectorAll('.drawing-view')].at(-2).focus();
+  });
+  await chord('a');
+  await press('ArrowRight');
+  await run(() => [...document.querySelectorAll('.drawing-view')].at(-1).focus());
+  await chord('a');
+  await press('Enter');
+  check(await until(() => run(() => document.activeElement?.classList.contains('drawing-text-editor'))), 'the second split is typing');
+  await type('Sibling');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const { checkDrawing } = await import('/src/drawing/pending.ts');
+    const path = 'TL/Branches.excalidraw';
+    const data = JSON.parse(await api.readNote(path));
+    data.elements[0].x = 90;
+    await api.writeNote(path, JSON.stringify(data));
+    checkDrawing(path);
+  });
+  check(await until(() => run(async () => {
+    const { api } = await import('/src/api.ts');
+    const paths = ws.vault.files.filter(f => f.path.startsWith('TL/Branches (conflicted copy'));
+    const copies = await Promise.all(paths.map(async f => JSON.parse(await api.readNote(f.path)).elements[0]));
+    return copies.some(t => t.x === 11) && copies.some(t => t.text.includes('Sibling'));
+  })), 'both the unsaved nudge and live typing survive in separate drawings');
+  await run(() => window.releaseBranches());
+  check((await board('TL/Branches.excalidraw')).elements[0].x === 90, 'the outside drawing survives');
 });

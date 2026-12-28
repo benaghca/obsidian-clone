@@ -7,6 +7,7 @@
 import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
+import { pathHeld } from "../holdDrain";
 import { retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
 import { moveOpenDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
@@ -166,7 +167,7 @@ export async function updateLinks(
   const surfaceKind = (path: string): "canvas" | "drawing" | null => /\.canvas$/i.test(path) ? "canvas" : /\.excalidraw$/i.test(path) ? "drawing" : null;
   const boards: BoardSource[] = before.flatMap((n) => {
     const kind = surfaceKind(n.path);
-    return kind ? [{ src: n.path, path: swap(n.path), kind, read: null, seen: 0, result: null, links: [], generation: 0 }] : [];
+    return kind ? [{ src: n.path, path: swap(n.path), kind, read: null }] : [];
   });
 
   // Moves after this one, and changes to notes on disk (saves, outside edits).
@@ -270,19 +271,17 @@ export async function updateLinks(
 
   const heldSurface = (n: BoardSource): string | undefined =>
     (n.kind === "canvas" ? snapshotCanvases() : snapshotDrawings()).find((row) => row.path === n.path)?.text;
-  /** The board's text: unsaved text this page holds, else the file. Null if it can't be read. */
+  // A pending edit can lack a link that is on disk, or vice versa.
+  // Inspect both, counting the open version when both have links.
   const readBoard = async (n: BoardSource): Promise<string | null> => {
     for (;;) {
       while (isMoving()) await movesSettled();
       const at = generation;
-      n.seen = changes;
-      const live = heldSurface(n);
-      if (typeof live === "string") return live;
       try {
         const text = await ws.editors.text(n.path);
         if (at !== generation || isMoving()) continue;
         // A test double can answer a non-string. A real read returns a string or throws.
-        return typeof text === "string" ? heldSurface(n) ?? text : "";
+        return typeof text === "string" ? text : "";
       } catch {
         if (at === generation) return null;
       }
@@ -290,47 +289,45 @@ export async function updateLinks(
   };
   const rewriteBoard = (n: BoardSource, text: string) => {
     n.read = text;
-    n.generation = generation;
-    n.links = [];
+    const links: WrittenLink[] = [];
     const apply = n.kind === "canvas" ? rewriteCanvasLinks : rewriteDrawingLinks;
-    const result = apply(text, (markdown, spans) => rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void n.links.push(link), keep, spans));
-    return (n.result = result && unsafe(n) ? { text, count: 0, unsafe: true } : result ?? { text, count: 0 });
+    const result = apply(text, (markdown, spans) => rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void links.push(link), keep, spans));
+    return result && unsafe({ path: n.path, links }) ? { count: 0, unsafe: true } : result ?? { count: 0 };
   };
   /** Moves and files as they are at the moment of the write, so a later rename is its own step. */
   const changeFor = (n: BoardSource) => surfaceChange(n.kind, n.src, n.path, moves.map((g) => ({ moved: new Map(g.moved), before: g.before, after: g.after })), style, { before: keep.before, after: keep.after, at: new Map(keep.at) });
   const writeBoard = async (n: BoardSource): Promise<number> => {
-    for (;;) {
-      while (isMoving()) await movesSettled();
-      const at = generation;
-      const stale = () => (changed.get(n.path) ?? 0) > n.seen;
-      let text = heldSurface(n);
-      if (text === undefined && stale()) {
-        const now = await readBoard(n);
-        if (now === null) { missed.push(n.path); return 0; }
-        if (at !== generation || isMoving() || stale()) { rewriteBoard(n, now); continue; }
-        text = heldSurface(n) ?? now;
-      }
-      text ??= n.read!;
-      const r = text === n.read && n.generation === generation ? n.result! : rewriteBoard(n, text);
-      if ("unsafe" in r || (r.count && unsafe(n))) { missed.push(n.path); return 0; }
-      if (!r.count) return 0;
-      const change = changeFor(n);
-      // A pending edit already has a checked save. Apply the rename to its
-      // snapshot and all views together, without racing it with another write.
-      if (heldSurface(n) !== undefined) {
+    while (isMoving()) await movesSettled();
+    const path = n.path;
+    const pending = heldSurface(n);
+    const r = rewriteBoard(n, pending ?? n.read!);
+    if ("unsafe" in r) { missed.push(path); return 0; }
+    // Even if the pending link disappeared while the question was up,
+    // the accepted update still applies to the surviving disk version.
+    const change = changeFor(n);
+    if (pathHeld(path)) {
+      // A hold forbids a disk write. Carry the link in an existing edit,
+      // but report the unconfirmed update in case that edit later conflicts.
+      if (pending !== undefined) {
         const move = n.kind === "canvas" ? retargetOpenCanvas : moveOpenDrawing;
-        move(n.path, change);
-        return r.count;
+        move(path, change);
       }
-      const stage = n.kind === "canvas" ? stageCanvasLinks : stageDrawingLinks;
-      const path = n.path;
-      const done = await writeRetargeted(ws, path, change, (disk, next) => stage(path, disk, next, change));
-      if (done !== "done") {
-        missed.push(n.path);
-        return 0;
-      }
-      return r.count;
+      missed.push(path);
+      return 0;
     }
+    const stage = n.kind === "canvas" ? stageCanvasLinks : stageDrawingLinks;
+    let count = r.count;
+    const done = await writeRetargeted(ws, path, change, (disk, next) => {
+      const diskResult = rewriteBoard(n, disk);
+      if ("unsafe" in diskResult) throw new Error(`Unsafe link update in ${path}`);
+      count = r.count || diskResult.count;
+      return stage(path, disk, next, change);
+    });
+    if (done !== "done") {
+      missed.push(path);
+      return 0;
+    }
+    return count;
   };
 
   try {
@@ -367,7 +364,9 @@ export async function updateLinks(
           unread.push(batch[k].path);
           continue;
         }
-        const r = rewriteBoard(batch[k], text);
+        const live = heldSurface(batch[k]);
+        let r = rewriteBoard(batch[k], live ?? text);
+        if (!r.count && !("unsafe" in r) && live !== undefined) r = rewriteBoard(batch[k], text);
         if ("unsafe" in r && r.unsafe) unread.push(batch[k].path);
         else if (r.count) {
           boardEdits.push(batch[k]);
@@ -445,10 +444,6 @@ interface BoardSource {
   path: string;
   kind: "canvas" | "drawing";
   read: string | null;
-  result: { text: string; count: number; unsafe?: true } | null;
-  links: WrittenLink[];
-  seen: number;
-  generation: number;
 }
 
 interface Source {

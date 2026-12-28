@@ -826,9 +826,8 @@ test("a canvas text card and a drawing text element follow a rename (S1208 TL)",
 });
 
 test("a dirty canvas keeps an unsaved move and takes the link in that text (S1208 TL)", async () => {
-  // The disk is the unmoved board. The open canvas has dragged the card. Writing the
-  // link splice of the disk would aim the pending save at that splice and the save
-  // would then drop the drag. The link is applied to the unsaved text; nothing is written here.
+  // The disk splice and the unsaved drag must advance together. Only the
+  // link goes into the versioned write. The drag stays in the pending save.
   const diskText = '{"nodes":[{"id":"t","type":"text","text":"see [[Old]]","x":0},{"id":"f","type":"file","file":"Old.md"}],"edges":[]}';
   const dirty = diskText.replace('"x":0', '"x":40');
   vi.stubGlobal("window", {
@@ -850,9 +849,15 @@ test("a dirty canvas keeps an unsaved move and takes the link in that text (S120
       vault: { notes: [{ path: "New.md", name: "New" }] },
       editors: { text: async () => diskText },
     });
-    vi.mocked(writeRetargeted).mockClear();
+    vi.mocked(writeRetargeted).mockImplementationOnce(async (_ws, _path, change, stage) => {
+      const next = change(diskText);
+      expect(next).toBe(diskText.replace("[[Old]]", "[[New]]"));
+      stage!(diskText, next)?.(true);
+      return "done";
+    });
     expect(await updateLinks(ws, "Old.md", "New.md", before, [], style, null)).toBe(1);
-    expect(writeRetargeted).not.toHaveBeenCalled();
+    expect(writeRetargeted).toHaveBeenCalledOnce();
+    expect(snapshotCanvases()[0].base).toBe(diskText.replace("[[Old]]", "[[New]]"));
     const held = snapshotCanvases().find((row) => row.path === "Board.canvas")?.text ?? "";
     expect(held).toContain('"x":40');
     expect(held).toContain("see [[New]]");

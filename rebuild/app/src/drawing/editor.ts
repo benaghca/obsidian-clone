@@ -1517,7 +1517,7 @@ export function drawingEditor(host: EditorHost) {
       history.rewriteText(apply);
       const ids: string[] = [];
       for (const el of s.elements) {
-        if (el.type !== "text" || el.isDeleted || el.id === editing?.id) continue;
+        if (el.type !== "text" || el.id === editing?.id) continue;
         if (rewriteStoredText(el.raw, apply)) ids.push(el.id);
       }
       if (editing) {

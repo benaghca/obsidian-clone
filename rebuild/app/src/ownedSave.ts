@@ -18,6 +18,8 @@ interface ViewHooks {
   /** A clean sibling copies the saved text into its own model. The writer does not. */
   adopt: ((text: string) => void) | null;
   gen: number;
+  loaded: boolean;
+  current?: () => string | null;
 }
 
 interface Owner {
@@ -49,10 +51,14 @@ interface Owner {
 export interface CheckedSaves {
   /** A new split read the disk while siblings already had a base. */
   loaded?(path: string, disk: string): void;
+  settled?(path: string): void;
+  postpone?(path: string): boolean;
   conflict(path: string, disk: string, text: string): string | null;
 }
 
 export interface OwnedHooks {
+  /** Last model this split took or committed. Null until it can edit. */
+  current?: () => string | null;
   /** Runs at the start of a write, before the request is sent. */
   begin?: (text: string) => void;
   /** Runs after the write succeeds, still inside that write. */
@@ -78,6 +84,7 @@ export interface OwnedHandle {
   readonly echoing: boolean;
   /** Checked saves: the view read this text from disk while it had nothing unsaved. */
   setBase(text: string): void;
+  readonly base: string | null;
   /** How many of this path's writes have landed (S1208 SK review r4). */
   readonly published: number;
 }
@@ -96,6 +103,7 @@ export interface OwnedSaves {
   /** Checked saves: the disk text the path's owner is based on, and setting it. */
   base(path: string): string | null;
   setBase(path: string, text: string): void;
+  models(path: string): string[];
   /** Forget a path's unsaved text (it was kept elsewhere). */
   drop(path: string): void;
   /** The path's unsaved text, or null. */
@@ -135,61 +143,70 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
     owner.disk = fileSave({
       delay,
       text: () => slot.text,
-      postpone: () => writesSealed()
+      postpone: () => writesSealed() || !!checked?.postpone?.(slot.path)
         || (!drainAllows(slot.path) && (pathHeld(slot.path) || holds.some((under) => under(slot.path))))
         || (editorHook(owner)?.postpone() ?? false),
       write: async (text) => {
-        const source = sourceVault();
-        const hook = editorHook(owner);
-        const writerGen = hook?.gen ?? 0, textGen = owner.gen, since = owner.since;
-        hook?.begin?.(text);
-        for (let tries = 0; ; tries++) {
-          const base = checked ? owner.base : null;
-          let status: "queued" | "sent";
-          try {
-            owner.sending = text;
-            status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
-          } catch (err) {
-            owner.sending = null;
-            // Ours landed; the backend kept the version it displaced as a conflicted copy.
-            if (base !== null && keptOtherVersion(err) !== null) status = "sent";
-            else {
-              const disk = base === null ? null : changedSinceRead(err);
-              if (disk === null || tries >= 2 || !checked) throw err;
-              const next = checked.conflict(slot.path, disk, text);
-              if (next === null) return;
-              text = next;
-              continue;
-            }
-          }
-          owner.sending = null;
-          if (status !== "sent") throw new Error("sealed");
-          break;
-        }
-        if (checked) owner.base = text;
-        // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
-        if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
-        owner.published++;
-        owner.echoing = true;
-        try {
-          // Clean siblings take the saved model. A newer dirty sibling keeps its own.
-          for (const peer of owner.stack) {
-            if (peer === hook) continue;
-            if (owner.disk.dirty && peer.gen > writerGen) continue;
-            peer.adopt?.(text);
-          }
-          hook?.onWrote?.(text);
-        } finally { owner.echoing = false; }
+        try { await write(text); }
+        finally { checked?.settled?.(slot.path); }
       },
       onError: (err) => console.error(`Could not save ${slot.path}`, err),
     });
     owners.set(path, owner);
     return owner;
+
+    async function write(text: string) {
+      const source = sourceVault();
+      const hook = editorHook(owner);
+      const writerGen = hook?.gen ?? 0, textGen = owner.gen, since = owner.since;
+      hook?.begin?.(text);
+      for (let tries = 0; ; tries++) {
+        const base = checked ? owner.base : null;
+        if (checked && base === null) throw new Error(`Cannot save unread file ${slot.path}`);
+        let status: "queued" | "sent";
+        try {
+          owner.sending = text;
+          status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
+        } catch (err) {
+          owner.sending = null;
+          // Ours landed; the backend kept the version it displaced as a conflicted copy.
+          if (base !== null && keptOtherVersion(err) !== null) status = "sent";
+          else {
+            const disk = base === null ? null : changedSinceRead(err);
+            if (disk === null || tries >= 2 || !checked) throw err;
+            const next = checked.conflict(slot.path, disk, text);
+            if (next === null) return;
+            text = next;
+            continue;
+          }
+        }
+        owner.sending = null;
+        if (status !== "sent") throw new Error("sealed");
+        break;
+      }
+      if (checked) owner.base = text;
+      // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
+      if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
+      owner.published++;
+      owner.echoing = true;
+      try {
+        // Clean siblings take the saved model. A newer dirty sibling keeps its own.
+        for (const peer of owner.stack) {
+          if (peer === hook) continue;
+          if (owner.disk.dirty && peer.gen > writerGen) continue;
+          if (peer.adopt) {
+            peer.adopt(text);
+            peer.loaded = true;
+          }
+        }
+        hook?.onWrote?.(text);
+      } finally { owner.echoing = false; }
+    }
   }
 
   async function flushOwner(owner: Owner): Promise<boolean> {
     const hook = editorHook(owner);
-    if (hook) {
+    if (hook && (hook.current ? hook.current() !== null : hook.loaded)) {
       const prepared = hook.prepare() ?? null;
       if (prepared !== null && prepared !== owner.slot.text) {
         owner.slot.text = prepared;
@@ -210,8 +227,14 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         prepare: hooks.prepare ?? (() => null),
         adopt: hooks.adopt ?? null,
         gen: 0,
+        loaded: !checked,
+        current: hooks.current,
       };
       owner.stack.push(mine);
+      // A watcher can rebuild a split after its own first read failed. A
+      // sibling's base alone says nothing about this split's readiness.
+      const ready = () => !owner.dropped && (!checked || (owner.base !== null
+        && (mine.current ? mine.current() !== null : mine.loaded)));
       const edited = () => {
         mine.gen = owner.gen = bumpPathGen(owner.slot.path);
         owner.since ??= owner.gen;
@@ -220,8 +243,8 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       return {
         path: () => owner.slot.path,
         text: () => owner.slot.text,
-        setText: (text) => { owner.slot.text = text; edited(); },
-        touch: () => { edited(); owner.disk.touch(); },
+        setText: (text) => { if (ready()) { owner.slot.text = text; edited(); } },
+        touch: () => { if (ready()) { edited(); owner.disk.touch(); } },
         flush: () => flushOwner(owner),
         drop: () => { owner.disk.drop(); owner.since = null; },
         detach() {
@@ -238,10 +261,16 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         get dirty() { return owner.disk.dirty; },
         get echoing() { return owner.echoing; },
         setBase(text) {
-          if (owner.disk.dirty || owner.dropped) return;
+          if (owner.dropped) return;
+          if (owner.disk.dirty) {
+            if (text === owner.slot.text && owner.base !== null) mine.loaded = true;
+            return;
+          }
           if (checked?.loaded && owner.base !== null) checked.loaded(owner.slot.path, text);
           else owner.base = text;
+          mine.loaded = true;
         },
+        get base() { return owner.base; },
         get published() { return owner.published; },
       };
     },
@@ -306,6 +335,10 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
     setBase(path, text) {
       const owner = owners.get(path);
       if (owner && !owner.dropped) owner.base = text;
+    },
+
+    models(path) {
+      return owners.get(path)?.stack.flatMap(peer => peer.current?.() ?? []) ?? [];
     },
 
     drop(path) {

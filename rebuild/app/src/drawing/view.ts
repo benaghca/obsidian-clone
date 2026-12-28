@@ -15,7 +15,7 @@ import { icon } from "../shell/icons";
 import type { Tab } from "../tabs";
 import type { Workspace } from "../workspace";
 import { drawingEditor } from "./editor";
-import { attachDrawing, checkDrawing, loadDrawing, trackDrawing, useDrawingCopies } from "./pending";
+import { attachDrawing, checkDrawing, commitDrawing, loadDrawing, trackDrawing, useDrawingCopies } from "./pending";
 import { openDrawingImages, renderDrawing, type DrawingPicture } from "./render";
 import { findElement, parseScene, serializeScene, type Point, type Scene } from "./scene";
 
@@ -254,6 +254,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
   }
 
   const owned = attachDrawing(path, {
+    current: () => scene ? textSeen : null,
     postpone: () => editor.busy,
     prepare: () => {
       // Finishing text invokes changed(). A clean scene, including one with
@@ -261,8 +262,12 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       editor.endLive();
       return null;
     },
-    adopt: replace,
-    onWrote: (text) => { textSeen = text; ws.vault.written(owned.path()); },
+    adopt(text) {
+      // A sibling can save while this split still has an active textarea.
+      editor.endLive();
+      replace(owned.dirty ? owned.text() : text);
+    },
+    onWrote: () => { ws.vault.written(owned.path()); },
   });
 
   function changed() {
@@ -275,12 +280,15 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       mount(accepted, darkSeen);
       return;
     }
-    owned.setText(serializeScene(scene));
-    owned.touch();
+    const next = serializeScene(scene);
+    const accepted = commitDrawing(owned, textSeen, next);
+    if (accepted === next) textSeen = next;
+    else replace(accepted);
   }
 
   function persist(): Promise<boolean> {
     if (gone || !scene) return Promise.resolve(true);
+    editor.endLive();
     return owned.flush();
   }
 

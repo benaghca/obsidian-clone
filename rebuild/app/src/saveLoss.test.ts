@@ -529,6 +529,7 @@ test("a canvas edited during rename is written only to the new path", async () =
   vi.mocked(api.renamePath).mockReturnValue(new Promise((resolve) => { release = resolve; }));
   const notes = editors();
   const board = attachCanvas("Old.canvas");
+  board.setBase("{}");
   const pending = renameFile(renameWs(notes, "Old.canvas"), "Old.canvas", "New");
   await vi.waitFor(() => expect(api.renamePath).toHaveBeenCalledWith("Old.canvas", "New.canvas"));
   board.setText('{"nodes":2}');
@@ -550,6 +551,7 @@ test("a failed canvas or drawing save refuses the delete and keeps the text", as
     vi.mocked(api.writeNote).mockClear();
     vi.mocked(api.deletePath).mockClear();
     const owned = attach(path);
+    owned.setBase("v0");
     owned.setText("v1");
     owned.touch();
     await vi.advanceTimersByTimeAsync(300);
@@ -573,6 +575,7 @@ test("a closed canvas keeps a failed save and a reopen uses that writer", async 
   const spy = vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(api.writeNote).mockRejectedValue(new Error("full"));
   const board = attachCanvas("Board.canvas");
+  board.setBase("v0");
   board.setText("v1");
   board.touch();
   await vi.advanceTimersByTimeAsync(300);
@@ -583,6 +586,7 @@ test("a closed canvas keeps a failed save and a reopen uses that writer", async 
   const again = attachCanvas("Board.canvas");
   expect(again.dirty).toBe(true);
   expect(again.text()).toBe("v1");
+  again.setBase(again.text());
   again.setText("v2");
   again.touch();
   vi.mocked(api.writeNote).mockResolvedValue(undefined);
@@ -601,6 +605,7 @@ test("closing the window retries a canvas whose tab already closed", async () =>
     .mockRejectedValueOnce(new Error("full"))
     .mockResolvedValueOnce(undefined);
   const board = attachCanvas("Board.canvas");
+  board.setBase("v0");
   board.setText("v1");
   board.touch();
   await vi.advanceTimersByTimeAsync(300);
