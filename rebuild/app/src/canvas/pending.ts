@@ -8,7 +8,7 @@ export const {
   useCopies: useCanvasCopies, reconcile: boardChanged, check: checkBoard, read: readBoard,
   onCopy: onCanvasCopy, sending: sendingCanvas, keepCopy: preserveCanvasInput,
   cardsUnchanged: fileCardsUnchanged, cardsWritten: fileCardsWritten,
-  moveAll: moveOpenCanvases, move: retargetOpenCanvas, stageLinks: stageCanvasLinks,
+  moveAll: moveOpenCanvases, move: retargetOpenCanvas, stageLinks: stageCanvasLinks, expectLinks: expectCanvasLinks,
 } = createSurfaceSaves((before, after, models) => {
   const moved = filePathMoves(before, after);
   if (!moved || !models.length || !models.every(text => canApplyFileMoves(text, moved))) return null;

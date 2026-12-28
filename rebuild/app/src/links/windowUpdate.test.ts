@@ -133,3 +133,155 @@ test.each(["canvas", "excalidraw"])("another window saves or preserves the only 
     }
   } finally { usePathPeers(undefined); vi.unstubAllGlobals(); }
 });
+
+test.each(["canvas", "excalidraw"])("discovers new %s paths and private edits during confirmation", async ext => {
+  vi.resetModules();
+  vi.stubGlobal("window", { setTimeout, clearTimeout });
+  const canvas = await import("../canvas/pending");
+  const drawing = await import("../drawing/pending");
+  const peerLinks = await import("./update");
+  const bus = localSaveBus();
+  const peer = { vault: { path: "" } } as Workspace;
+  let whileWaiting = () => {};
+  const inputs = listeners<[string]>();
+  await installPathBarrier({
+    hold() {}, release() {}, flush: async () => true, retarget() {}, discard() {},
+    surfaces: () => peerLinks.boardSnapshots(peer), watchSurfaces: inputs.on,
+  }, { bus, self: "popout" });
+  await installPathBarrier({
+    hold() {}, release() {}, flush: async () => true, retarget() {}, discard() {},
+    surfaces: () => { whileWaiting(); return []; },
+  }, { bus, self: "second" });
+  usePathPeers({ bus, self: "main", others: ["popout", "second"] });
+  const path = "New board." + ext, copy = "New board (conflicted copy 2026-12-28 0910)." + ext;
+  const plain = JSON.stringify({ [ext === "canvas" ? "nodes" : "elements"]: [{ type: "text", text: "plain" }] });
+  const linked = plain.replace("plain", "peer [[Old]]");
+  const ref = (path: string) => ({ path, name: path.replace(/\.md$/, "") });
+  try {
+    for (const when of ["index", "create", "private", "copy", "first board", "during index", "during peer", "during save", "private copy"]) {
+      const trigger = when === "first board" ? "Source.md" : "Source.canvas";
+      const existing = when.startsWith("during") ? [path] : [];
+      const before = ["Old.md", trigger, ...existing].map(ref), files = ["New.md", trigger, ...existing].map(ref);
+      const disk = new Map([[trigger, trigger.endsWith(".md") ? "[[Old]]" : '{"nodes":[{"type":"text","text":"[[Old]]"}]}']]);
+      if (existing.length) disk.set(path, plain);
+      const change = listeners<[string, string[]]>();
+      const ws = {
+        vault: { path: "", notes: files.filter(f => f.path.endsWith(".md")), fileRefs: () => files,
+          onDiskChange: change.on, onModified: listeners<[string]>().on, written() {} },
+        editors: { text: (file: string) => api.readNote(file), doc() {} },
+        onMove: () => () => {},
+      } as unknown as Workspace;
+      const heldPath = when === "private copy" ? copy : path;
+      const owner = (ext === "canvas" ? canvas.attachCanvas : drawing.attachDrawing)(heldPath);
+      let live = "";
+      const untrack = drawing.trackDrawing({ path: heldPath, liveText: () => live, save: async () => {} });
+      const edit = () => {
+        owner.setBase(plain);
+        if (ext === "excalidraw") live = "[[Old]]";
+        else { owner.setText(linked); owner.touch(); }
+      };
+      let indexed = false;
+      whileWaiting = () => {
+        if (when === "during peer" && indexed && !owner.dirty && !live) {
+          edit();
+          inputs.emit(path);
+        }
+      };
+      vi.mocked(api.readNote).mockImplementation(async file => disk.get(file)!);
+      vi.mocked(api.noteVersion).mockImplementation(async (_, file) => ({
+        text: disk.get(file)!, version: { mtime_ms: 1, size: 1, dev: 1, ino: 1 },
+      }));
+      vi.mocked(api.writeNote).mockImplementation(async (file, text) => { disk.set(file, text); });
+      vi.mocked(api.listFiles).mockImplementation(async () => {
+        indexed = !!disk.get(trigger)?.includes("[[New]]");
+        if (when === "during save" && indexed && (live || owner.dirty)) {
+          disk.set(path, linked);
+          live = "";
+          owner.drop();
+        }
+        if (when === "during index" && indexed && !owner.dirty && !live) edit();
+        return [...disk.keys()].filter(file => when !== "create" || file !== path).map(name => ({
+          name, path: name, is_dir: false, size: 1, mtime_ms: 1, ctime_ms: 1,
+        }));
+      });
+      const failed = vi.fn();
+      const ask = vi.fn(async () => {
+        disk.set(path, ["index", "create", "first board"].includes(when) ? linked : plain);
+        if (when === "private copy") disk.set(copy, plain);
+        if (when === "create") change.emit("create", [path]);
+        if (when === "copy") disk.set(copy, linked);
+        if (["private", "private copy", "during save"].includes(when)) edit();
+        return true;
+      });
+      try {
+        const count = await updateLinks(ws, "Old.md", "New.md", before, trigger.endsWith(".md") ? [trigger] : [],
+          { format: "shortest", wikilinks: true }, ask, failed);
+        const warn = ["private", "private copy", "copy", "during index", "during peer"].includes(when);
+        expect.soft(ask, when).toHaveBeenCalledWith(1, 1);
+        expect.soft(failed.mock.calls, when).toEqual(warn ? [[[path]]] : []);
+        expect.soft(disk.get(path), when).toBe(warn ? plain : linked.replace("Old", "New"));
+        expect.soft(count, when).toBe(warn ? 1 : 2);
+        if (when === "copy") expect.soft(disk.get(copy)).toBe(linked);
+        if (when === "private copy") expect.soft(disk.get(copy)).toBe(plain);
+        expect.soft(inputs.size).toBe(0);
+      } finally { untrack(); owner.drop(); owner.detach(); }
+    }
+  } finally { usePathPeers(undefined); vi.unstubAllGlobals(); }
+});
+
+test("a peer recognizes coalesced card and link writes but preserves a divergent edit", async () => {
+  vi.resetModules();
+  vi.stubGlobal("window", { setTimeout, clearTimeout });
+  const canvas = await import("../canvas/pending");
+  const peerLinks = await import("./update");
+  const peer = { vault: { path: "" } } as Workspace;
+  const bus = localSaveBus();
+  await installPathBarrier({
+    hold() {}, release() {}, flush: async () => true, retarget() {}, discard() {},
+    surfaces: () => peerLinks.boardSnapshots(peer), links: request => peerLinks.peerBoardLinks(peer, request),
+  }, { bus, self: "popout" });
+  usePathPeers({ bus, self: "main", others: ["popout"] });
+  const path = "Peer.canvas";
+  const base = '{"nodes":[{"id":"t","type":"text","text":"[[Old]]"},{"id":"f","type":"file","file":"Old.md"}]}';
+  const mine = base.replace("[[", "mine [[");
+  const ref = (path: string) => ({ path, name: path.replace(/\.md$/, "") });
+  const before = ["Old.md", path].map(ref), files = ["New.md", path].map(ref);
+  const ws = {
+    vault: { path: "", notes: [files[0]], fileRefs: () => files, written() {} },
+    editors: { text: (file: string) => api.readNote(file) }, onMove: () => () => {},
+  } as unknown as Workspace;
+  vi.mocked(api.listFiles).mockImplementation(async () => files.map(f => ({
+    ...f, is_dir: false, size: 1, mtime_ms: 1, ctime_ms: 1,
+  })));
+  try {
+    for (const divergent of [false, true]) {
+      const copies: string[] = [];
+      canvas.useCanvasCopies((_path, text) => { copies.push(text); return true; });
+      const owner = canvas.attachCanvas(path);
+      owner.setBase(base);
+      owner.setText(mine);
+      owner.touch();
+      let disk = base.replace("Old.md", "New.md");
+      if (divergent) disk = disk.replace("[[", "outside [[");
+      vi.mocked(api.readNote).mockImplementation(async () => disk);
+      vi.mocked(api.noteVersion).mockImplementation(async () => ({
+        text: disk, version: { mtime_ms: 1, size: 1, dev: 1, ino: 1 },
+      }));
+      vi.mocked(api.writeNote).mockImplementation(async (_file, text) => {
+        disk = text;
+        // The peer can observe this before the sender gets its write reply.
+        canvas.boardChanged(path, text);
+      });
+      const failed = vi.fn();
+      try {
+        expect(await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, null, failed)).toBe(1);
+        expect.soft(owner.base).toBe(disk);
+        expect.soft(copies).toEqual(divergent ? [mine] : []);
+        expect.soft(failed.mock.calls).toEqual(divergent ? [[[path]]] : []);
+        expect.soft(owner.dirty).toBe(!divergent);
+        if (!divergent) expect.soft(owner.text()).toBe(mine.replaceAll("Old", "New"));
+        expect.soft(disk).toBe((divergent ? base.replace("[[", "outside [[") : base).replaceAll("Old", "New"));
+      } finally { owner.drop(); owner.detach(); await Promise.resolve(); }
+    }
+  } finally { usePathPeers(undefined); vi.unstubAllGlobals(); }
+});

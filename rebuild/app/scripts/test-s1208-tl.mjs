@@ -449,3 +449,94 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
   check(await until(async () => (await board('TL/Branches.excalidraw')).elements[0].originalText.includes('[[TypedLonger]] [[TypedLonger]] more')),
     'the live link saves under the new name');
 });
+
+// A separate module graph runs the rename. Only the backend and window
+// bus are shared. Deliver the pop-out's batched watcher after completion.
+await withBrowser(async ({ run, send, on, press, chord, double, check }) => {
+  const until = async test => {
+    for (let i = 0; i < 60; i++) { if (await test()) return true; await sleep(50); }
+    return false;
+  };
+  let contextId;
+  const stop = on('Runtime.executionContextCreated', ({ context }) => {
+    if (context.auxData?.isDefault) contextId = context.id;
+  });
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const { localSaveBus } = await import('/src/vaultSwitch.ts');
+    const { installPathBarrier } = await import('/src/pathBarrier.ts');
+    const links = await import('/src/links/update.ts');
+    const { sourceVault } = await import('/src/vaultRoot.ts');
+    const bus = localSaveBus();
+    await installPathBarrier({ surfaces: () => links.boardSnapshots(ws), links: request => links.peerBoardLinks(ws, request) }, { bus, self: 'peer' });
+    window.peer = { api, bus, vault: sourceVault(), update: links.updateLinks };
+    await api.createNote('Old.md', '# Old');
+    await api.createNote('Peer.canvas', JSON.stringify({ nodes: [
+      { id: 't', type: 'text', text: 'Hello [[Old]]', x: 0, y: 0, width: 320, height: 160 },
+    ], edges: [] }));
+    await api.createNote('Peer.excalidraw', JSON.stringify({ type: 'excalidraw', version: 2, elements: [
+      { id: 't', type: 'text', x: 10, y: 10, width: 140, height: 28, text: '[[Old]]', originalText: '[[Old]]', fontSize: 20, fontFamily: 1 },
+    ], appState: {}, files: {} }));
+    await ws.vault.refreshFiles();
+    await ws.open('Peer.excalidraw');
+    await ws.open('Peer.canvas', { where: 'right' });
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    document.body.append(frame);
+  });
+  stop();
+  const disk = path => run(async path => JSON.parse(await peer.api.readNote(path)), path);
+  const element = async () => (await disk('Peer.excalidraw')).elements[0];
+  const card = async () => (await disk('Peer.canvas')).nodes[0];
+  const focus = selector => run(s => document.querySelector(s).focus(), selector);
+  check(await until(() => run(() => document.querySelector('.drawing-view text') && !!document.querySelector('[data-node-id="t"]'))), 'peer views mount');
+  await focus('.drawing-view');
+  await chord('a');
+  await press('ArrowRight');
+  check(await until(async () => (await element()).x === 11), 'peer nudge saves');
+  await double('[data-node-id="t"]');
+  check(await until(() => run(() => !!document.querySelector('.is-editing .cm-content'))), 'peer card editor opens');
+  await press('Home', 2);
+  await send('Input.insertText', { text: 'Saved ' });
+  check(await until(async () => (await card()).text === 'Saved Hello [[Old]]'), 'peer typing saves');
+  const rename = async () => {
+    const backend = parent.peer;
+    const load = path => import(parent.location.origin + '/src/' + path + '.ts');
+    const { api } = await load('api');
+    const { setBackendRoot, setPageVault } = await load('vaultRoot');
+    const { usePathPeers } = await load('pathBarrier');
+    const { updateLinks } = await load('links/update');
+    if (updateLinks === backend.update) throw Error('shared modules');
+    setBackendRoot(backend.vault);
+    setPageVault(backend.vault);
+    usePathPeers({ bus: backend.bus, self: 'main', others: ['peer'] });
+    for (const key of ['readNote', 'writeNote', 'noteVersion', 'listFiles']) api[key] = backend.api[key];
+    const ref = path => ({ path, name: path.replace(/\.md$/, '') });
+    const before = ['Old.md', 'Peer.canvas', 'Peer.excalidraw'].map(ref);
+    await backend.api.renamePath('Old.md', 'New.md');
+    const files = [ref('New.md'), ...before.slice(1)];
+    const ws = { vault: { notes: [files[0]], fileRefs: () => files, written() {} },
+      editors: { text: path => api.readNote(path) }, onMove: () => () => {} };
+    const failed = [];
+    const count = await updateLinks(ws, 'Old.md', 'New.md', before, [], { format: 'shortest', wikilinks: true },
+      async () => true, paths => failed.push(...paths));
+    return { count, failed };
+  };
+  const result = await send('Runtime.evaluate', { contextId, expression: '(' + rename + ')()', awaitPromise: true, returnByValue: true });
+  check(result.result.value?.count === 3 && !result.result.value.failed.length, 'main updates both files ' + JSON.stringify(result));
+  await run(() => {
+    ws.vault.written('Peer.canvas');
+    ws.vault.written('Peer.excalidraw');
+  });
+  check(await until(() => run(() => document.querySelector('.drawing-view text')?.textContent === '[[New]]')), 'peer displays renamed drawing');
+  await sleep(350);
+  check(await run(async () => !(await peer.api.listFiles()).some(f => f.path.startsWith('Peer (conflicted copy'))), 'delayed watcher creates no stale copy');
+  check(await run(() => document.querySelector('.is-editing .cm-content')?.textContent.includes('New')), 'peer card stays open with renamed link');
+  await press('Escape');
+  await focus('.canvas-view');
+  await chord('z');
+  check(await until(async () => (await card()).text === 'Hello [[New]]'), 'peer board undo removes typing and keeps rename');
+  await focus('.drawing-view');
+  await chord('z');
+  check(await until(async () => (await element()).x === 10 && (await element()).originalText === '[[New]]'), 'peer drawing undo removes nudge and keeps rename');
+});

@@ -12,6 +12,16 @@ None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voik
 
 None observed during the original app day. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
 
+### A saved card and undo history in a pop-out — fixed in r8
+
+Save a drawing nudge and a text card edit in a pop-out. Leave the card editor open. Accept Old → New in the main window, then deliver the pop-out's watcher events. On `d42bd877` the main window reported three changed links and no failures, but the pop-out created a conflicted copy with `[[Old]]`, closed the editor and lost both undo histories.
+
+In headless Chromium the editor now stays open with the renamed link. No copy appears. Ctrl+Z on the canvas removes the typing and Ctrl+Z on the drawing reverses the nudge. Both files retain `[[New]]`. A watcher arriving before the write reply also preserves a compatible pending edit. When another writer changed the board independently, Grove kept the divergent edit in a copy and reported the path.
+
+### A board created during confirmation — fixed in r8
+
+With the rename question open, duplicate a linked board or create a blank board and start typing `[[Old]]` in another window. Previously the original file list excluded the new path. Accepting now updates a saved board, including the first board in a vault. Grove reports a link that remains private to the other window or survives in a new conflicted copy. The window tests cover both formats, including typing while the file index or another peer is responding.
+
 ### A save or conflicted copy in another window — fixed in r7
 
 Rename Old to New while a plain canvas or drawing is open in a pop-out. Let another file trigger the question. Add `[[Old]]` in the pop-out, save and accept. On `984dc19a` only the other file changed and there was no warning. Both saved files now contain `[[New]]`. Declining leaves both alone. The same check covers a save during the first read or the last write.

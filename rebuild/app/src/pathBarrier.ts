@@ -2,6 +2,7 @@
 // saves of that path first. Holds are per page, so a pop-out would otherwise
 // write the old path back after this window moved or trashed it.
 
+import type { BoardLinkRequest } from "./links/update";
 import { retryDelay } from "./fileSave";
 import { beginHoldDrain } from "./holdDrain";
 import { trackWork } from "./editGate";
@@ -23,6 +24,8 @@ export interface SurfaceSnapshot { path: string; text: string; copy?: boolean }
 export interface PathOps {
   /** Markdown fields still private to this page, including copies awaiting publication. */
   surfaces?(): SurfaceSnapshot[];
+  watchSurfaces?(changed: (path: string) => void): () => void;
+  links?(request: BoardLinkRequest): Promise<SurfaceSnapshot[]>;
   hold(under: (path: string) => boolean): void;
   release(under: (path: string) => boolean): void;
   flush(under: (path: string) => boolean): Promise<boolean>;
@@ -41,6 +44,9 @@ export interface PathOps {
 interface PathBody {
   vault?: string;
   rows?: SurfaceSnapshot[];
+  links?: BoardLinkRequest;
+  watch?: boolean;
+  stop?: boolean;
   id?: string;
   from?: string;
   label?: string;
@@ -153,31 +159,37 @@ async function finishPeers(io: SwitchIo, id: string, ok: boolean, to: string | n
 }
 
 /** Ask without holding paths or finishing live input. Null means this is the only window. */
-export async function peerSurfaces(): Promise<SurfaceSnapshot[] | null> {
+export async function peerSurfaces(links?: BoardLinkRequest, changed?: (path: string) => void): Promise<SurfaceSnapshot[] | null> {
   const io = await currentPeers();
   if (io === "local") return null;
   if (!io) throw new Error("Could not list the other windows");
   const id = `${io.self}-${Date.now()}-${Math.random()}`;
   const pending = new Set(io.others);
+  const watch = !!changed && pending.size > 1;
   const rows: SurfaceSnapshot[] = [];
+  let failed = false;
   let finish!: () => void;
   const done = new Promise<void>(resolve => { finish = resolve; });
   const stop = await io.bus.listen(SURFACE_REPLY, payload => {
     const body = bodyOf(payload);
-    if (body.id !== id || !body.label || !body.rows || !pending.delete(body.label)) return;
+    if (body.id !== id || !body.label) return;
+    if (body.path) { changed?.(body.path); return; }
+    if (!body.rows || !pending.delete(body.label)) return;
+    if (body.ok === false) failed = true;
     for (const row of body.rows) rows.push(row);
     if (!pending.size) finish();
   });
   const timer = timerHost().setTimeout(finish, PEER_WAIT_MS);
   try {
-    await io.bus.emit(SURFACES, { id, from: io.self, vault: sourceVault() });
+    await io.bus.emit(SURFACES, { id, from: io.self, vault: sourceVault(), links, watch });
     await done;
     if (pending.size) await dropDeparted(io, pending);
-    if (pending.size) throw new Error("Could not check pending links in another window");
+    if (pending.size || failed) throw new Error("Could not check pending links in another window");
     return rows;
   } finally {
     timerHost().clearTimeout(timer);
     stop();
+    if (watch) void io.bus.emit(SURFACES, { id, from: io.self, stop: true }).catch(() => {});
   }
 }
 
@@ -260,11 +272,30 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
     held.get(id)?.untrack();
     held.delete(id);
   };
-  await bus.listen(SURFACES, payload => {
-    const { id, from, vault } = bodyOf(payload);
+  const watching = new Map<string, () => void>();
+  await bus.listen(SURFACES, async payload => {
+    const { id, from, vault, links, watch, stop } = bodyOf(payload);
     if (!id || from === self) return;
-    const rows = vault === sourceVault() ? ops.surfaces?.() ?? [] : [];
-    void bus.emit(SURFACE_REPLY, { id, label: self, rows });
+    if (stop) { watching.get(id)?.(); return; }
+    try {
+      // Another window may take longer to answer. Invalidate our reply
+      // on the first private edit, even if it has no disk event yet.
+      if (watch && ops.watchSurfaces && vault === sourceVault()) {
+        const end = () => { watching.delete(id); clearTimeout(timer); unsubscribe(); };
+        const timer = setTimeout(end, PEER_WAIT_MS);
+        const unsubscribe = ops.watchSurfaces(path => {
+          end();
+          void bus.emit(SURFACE_REPLY, { id, label: self, path });
+        });
+        watching.set(id, end);
+      }
+      const copies = links && vault === sourceVault() ? await ops.links?.(links) : undefined;
+      const rows = vault === sourceVault() ? ops.surfaces?.() ?? [] : [];
+      if (copies) rows.push(...copies);
+      await bus.emit(SURFACE_REPLY, { id, label: self, rows });
+    } catch {
+      void bus.emit(SURFACE_REPLY, { id, label: self, rows: [], ok: false });
+    }
   });
   await bus.listen(HOLD, (payload) => {
     const body = bodyOf(payload);

@@ -4,6 +4,7 @@ import { markdownLanguage } from "@codemirror/lang-markdown";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { api } from "../api";
+import { surfaceEdits } from "../surfaceSaves";
 import { pageOwnsDisk } from "../vaultRoot";
 import { keepCanvasCopy } from "../fileOps";
 import { editsFrozen } from "../editGate";
@@ -151,6 +152,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     historyButtons();
     owned.setText(next);
     owned.touch();
+    surfaceEdits.emit(owned.path());
     if (drawNow) draw();
     else if (rebased) redraw();
   }

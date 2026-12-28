@@ -9,8 +9,8 @@ import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { peerSurfaces, type SurfaceSnapshot } from "../pathBarrier";
 import { pathHeld } from "../holdDrain";
-import { onCanvasCopy, retargetOpenCanvas, sendingCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
-import { liveDrawingTexts, moveOpenDrawing, onDrawingCopy, sendingDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
+import { expectCanvasLinks, onCanvasCopy, retargetOpenCanvas, sendingCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
+import { expectDrawingLinks, liveDrawingTexts, moveOpenDrawing, onDrawingCopy, sendingDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
 import { onSurfaceSave } from "../surfaceSaves";
 import { writesSealed } from "../saveSeal";
@@ -66,32 +66,72 @@ export function watchBoardPaths(ws: Workspace, changed: (path: string) => void, 
   return () => { stop?.(); modified?.(); saved(); };
 }
 
+function visitMarkdown(path: string, text: string, add: (markdown: string) => void) {
+  const visit = /\.canvas$/i.test(path) ? rewriteCanvasLinks : rewriteDrawingLinks;
+  visit(text, markdown => {
+    if (markdown.includes("[[") || markdown.includes("](")) add(markdown);
+    return { text: markdown, count: 0 };
+  });
+}
+
 /** Send only link-bearing Markdown, never the drawing's embedded images.
  * The other page can report an outstanding edit without ending live input. */
 export function boardSnapshots(ws: Workspace): SurfaceSnapshot[] {
   const rows: SurfaceSnapshot[] = [];
-  const add = (path: string, text: string, copy = false) => {
-    if (text.includes("[[") || text.includes("](")) rows.push({ path, text, copy });
-  };
-  const fields = (path: string, text: string, copy = false) => {
-    const visit = /\.canvas$/i.test(path) ? rewriteCanvasLinks : rewriteDrawingLinks;
-    visit(text, markdown => {
-      add(path, markdown, copy);
-      return { text: markdown, count: 0 };
-    });
-  };
+  const fields = (path: string, text: string, copy = false) =>
+    visitMarkdown(path, text, markdown => rows.push({ path, text: markdown, copy }));
   for (const { path, text } of [...snapshotCanvases(), ...snapshotDrawings()]) {
     fields(path, text);
     const sending = /\.canvas$/i.test(path) ? sendingCanvas(path) : sendingDrawing(path);
     if (sending !== null && sending !== text) fields(path, sending);
   }
-  for (const { path, text } of liveDrawingTexts()) add(path, text);
+  for (const { path, text } of liveDrawingTexts()) {
+    if (text.includes("[[") || text.includes("](")) rows.push({ path, text });
+  }
   // Registration replays the branches still being kept.
   watchBoardCopies(ws, (path, text) => fields(path, text, true))();
   return rows;
 }
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
+
+// Send path resolution once per batch, never the board JSON or image data.
+// Most files stayed put and need just one path on the wire.
+export interface BoardLinkRequest {
+  id: string;
+  plan?: { paths: (string | [string, string])[]; pairs: MovePair[]; boards: BoardSource[]; style: LinkStyle };
+}
+
+const batches = new Map<string, (confirm: boolean) => Promise<SurfaceSnapshot[]>>();
+
+export async function peerBoardLinks(ws: Workspace, { id, plan }: BoardLinkRequest): Promise<SurfaceSnapshot[]> {
+  if (!plan) return batches.get(id)?.(true) ?? [];
+  const at = new Map(plan.paths.map(row => typeof row === "string" ? [row, row] : row));
+  const before = [...at.keys()].map(path => ({ path, name: noteName(path) }));
+  const after = moveFiles(before, path => at.get(path)!);
+  const moves = movesFor(plan.pairs, before, after.filter(n => isNoteFile(n.path)), after);
+  const finishes = plan.boards.map(({ kind, src, path }) => {
+    const expect = kind === "canvas" ? expectCanvasLinks : expectDrawingLinks;
+    return expect(path, surfaceChange(kind, src, path, moves, plan.style, { before, after, at }));
+  });
+  // A genuine conflict may have finished publishing before the last
+  // snapshot and still be absent from the initiator's file list.
+  const copies: SurfaceSnapshot[] = [];
+  const stop = watchBoardCopies(ws, (path, text) => {
+    visitMarkdown(path, text, markdown => copies.push({ path, text: markdown, copy: true }));
+  });
+  // An initiator that vanishes cannot leave future reads expecting a rename.
+  const timer = setTimeout(() => void batches.get(id)?.(false), 60_000);
+  batches.set(id, async confirm => {
+    batches.delete(id);
+    clearTimeout(timer);
+    try {
+      await Promise.all(finishes.map(finish => finish(confirm)));
+      return copies;
+    } finally { stop(); }
+  });
+  return [];
+}
 
 /** What `rewriteLinks` takes: notes resolve among the notes, other files among every file. */
 function movesFor(pairs: readonly MovePair[], before: NoteRef[], notesAfter: NoteRef[], filesAfter: NoteRef[]): LinkMoves[] {
@@ -268,6 +308,20 @@ export async function updateLinks(
     for (const [path, at] of was) changed.set(later(path), at);
   });
   const dirty = new Set<BoardSource>();
+  // A create can first appear in a save, live input, a watcher, or the
+  // index. Register it once and inspect disk even if the edit was private.
+  const discover = (path: string) => {
+    const kind = surfaceKind(path);
+    if (!kind) return;
+    const known = byPath.get(path);
+    if (known) return known;
+    if (originalBoard(path) !== path) return;
+    const board = { src: path, path, kind };
+    boards.push(board);
+    byPath.set(path, board);
+    dirty.add(board);
+    return board;
+  };
   const label = `the links to “${noteName(to)}”`;
   const missed: string[] = [];
   let untrack = ask ? null : trackWork(label);
@@ -439,26 +493,27 @@ export async function updateLinks(
   // pre-move scan. Report any affected copy alongside the original file.
   const copied = new Map<BoardSource, number>();
   const copiedBranch = (path: string, text: string) => {
-    const n = byPath.get(path);
+    const n = discover(path);
     if (!n) return;
     const r = rewriteBoard(n, text);
     if (r.count || "unsafe" in r) copied.set(n, r.count);
   };
   const stopSaves = onSurfaceSave((path, text) => {
-    const board = byPath.get(path);
+    const board = discover(path);
     if (board) saved.set(board, text);
+    else copiedBranch(originalBoard(path), text);
   });
   const stopCopies = watchBoardCopies(ws, copiedBranch);
   const newCopies = new Map<string, BoardSource>();
   const seenCopies = new Set<string>();
   const created = (path: string, kept: string) => {
     if (byPath.has(kept)) return; // already in the pre-move scan
-    const board = byPath.get(path) ?? byPath.get(swap(path));
+    const board = discover(path);
     if (board) newCopies.set(kept, board);
   };
   const stopPaths = watchBoardPaths(ws, path => {
     changed.set(path, ++changes);
-    const board = byPath.get(path);
+    const board = discover(path);
     if (board) dirty.add(board);
   }, created);
   try {
@@ -522,9 +577,21 @@ export async function updateLinks(
     };
 
     // A peer's create can already be indexed while its watcher event
-    // and the next file list are still outstanding. Read new copies only.
+    // and the next file list are still outstanding.
     const remote = new Map<BoardSource, number>();
     let shared = false;
+    const sample = (rows: SurfaceSnapshot[]) => {
+      const branches = new Map<BoardSource, number>();
+      for (const { path, text, copy } of rows) {
+        const board = byPath.get(path) ?? byPath.get(swap(path)) ?? discover(path);
+        const n = board ?? discover(originalBoard(path));
+        if (!n) continue;
+        const r = rewriteBoard(n, text, true);
+        const found = copy || !board ? branches : remote;
+        if (r.count || "unsafe" in r) found.set(n, r.count + (found.get(n) ?? 0));
+      }
+      for (const [n, count] of branches) copied.set(n, count);
+    };
     const collect = async () => {
       // Clear each mark before awaiting its read. A save overtaking
       // that read, or another create during it, enqueues fresh work.
@@ -546,43 +613,43 @@ export async function updateLinks(
       // Sample peers and the index last: more branches can appear
       // while a changed board is being re-read.
       const peers = await peerSurfaces();
-      remote.clear();
-      const branches = new Map<BoardSource, number>();
-      for (const { path, text, copy } of peers ?? []) {
-        const n = byPath.get(path) ?? byPath.get(swap(path));
-        if (!n) continue;
-        const r = rewriteBoard(n, text, true);
-        const found = copy ? branches : remote;
-        if (r.count || "unsafe" in r) found.set(n, r.count + (found.get(n) ?? 0));
-      }
-      // A branch outlives its pending snapshot. Do not count a second
-      // reply about the same journaled copy twice.
-      for (const [n, count] of branches) copied.set(n, count);
       shared ||= peers !== null;
-      for (const { path } of shared ? await api.listFiles() : checkFiles()) {
+      for (const file of shared ? await api.listFiles() : checkFiles()) {
+        if ("is_dir" in file && file.is_dir) continue;
+        const { path } = file;
+        if (!surfaceKind(path) || byPath.has(path)) continue;
         const source = originalBoard(path);
-        if (path !== source && !seenCopies.has(path)) created(source, path);
+        if (path === source) discover(path);
+        else if (!seenCopies.has(path)) created(source, path);
       }
+      // A private link disappearing across the index read may just have
+      // saved. Verify those paths even if the watcher has yet to fire.
+      if (peers) sample(peers);
+      const earlier = [...remote.keys()];
+      remote.clear();
+      if (peers) sample(await peerSurfaces(undefined, path => {
+        const n = discover(originalBoard(path));
+        if (n) dirty.add(n);
+      }) ?? []);
+      for (const n of earlier) if (!remote.has(n)) dirty.add(n);
     };
     const collectLocal = () => {
       for (const { path, text } of [...snapshotCanvases(), ...snapshotDrawings()]) {
-        const n = byPath.get(path);
-        if (!n) continue;
-        consider(n, text);
-        const sending = n.kind === "canvas" ? sendingCanvas(path) : sendingDrawing(path);
-        if (sending !== null && sending !== text) consider(n, sending);
+        const n = discover(path);
+        const check = (value: string) => n ? consider(n, value) : copiedBranch(originalBoard(path), value);
+        check(text);
+        const sending = surfaceKind(path) === "canvas" ? sendingCanvas(path) : sendingDrawing(path);
+        if (sending !== null && sending !== text) check(sending);
       }
       for (const { path, text } of liveDrawingTexts()) {
-        const n = byPath.get(path);
+        const n = discover(path);
         if (n) consider(n, text, true);
+        else sample([{ path, text, copy: true }]);
       }
       for (const [n, text] of saved) consider(n, text);
       saved.clear();
     };
-    if (boards.length) {
-      do { await collect(); } while (dirty.size || newCopies.size);
-    }
-    collectLocal();
+    do { await collect(); collectLocal(); } while (dirty.size || newCopies.size);
     for (const [board, count] of [...copied, ...remote]) {
       if (!count || boardEdits.has(board) || unread.includes(board.path)) continue;
       boardEdits.add(board);
@@ -612,15 +679,30 @@ export async function updateLinks(
     // Check again after each group of writes. If a user puts an old
     // link back on a board already updated, report it and keep their edit.
     collectLocal();
-    if (boards.length) do {
-      for (const n of boardEdits) {
-        written += await writeBoard(n);
-        processed.add(n);
-        slice = await breathe(slice);
+    do {
+      if (boardEdits.size) {
+        while (isMoving()) await movesSettled();
+        // A pop-out may have opened while confirmation was up.
+        if (!shared && ask) shared = await peerSurfaces() !== null;
+        const at = generation;
+        const id = shared ? `${Date.now()}-${Math.random()}` : null;
+        try {
+          if (id) await peerSurfaces({ id, plan: {
+            paths: before.map(({ path }) => keep.at.get(path) === path ? path : [path, keep.at.get(path)!]),
+            pairs, boards: [...boardEdits], style,
+          } });
+          for (const n of boardEdits) {
+            if (at !== generation || isMoving()) break; // rebuild the plan after a later move
+            written += await writeBoard(n);
+            processed.add(n);
+            boardEdits.delete(n);
+            slice = await breathe(slice);
+          }
+        } finally {
+          if (id) sample(await peerSurfaces({ id }) ?? []);
+        }
       }
-      boardEdits.clear();
-      do { await collect(); } while (dirty.size || newCopies.size);
-      collectLocal();
+      do { await collect(); collectLocal(); } while (dirty.size || newCopies.size);
     } while (boardEdits.size);
     missed.push(...unread);
     for (const board of [...copied.keys(), ...remote.keys()]) missed.push(board.path);

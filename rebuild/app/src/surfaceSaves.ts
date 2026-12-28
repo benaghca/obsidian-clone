@@ -1,5 +1,6 @@
 // Canvas and drawing views share a checked writer per path. The disk base belongs
 // to every split, so a fresh read must reach all of them before that base advances.
+import { listeners } from "./listeners";
 import { api } from "./api";
 import { createOwnedSaves, type OwnedHandle } from "./ownedSave";
 import { pageOwnsDisk } from "./vaultRoot";
@@ -21,6 +22,9 @@ interface BoardRead { waiting: { take: (text: string) => void; failed: () => voi
 const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 const matches = (base: string | null, disk: string) => base !== null && (base === disk || plain(base) === plain(disk));
 
+// Private input can change after a peer snapshot and before a save.
+export const surfaceEdits = listeners<[string]>();
+
 // A checked save can finish while rename discovery awaits another file.
 // The owner can detach before anyone receives a vault notification.
 type Saved = (path: string, text: string, kept?: string) => void;
@@ -39,7 +43,10 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     loaded: reconcile,
     postpone: path => staged.has(path),
     settled: resumeReads,
-    written(path, text, kept) { for (const listen of saves) listen(path, text, kept); },
+    written(path, text, kept) {
+      surfaceEdits.emit(path);
+      for (const listen of saves) listen(path, text, kept);
+    },
     conflict: (path, disk) => reconcile(path, disk) ? owned.held(path) : null,
   });
   let copier: KeepCopy | null = null;
@@ -60,6 +67,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
   function keepCopy(path: string, text: string) {
     if (!copier) throw new Error(`No place to keep the unsaved edits of ${path}`);
     const result = copier(path, text);
+    surfaceEdits.emit(path);
     for (const listen of listeners) listen(path, text);
     return result;
   }
@@ -67,6 +75,33 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
   function move(path: string, change: Change) {
     owned.rewrite(path, change);
     for (const view of [...open]) if (view.path === path) view.move?.(change);
+  }
+
+  // A peer announces accepted link changes before sending any checked
+  // writes. Either the watcher or a conflicting save can see the result
+  // first. Only an exact change of our own base can advance it in place.
+  const expected = new Map<string, Set<Change>>();
+  function expectLinks(path: string, change: Change) {
+    const changes = expected.get(path) ?? new Set<Change>();
+    changes.add(change);
+    expected.set(path, changes);
+    return async (confirm: boolean) => {
+      try {
+        // Don't wait for the batched watcher. Finish reconciliation (and
+        // expose any divergent branch) before answering the last snapshot.
+        if (confirm && owned.base(path) !== null) await new Promise<void>((resolve, reject) => {
+          read(path, disk => {
+            try {
+              if (pageOwnsDisk() && owned.base(path) !== null) reconcile(path, disk);
+              resolve();
+            } catch (err) { reject(err); }
+          }, () => reject(new Error(`Could not verify ${path}`)));
+        });
+      } finally {
+        changes.delete(change);
+        if (!changes.size) expected.delete(path);
+      }
+    };
   }
 
   // A file-card move can be applied to local edits and history. For any other
@@ -82,6 +117,20 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     const pending = owned.held(path);
     const models = owned.models(path);
     if (pending !== null) models.push(pending);
+    if (base !== null) for (const links of expected.get(path) ?? []) {
+      const next = links(base);
+      if (next === null) continue;
+      // The watcher may coalesce the separate file-card and link writes.
+      if (!matches(next, disk)) {
+        const cards = fileMoves?.(plain(next), plain(disk), models);
+        if (!cards) continue;
+        move(path, cards);
+      }
+      move(path, links);
+      owned.setBase(path, disk);
+      owned.adoptUnread(path, disk);
+      return true;
+    }
     const change = base === null ? null : fileMoves?.(plain(base), plain(disk), models);
     if (change) {
       move(path, change);
@@ -294,7 +343,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     return owned.pending(which) || [...branches].some(b => which(b.path));
   }
   return {
-    attach, track, holdWrite, save, commitScene, cardsUnchanged, cardsWritten, move, moveAll, useCopies, reconcile, read, check, load, stageLinks,
+    attach, track, holdWrite, save, commitScene, cardsUnchanged, cardsWritten, move, moveAll, useCopies, reconcile, read, check, load, stageLinks, expectLinks,
     hold, release, retarget, discard, pending, snapshot, onCopy, keepCopy, liveTexts, sending: owned.sending,
   };
 }

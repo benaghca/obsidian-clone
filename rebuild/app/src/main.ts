@@ -38,11 +38,12 @@ import { fileSettings, followBoardMove, followOutside, holdOutside, keepCanvasCo
 import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
+import { surfaceEdits } from "./surfaceSaves";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, setBoardCopier, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
-import { boardSnapshots, linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
+import { boardSnapshots, peerBoardLinks, linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { listenToPdfFrames } from "./pdfPlace";
@@ -684,6 +685,8 @@ if (isTauri) {
   }).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
     surfaces: () => boardSnapshots(ws),
+    watchSurfaces: surfaceEdits.on,
+    links: request => peerBoardLinks(ws, request),
     hold(under) {
       ws.editors.hold(under);
       holdCanvases(under);

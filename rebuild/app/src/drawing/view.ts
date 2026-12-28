@@ -5,6 +5,7 @@
 // change paints the whole drawing; an edit repaints only the elements it
 // touched. Edits save through write_note after a short pause, like a canvas.
 
+import { surfaceEdits } from "../surfaceSaves";
 import { keepCanvasCopy } from "../fileOps";
 import { drawingViewports } from "../canvas/viewports";
 import { deliverForeignChange } from "../vaultRoot";
@@ -282,6 +283,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     }
     const next = serializeScene(scene);
     const accepted = commitDrawing(owned, textSeen, next);
+    surfaceEdits.emit(owned.path());
     if (accepted === next) textSeen = next;
     else replace(accepted);
   }
@@ -302,6 +304,9 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     return [viewW / 2 + (p[0] - s.cx) * s.scale, viewH / 2 + (p[1] - s.cy) * s.scale];
   };
 
+  el.addEventListener("input", event => {
+    if ((event.target as Element).matches(".drawing-text-editor")) surfaceEdits.emit(owned.path());
+  });
   const editor = drawingEditor({
     el,
     scene: () => scene,
