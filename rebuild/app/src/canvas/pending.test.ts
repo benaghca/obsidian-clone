@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api";
 import { resetHandoffForTests } from "../vaultWrite";
 import { retargetFileCards } from "./document";
-import { attachCanvas, boardChanged, checkBoard, discardCanvases, readBoard, moveOpenCanvases, snapshotCanvases, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, boardChanged, checkBoard, discardCanvases, readBoard, moveOpenCanvases, snapshotCanvases, stageCanvasLinks, trackCanvas, useCanvasCopies } from "./pending";
 
 vi.mock("../api", () => ({ isTauri: false, api: { readNote: vi.fn(), writeNote: vi.fn() } }));
 vi.mock("../vaultRoot", async (load) => ({ ...(await load<object>()), pageOwnsDisk: () => true }));
@@ -231,4 +231,37 @@ test("two splits' first reads of one board, answered in the order they were sent
   await new Promise((resolve) => setTimeout(resolve, 60));
   expect(shown).toEqual([[board("first")], [board("first")]]);
   expect(reads).toBeLessThanOrEqual(2);
+});
+
+test("a rename retries from the reconciled disk and an older split read cannot undo it", async () => {
+  const path = "Links.canvas";
+  vi.mocked(api.writeNote).mockClear();
+  const initial = board("[[Old]]"), outside = board("[[Old]]", "outside");
+  const change = (text: string) => text.replace("[[Old]]", "[[New]]");
+  disk.set(path, initial);
+  const { view, owned } = open(path);
+  let late = (_text: string) => {};
+  const took = vi.fn();
+  vi.mocked(api.readNote).mockImplementationOnce(() => new Promise<string>(resolve => { late = resolve; }));
+  readBoard(path, took);
+  const failed = stageCanvasLinks(path, outside, change(outside), change);
+  expect(view.replace).toHaveBeenCalledWith(outside, initial);
+  owned.setText(board("[[Old]]", "outside", "typed"));
+  owned.touch();
+  expect(snapshotCanvases()[0].base).toBe(outside);
+  expect(await owned.flush()).toBe(false);
+  expect(api.writeNote).not.toHaveBeenCalled();
+  vi.mocked(api.readNote).mockImplementation(async () => disk.get(path)!);
+  failed?.(false);
+  expect(view.move).not.toHaveBeenCalled();
+  const success = stageCanvasLinks(path, outside, change(outside), change);
+  disk.set(path, change(outside));
+  success?.(true);
+  late(initial);
+  await vi.waitFor(() => expect(took).toHaveBeenCalledWith(change(outside)));
+  expect(took).toHaveBeenCalledTimes(1);
+  expect(view.move).toHaveBeenCalledOnce();
+  expect(snapshotCanvases()[0].base).toBe(change(outside));
+  expect(await owned.flush()).toBe(true);
+  expect(disk.get(path)).toBe(board("[[New]]", "outside", "typed"));
 });

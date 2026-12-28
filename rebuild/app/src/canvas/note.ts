@@ -1,4 +1,7 @@
 import { EditorView } from "@codemirror/view";
+// The headless canvas-notes script imports this copy. The package's dist file
+// imports `@codemirror/state` by a bare name, which the page cannot resolve.
+export { EditorView };
 import { isCardControl } from "./controls";
 import { embedPart } from "../editor/embeds";
 import { h } from "../shell/dom";

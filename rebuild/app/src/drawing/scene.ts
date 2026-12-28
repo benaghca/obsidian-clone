@@ -242,6 +242,21 @@ class ElementView {
   get name() { return strOrNull(this.raw.name); }
 }
 
+/** Rewrite a text element's stored `text` and `originalText`. Other keys stay as they are. */
+export function rewriteStoredText(raw: JsonObject, apply: (text: string) => string): boolean {
+  if (raw.type !== "text") return false;
+  let changed = false;
+  for (const key of ["text", "originalText"] as const) {
+    const value = raw[key];
+    if (typeof value !== "string") continue;
+    const next = apply(value);
+    if (next === value) continue;
+    raw[key] = next;
+    changed = true;
+  }
+  return changed;
+}
+
 /** The typed view of one raw element record, or null if it has no string id and type. */
 export function viewElement(raw: unknown, slot: number): DrawingElement | null {
   if (!isObject(raw) || typeof raw.id !== "string" || typeof raw.type !== "string") return null;

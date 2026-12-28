@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { elementFrame, resizeFrame } from "./geometry";
 import { DrawingHistory } from "./history";
 import { restacked, type Restack } from "./order";
-import { type DrawingElement, findElement, parseScene, serializeScene, type LinearElement, type Scene, type TextElement } from "./scene";
+import { type DrawingElement, findElement, parseScene, rewriteStoredText, serializeScene, type LinearElement, type Scene, type TextElement } from "./scene";
 import { resizedPatch } from "./transform";
 
 const stamp = () => {
@@ -261,5 +261,41 @@ describe("stacking order (S1208 TF)", () => {
     cancelled.reorder(restacked(scene.elements, new Set(["a"]), "back", owner)!);
     cancelled.cancel();
     expect(order()).toBe("m b a");
+  });
+
+  it("a link rewrite stays in undo and in a gesture still open (S1208 TL)", () => {
+    const parsed = parseScene(JSON.stringify({
+      type: "excalidraw", version: 2,
+      elements: [
+        { id: "t", type: "text", text: "[[Old]]", originalText: "[[Old]]", x: 0, y: 0 },
+        { id: "r", type: "rectangle", text: "[[Old]]", x: 0, y: 0 },
+      ],
+    }));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const scene = parsed.scene;
+    const history = new DrawingHistory(stamp());
+    const apply = (text: string) => text.replaceAll("[[Old]]", "[[New]]");
+    const rect = findElement(scene, "r")!;
+    expect(rewriteStoredText(rect.raw, apply)).toBe(false);
+    expect(rect.raw.text).toBe("[[Old]]");
+    const tx = history.begin(scene, ["t"]);
+    tx.preview("t", { x: 5 });
+    expect(tx.commit(["t"])).toBe(true);
+    history.rewriteText(apply);
+    expect((findElement(scene, "t") as TextElement).text).toBe("[[Old]]");
+    history.undo(scene);
+    expect((findElement(scene, "t") as TextElement).text).toBe("[[New]]");
+    expect((findElement(scene, "t") as TextElement).originalText).toBe("[[New]]");
+    expect(findElement(scene, "t")!.x).toBe(0);
+    history.redo(scene);
+    expect((findElement(scene, "t") as TextElement).text).toBe("[[New]]");
+    expect(findElement(scene, "t")!.x).toBe(5);
+    const live = history.begin(scene, []);
+    live.preview("t", { text: "[[Old]] typed", originalText: "[[Old]] typed" });
+    history.rewriteText(apply);
+    expect(live.commit(["t"])).toBe(true);
+    expect((findElement(scene, "t") as TextElement).text).toBe("[[New]] typed");
+    history.undo(scene);
+    expect((findElement(scene, "t") as TextElement).originalText).toBe("[[New]]");
   });
 });

@@ -5,16 +5,18 @@
 // change paints the whole drawing; an edit repaints only the elements it
 // touched. Edits save through write_note after a short pause, like a canvas.
 
-import { api } from "../api";
+import { surfaceEdits } from "../surfaceSaves";
+import { keepCanvasCopy } from "../fileOps";
 import { drawingViewports } from "../canvas/viewports";
 import { deliverForeignChange } from "../vaultRoot";
 import { editsFrozen } from "../editGate";
+import type { SurfaceChange } from "../links/surface";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Tab } from "../tabs";
 import type { Workspace } from "../workspace";
 import { drawingEditor } from "./editor";
-import { attachDrawing } from "./pending";
+import { attachDrawing, checkDrawing, commitDrawing, loadDrawing, trackDrawing, useDrawingCopies } from "./pending";
 import { openDrawingImages, renderDrawing, type DrawingPicture } from "./render";
 import { findElement, parseScene, serializeScene, type Point, type Scene } from "./scene";
 
@@ -31,6 +33,7 @@ const toolbarRoom = (width: number) => (width <= 349 ? 120 : width <= 455 ? 88 :
 const clampScale = (scale: number) => Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
 
 export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
+  useDrawingCopies((file, text) => keepCanvasCopy(ws, file, text));
   const prefix = `dw${++prefixes}`;
   const world = h("div", { class: "drawing-world" });
   const message = h("div", { class: "drawing-message" });
@@ -50,14 +53,11 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
   let painting = false;
   let textSeen = "";
   let darkSeen = false;
-  let loadGen = 0;
   let chunkGen = 0;
   let parseTimer = 0;
   let chunkTimer = 0;
   let gone = false;
   let patches = 0;
-  // Texts this tab wrote lately: a watcher event that reads one back is our own save.
-  const ours: string[] = [];
   const patchDefs = new Map<string, Element>();
   let space = false;
   let cancelDrag: (() => void) | undefined;
@@ -254,19 +254,19 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     for (const e of scene.elements) { const node = drawn.get(e.id); if (node) svg.append(node); }
   }
 
-  // The editor is created just below and fills this in. A gesture still in progress waits.
-  const gate = { busy: () => false, prepare: (): string | null => null };
-  // Filled in once the editor exists. A clean sibling copies the saved scene
-  // into its own model; the writing view is not called.
-  let takeSibling = (_text: string) => {};
   const owned = attachDrawing(path, {
-    postpone: () => gate.busy(),
-    prepare: () => gate.prepare(),
-    adopt: (text) => takeSibling(text),
-    begin: (text) => {
-      textSeen = text;
-      ours.push(text);
-      if (ours.length > 4) ours.shift();
+    current: () => scene ? textSeen : null,
+    postpone: () => editor.busy,
+    prepare: () => {
+      // Finishing text invokes changed(). A clean scene, including one with
+      // saved undo steps, must not queue a new write just because we flush.
+      editor.endLive();
+      return null;
+    },
+    adopt(text) {
+      // A sibling can save while this split still has an active textarea.
+      editor.endLive();
+      replace(owned.dirty ? owned.text() : text);
     },
     onWrote: () => { ws.vault.written(owned.path()); },
   });
@@ -281,12 +281,16 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       mount(accepted, darkSeen);
       return;
     }
-    owned.setText(serializeScene(scene));
-    owned.touch();
+    const next = serializeScene(scene);
+    const accepted = commitDrawing(owned, textSeen, next);
+    surfaceEdits.emit(owned.path());
+    if (accepted === next) textSeen = next;
+    else replace(accepted);
   }
 
   function persist(): Promise<boolean> {
     if (gone || !scene) return Promise.resolve(true);
+    editor.endLive();
     return owned.flush();
   }
 
@@ -300,6 +304,9 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     return [viewW / 2 + (p[0] - s.cx) * s.scale, viewH / 2 + (p[1] - s.cy) * s.scale];
   };
 
+  el.addEventListener("input", event => {
+    if ((event.target as Element).matches(".drawing-text-editor")) surfaceEdits.emit(owned.path());
+  });
   const editor = drawingEditor({
     el,
     scene: () => scene,
@@ -313,53 +320,25 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     filesChanged() { if (scene) paint(scene, darkSeen); },
     changed,
   });
-  gate.busy = () => editor.busy;
-  gate.prepare = () => {
-    editor.endLive();
-    return scene ? serializeScene(scene) : null;
-  };
-  takeSibling = (text) => {
-    const parsed = parseScene(text);
-    if (!parsed.ok || text === textSeen) return;
-    scene = parsed.scene;
-    textSeen = text;
-    ours.length = 0;
-    const dark = document.documentElement.classList.contains("theme-dark");
-    darkSeen = dark;
-    editor.reset();
-    if (text.length > HEAVY_TEXT) paint(parsed.scene, dark);
-    else mount(text, dark);
-  };
 
-  function load() {
-    const gen = ++loadGen;
-    // Keep the current paint running until different content replaces it.
-    // Duplicate watcher events may read identical bytes during chunked paint.
-    const adopt = owned.dirty;
+  // Retire the old model synchronously, before the shared save base moves.
+  // Parsing and painting may yield. A rename in that gap patches textSeen.
+  function replace(text: string) {
+    if (gone || (text === textSeen && scene)) return;
     clearTimeout(parseTimer);
-    void (adopt ? Promise.resolve(owned.text()) : api.readNote(owned.path())).then((text) => {
-      if (gen !== loadGen) return;
-      const dark = document.documentElement.classList.contains("theme-dark");
-      if ((text === textSeen || ours.includes(text)) && dark === darkSeen && svgOf()) return;
-      // Someone else changed the file: it wins over edits not yet saved, as on a canvas.
-      // Reopening a dirty drawing keeps the owned text instead.
-      if (!adopt) owned.drop();
-      ours.length = 0;
-      textSeen = text;
-      darkSeen = dark;
-      parseTimer = window.setTimeout(() => {
-        if (gen !== loadGen) return;
-        editor.reset();
-        if (text.length > HEAVY_TEXT) {
-          const parsed = parseScene(text);
-          if (!parsed.ok) { fail(parsed.error); return; }
-          scene = parsed.scene;
-          parseTimer = window.setTimeout(() => { if (gen === loadGen) paint(parsed.scene, dark); }, 0);
-          return;
-        }
-        mount(text, dark);
-      }, 0);
-    }, () => { if (gen === loadGen) fail("This drawing couldn’t be read."); });
+    chunkGen++;
+    editor.reset();
+    scene = null;
+    textSeen = text;
+    darkSeen = document.documentElement.classList.contains("theme-dark");
+    parseTimer = window.setTimeout(() => {
+      if (textSeen.length <= HEAVY_TEXT) { mount(textSeen, darkSeen); return; }
+      const parsed = parseScene(textSeen);
+      if (!parsed.ok) { fail(parsed.error); return; }
+      scene = parsed.scene;
+      painting = true;
+      parseTimer = window.setTimeout(() => paint(parsed.scene, darkSeen), 0);
+    }, 0);
   }
 
   for (const [label, glyph, action] of [
@@ -384,7 +363,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
   resize.observe(el);
   theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
   const unwatch = ws.vault.onModified((changedPath) => {
-    deliverForeignChange(changedPath === owned.path(), owned.echoing, () => owned.drop(), () => { load(); });
+    deliverForeignChange(changedPath === owned.path(), owned.echoing, () => checkDrawing(changedPath));
   });
 
   el.addEventListener("wheel", (event) => {
@@ -434,12 +413,29 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
 
   const flush = () => { void persist(); };
   window.addEventListener("beforeunload", flush);
+  // A rename rewrites links in text elements. A clean drawing keeps the bytes it was read with,
+  // apart from the link text; a dirty one keeps the user's edits. Undo records take the new text
+  // too, so undoing a later stroke does not put the old link back (S1208 TL).
+  const untrackDrawing = trackDrawing({
+    get path() { return owned.path(); },
+    save: async () => { await persist(); },
+    replace,
+    finishInput: editor.endLive,
+    liveText: editor.liveText,
+    move(change: SurfaceChange) {
+      textSeen = change(textSeen) ?? textSeen;
+      if (!scene) return;
+      if (change.markdown) editor.rewriteTexts(change.markdown);
+      // Undo to depth zero serializes this source even if the scene is dirty now.
+      scene.source = change(scene.source) ?? scene.source;
+    },
+  });
   // Finish text that is still being typed before writing. A rename flushes,
   // then moves the file, then closes this tab: the path-owned writer follows
   // the new path, so this close does not bring the old file back. A drag in
   // progress is dropped, the same as closing the tab.
 
-  load();
+  loadDrawing(owned, replace, () => { if (!gone) fail("This drawing couldn’t be read."); });
   return {
     el,
     dispose() {
@@ -449,7 +445,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       gone = true;
       window.removeEventListener("beforeunload", flush);
       owned.detach();
-      loadGen++;
+      untrackDrawing();
       chunkGen++;
       clearTimeout(parseTimer);
       clearTimeout(chunkTimer);

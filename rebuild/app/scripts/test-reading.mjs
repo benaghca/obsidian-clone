@@ -183,10 +183,18 @@ await withBrowser(async ({ send, run, chord, click, open, check }) => {
         const v = ws.view, top = v.dom.closest('.view-content').getBoundingClientRect().top;
         for (let k = 1; k <= v.state.doc.lines; k++) { const t = window.textTop(k); if (t !== null && t >= 0 && v.state.doc.line(k).text.trim()) return k; }
       });
-      const before = await topOf(n);
+      // The scan above asks for every line's box. On the $$ line a math block replaces,
+      // a later query can come back with no box even though the frames that draw it have one.
+      // Use the first drawn frame in this mode. A jump still fails: every frame has to stay
+      // with that position.
+      let before = await topOf(n);
       const frames = watch(n, 8);
       await chord('e');
       const tops = await frames;
+      if (before == null) {
+        const seen = tops.find(f => f.m === from && num(f.t));
+        if (seen) before = seen.t;
+      }
       await sleep(200);
       const after = await topOf(n);
       const mode = await run(() => ws.active.mode);

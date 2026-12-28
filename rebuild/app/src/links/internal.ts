@@ -277,6 +277,58 @@ function linkText(line: string, close: number): "link" | "embed" | null {
 /** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the quote or list item it is in. */
 const FENCE = /^(`{3,}|~{3,})(.*)$/;
 const LIST_MARK = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
+const ATX = /^#{1,6}(?:[ \t]|$)/;
+/** A setext underline: one or more `-` or `=` and nothing else but trailing space. */
+const SETEXT = /^(-+|=+)[ \t]*$/;
+
+/** A thematic break: three or more of the same `-`, `*` or `_`, with only spaces between. */
+function isThematic(text: string): boolean {
+  const ch = text[0];
+  if (ch !== "-" && ch !== "*" && ch !== "_") return false;
+  let count = 0;
+  for (const c of text) {
+    if (c === ch) count++;
+    else if (c !== " " && c !== "\t") return false;
+  }
+  return count >= 3;
+}
+
+function isFence(text: string): boolean {
+  const f = FENCE.exec(text);
+  return !!f && !(f[1][0] === "`" && f[2].includes("`"));
+}
+
+function skipSpaceFrom(text: string, i: number): number {
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+  return i;
+}
+
+/**
+ * A bullet that ends a paragraph. An empty marker (`-` or `- `) does that only inside a bullet
+ * list; one with text after it does it anywhere, as the editor's parser interrupts.
+ */
+function breakingBullet(text: string, inBullet: boolean): boolean {
+  const ch = text[0];
+  if (ch !== "-" && ch !== "+" && ch !== "*") return false;
+  const next = text[1];
+  if (next !== undefined && next !== " " && next !== "\t") return false;
+  return inBullet || skipSpaceFrom(text, 2) < text.length;
+}
+
+/**
+ * An ordered marker that ends a paragraph. Outside an ordered list only `1.` or `1)` with text
+ * after it does; inside one, any marker does.
+ */
+function breakingOrdered(text: string, inOrdered: boolean): boolean {
+  let i = 0;
+  while (i < text.length && text[i] >= "0" && text[i] <= "9") i++;
+  if (i === 0 || i > 9) return false;
+  if (text[i] !== "." && text[i] !== ")") return false;
+  const after = i + 1;
+  if (after < text.length && text[after] !== " " && text[after] !== "\t") return false;
+  if (inOrdered) return true;
+  return i === 1 && text[0] === "1" && skipSpaceFrom(text, after) < text.length;
+}
 
 /** The columns of white space `text` starts with (a tab goes to the next multiple of four), and the text after it. */
 function indentOf(text: string, column = 0): { indent: number; rest: string } {
@@ -303,12 +355,22 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
  * Obsidian indents a nested list with a tab, and one tab can be enough for two items. The optional
  * space after `>` may be a tab. A quote that is opening leaves that tab as indent; a quote that is
  * already open takes every column of it.
+ *
+ * A paragraph continues on a line that drops its quote or list markers, and those containers stay
+ * open, which is how the editor keeps a fence indented under the item after a lazy line (S1208 TL).
+ * The line ends the paragraph, and the containers that did not continue, when it is blank or starts
+ * a block within three columns of where the match failed: a heading, a fence, a quote, a list or a
+ * thematic break. A setext underline that still sits in the item ends the paragraph and leaves the
+ * item. A line indented four or more columns does not end a paragraph that is already open, so it
+ * is not a fence of its own.
  */
 function fenceReader(): (line: string) => boolean {
   // `extra` is how far the item's text sits past the parent edge. The edge is column 0, or just after
   // the quote markers and outer items matched on this line.
-  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number })[] = [];
+  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number; ordered: boolean })[] = [];
   let fence: { marker: string; len: number; depth: number } | null = null;
+  /** A paragraph is open, so the next line may continue it without repeating list or quote markers. */
+  let paragraph = false;
 
   // Stop at `goal`. A tab that would pass it is left in place, so the columns past `goal` still
   // count for the next container. Callers that outrun a short line raise the column themselves.
@@ -370,38 +432,65 @@ function fenceReader(): (line: string) => boolean {
     const rest = indentOf(line.slice(pos), col);
     return { n, pos, col, indent: rest.indent, text: rest.rest };
   };
-  /** From the parent edge, open quotes and list items, and a fence if the line starts one. */
-  const open = (line: string, pos: number, col: number): boolean => {
+  /**
+   * From the parent edge, open quotes and list items, and a fence if the line starts one.
+   * `carried` is true while the paragraph open before this line still reaches the edge: a setext
+   * underline ends it, and four columns of indent continues it instead of starting indented code.
+   */
+  const open = (line: string, pos: number, col: number, carried: boolean): boolean => {
     for (;;) {
       const edge = col;
       const here = indentOf(line.slice(pos), col);
-      if (!here.rest || here.indent - edge > 3) return false;
-      const f = FENCE.exec(here.rest);
-      if (f && !(f[1][0] === "`" && f[2].includes("`"))) {
+      if (!here.rest) { paragraph = false; return false; }
+      if (here.indent - edge > 3) { paragraph = carried; return false; }
+      if (isFence(here.rest)) {
+        const f = FENCE.exec(here.rest)!;
         fence = { marker: f[1][0], len: f[1].length, depth: boxes.length };
+        paragraph = false;
         return true;
       }
+      if (ATX.test(here.rest)) { paragraph = false; return false; }
       const quote = takeQuote(line, pos, col, true);
       if (quote) {
         boxes.push({ kind: "quote" });
         pos = quote.pos;
         col = quote.col;
+        carried = false;
         continue;
       }
       const marker = LIST_MARK.exec(here.rest);
-      if (!marker) return false;
+      if (!marker) {
+        // A setext underline ends the paragraph it continues. A thematic break ends it too,
+        // unless that underline takes the break (the editor prefers the heading).
+        if ((carried && SETEXT.test(here.rest)) || isThematic(here.rest)) paragraph = false;
+        else paragraph = true;
+        return false;
+      }
       let at = pos;
       while (at < line.length && (line[at] === " " || line[at] === "\t")) at++;
       const afterCol = here.indent + marker[0].length;
       const after = indentOf(line.slice(at + marker[0].length), afterCol);
       const basic = afterCol + 1;
       const content = !after.rest || after.indent >= afterCol + 5 ? basic : after.indent;
-      boxes.push({ kind: "item", extra: content - edge });
-      if (!after.rest) return false;
+      const head = marker[0][0];
+      const ordered = head >= "0" && head <= "9";
+      boxes.push({ kind: "item", extra: content - edge, ordered });
+      if (!after.rest) { paragraph = false; return false; }
       const next = advanceTo(line, at + marker[0].length, afterCol, content);
       pos = next.pos;
       col = Math.max(next.col, content);
+      carried = false;
     }
+  };
+  /** A lazy line ends the paragraph when a block starts within three columns of the failed container. */
+  const interrupts = (matched: { col: number; indent: number; text: string }) => {
+    if (!matched.text) return true;
+    if (matched.indent - matched.col >= 4) return false;
+    const text = matched.text;
+    if (ATX.test(text) || isFence(text) || text[0] === ">") return true;
+    const inBullet = boxes.some((box) => box.kind === "item" && !box.ordered);
+    const inOrdered = boxes.some((box) => box.kind === "item" && box.ordered);
+    return breakingBullet(text, inBullet) || breakingOrdered(text, inOrdered) || isThematic(text);
   };
 
   return (line) => {
@@ -409,13 +498,20 @@ function fenceReader(): (line: string) => boolean {
     if (fence) {
       if (matched.n === fence.depth) {
         const f = FENCE.exec(matched.text);
-        if (f && matched.indent - matched.col <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) fence = null;
+        if (f && matched.indent - matched.col <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) {
+          fence = null;
+          paragraph = false;
+        }
         return true;
       }
       fence = null; // a quote or list item around it ended; read this line as its own blocks
+      paragraph = false;
     }
+    // The paragraph keeps every container the line dropped, until a block interrupts it.
+    if (paragraph && matched.n < boxes.length && !interrupts(matched)) return false;
+    const carried = paragraph;
     boxes.length = matched.n;
-    return open(line, matched.pos, matched.col);
+    return open(line, matched.pos, matched.col, carried);
   };
 }
 
@@ -481,6 +577,13 @@ export interface KeptFiles {
   at: ReadonlyMap<string, string>;
 }
 
+/** One rewritten link, as indexes into the text `rewriteLinks` was given. `text` is the new target. */
+export interface LinkSpan {
+  at: number;
+  end: number;
+  text: string;
+}
+
 const noteLists = new WeakMap<NoteLike[], NoteLike[]>();
 /** The notes among `files`, the same array for the same `files`. */
 function notesIn(files: NoteLike[]): NoteLike[] {
@@ -523,21 +626,24 @@ export function rewriteLinks(
   style: LinkStyle,
   /** Where the linking note is after the move (it may have moved with a folder). */
   fromAfter?: string,
+  /** Filled with each rewritten target, so a caller can splice those bytes and leave the rest. */
+  spans?: LinkSpan[],
 ): { text: string; count: number };
-export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string, written?: (link: WrittenLink) => void, keep?: KeptFiles): { text: string; count: number };
+export function rewriteLinks(text: string, from: string, moves: readonly LinkMoves[], style: LinkStyle, fromAfter: string, written?: (link: WrittenLink) => void, keep?: KeptFiles, spans?: LinkSpan[]): { text: string; count: number };
 export function rewriteLinks(
   text: string,
   from: string,
-  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?] | [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?]
+  ...args: [string, string, NoteLike[], NoteLike[], LinkStyle, string?, LinkSpan[]?] | [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?, LinkSpan[]?]
 ): { text: string; count: number } {
   let groups: readonly LinkMoves[], style: LinkStyle, fromAfter: string;
-  let written: ((link: WrittenLink) => void) | undefined, keep: KeptFiles | undefined;
-  if (typeof args[0] !== "string") [groups, style, fromAfter, written, keep] = args as [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?];
+  let written: ((link: WrittenLink) => void) | undefined, keep: KeptFiles | undefined, spans: LinkSpan[] | undefined;
+  if (typeof args[0] !== "string") [groups, style, fromAfter, written, keep, spans] = args as [readonly LinkMoves[], LinkStyle, string, ((link: WrittenLink) => void)?, KeptFiles?, LinkSpan[]?];
   else {
-    const [oldPath, newPath, before, after, linkStyle, to] = args as [string, string, NoteLike[], NoteLike[], LinkStyle, string?];
+    const [oldPath, newPath, before, after, linkStyle, to, spanOut] = args as [string, string, NoteLike[], NoteLike[], LinkStyle, string?, LinkSpan[]?];
     groups = [{ moved: new Map([[oldPath, { to: newPath, order: 0 }]]), before, after }];
     style = linkStyle;
     fromAfter = to ?? (from === oldPath ? newPath : from);
+    spans = spanOut;
   }
   const indexed = groups.map((g) => ({ ...g, index: indexNotes(g.before) }));
   /** The first move after `after` (in order) that `target` resolves to, of the file now at `only` if given: the new link path, or null. */
@@ -570,9 +676,12 @@ export function rewriteLinks(
   const lines = text.split("\n");
   const fenced = fenceReader();
   const yaml = yamlTexts(lines);
+  let lineAt = 0;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.replace(/\r$/, "");
+    const atLine = lineAt;
+    lineAt += raw.length + 1;
     if (fenced(line)) continue;
     if (!line.includes("[[") && !line.includes("](")) continue;
     // Skip inline code spans by blanking them while matching.
@@ -649,6 +758,7 @@ export function rewriteLinks(
       out += line.slice(last, e.at) + e.text;
       last = e.end;
       count += e.steps;
+      spans?.push({ at: atLine + e.at, end: atLine + e.end, text: e.text });
     }
     lines[i] = out + line.slice(last) + (raw === line ? "" : "\r");
   }

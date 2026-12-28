@@ -1297,7 +1297,7 @@ export class NoteEditors {
     let failed = false;
     let rejection: unknown;
     try {
-      const status = await writeVaultNote(path, text, undefined, slot.gen, source, expected, slot.vault, slot.approved, base);
+      const status = await writeVaultNote(path, text, undefined, genAtWrite, source, expected, slot.vault, slot.approved, base);
       if (status !== "sent") {
         this.dirty.add(path);
         this.scheduleSave(path);

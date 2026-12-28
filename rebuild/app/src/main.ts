@@ -38,11 +38,12 @@ import { fileSettings, followBoardMove, followOutside, holdOutside, keepCanvasCo
 import { bindCloseFlush, failedSaves, flushForClose, flushOpenSaves, freezeForClose, pendingWork, QUIT_FLUSH_MS, requestClose, stillRunning, workPending } from "./quitFlush";
 import { discardCanvases, holdCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { discardDrawings, holdDrawings, releaseDrawings, retargetDrawings, saveDrawings, snapshotDrawings } from "./drawing/pending";
+import { surfaceEdits } from "./surfaceSaves";
 import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, setBoardCopier, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
-import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
+import { boardSnapshots, peerBoardLinks, linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { listenToPdfFrames } from "./pdfPlace";
@@ -429,7 +430,7 @@ fileSettings.confirmMerge = async (from, into) => {
 };
 ws.vault.onDiskChange((kind, paths) => holdOutside(ws, kind, paths));
 ws.vault.onOutside((batch, coming) => followOutside(ws, batch, coming));
-fileSettings.renamed = (from, to, before, sources) => {
+fileSettings.renamed = (from, to, before, sources, copies) => {
   const ask = appSettings().alwaysUpdateLinks
     ? null
     : async (links: number, notes: number) => {
@@ -453,7 +454,7 @@ fileSettings.renamed = (from, to, before, sources) => {
   // A note the accepted update could not change is named in a notice, not only in the console.
   const failed = (paths: string[]) => notice(linkFailureLines(from, to, paths), 12000);
   const cancelled = () => notice(linkCancelLines(from, to), 12000);
-  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled).catch((err) => {
+  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled, copies).catch((err) => {
     console.warn("Could not update links", err);
     notice([`Grove could not update the links to “${noteName(to)}”.`, "Some links may still use the old name."], 12000);
   });
@@ -683,6 +684,9 @@ if (isTauri) {
     },
   }).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
+    surfaces: () => boardSnapshots(ws),
+    watchSurfaces: surfaceEdits.on,
+    links: request => peerBoardLinks(ws, request),
     hold(under) {
       ws.editors.hold(under);
       holdCanvases(under);

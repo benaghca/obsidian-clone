@@ -159,8 +159,8 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
     `two splits: the saved board has the new path and keeps the unsaved move (${JSON.stringify(await card(BOARD, 'note'))?.slice(0, 60)}, words.x ${(await card(BOARD, 'words'))?.x})`);
   const moved = (await card(BOARD, 'words')).x;
   let after = await cards(BOARD);
-  check(after.nodes[0].subpath === '#Plan' && after.nodes[1].file === 'Attachments/diagram.png' && after.nodes[2].text === 'See [[Ref note]]' && after.nodes[2].grove === 'kept' && after.edges.length === 1,
-    'the card keeps its #Plan, and the other cards, keys and edge are untouched');
+  check(after.nodes[0].subpath === '#Plan' && after.nodes[1].file === 'Attachments/diagram.png' && after.nodes[2].text === 'See [[Ref renamed]]' && after.nodes[2].grove === 'kept' && after.edges.length === 1,
+    'the card keeps its #Plan, the text card link follows the rename, and the other cards, keys and edge are untouched');
   check(await until(() => Promise.all([shownCard('note', 0), shownCard('note', 1)]).then((t) => t.every((x) => x.includes('Ref renamed') && x.includes('Ship it')))), 'both splits show the renamed note on the card');
   // Undo in the left split takes back the move of the text card, not the rename; redo puts it back.
   const blank = await run(() => { const v = [...document.querySelectorAll('.canvas-view')].filter((el) => el.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().x - b.getBoundingClientRect().x)[0].getBoundingClientRect(); return { x: v.x + 30, y: v.y + v.height - 60 }; });
@@ -196,8 +196,8 @@ await withBrowser(async ({ send, run, key, press, chord, click, double, check })
   const before = await read(BOARD);
   after = await cards(BOARD);
   check(after.nodes[1].file === 'Attachments/diagram.png' && after.nodes[2].grove === 'kept' && after.nodes.some((n) => n.id === 'outside'), 'the other cards are untouched');
-  check(before.replace('"file": "SK moved/Ref third.md"', '"file": "SK/Ref third.md"') === JSON.stringify(outside, null, '\t').replace('SK/Ref renamed.md', 'SK/Ref third.md'),
-    'only the file path changed: every other byte of the board is as the other program wrote it');
+  check(before.replace('"file": "SK moved/Ref third.md"', '"file": "SK/Ref third.md"') === JSON.stringify(outside, null, '\t').replaceAll('SK/Ref renamed.md', 'SK/Ref third.md').replaceAll('[[Ref renamed]]', '[[Ref third]]'),
+    'the file path and the text-card link changed; every other byte is as the other program wrote it');
 
   // 2e. The disk's reply held while the user works on the open board (S1208 SK review r2). Its own
   // note and board, so 2d's names stay as they were.

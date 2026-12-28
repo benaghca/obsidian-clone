@@ -9,7 +9,7 @@
 // element and records the step. `cancel` (Escape) puts everything back.
 
 import {
-  addElement, addFiles, cloneRecord, findElement, previewElement, putFiles, putRecord, recordAt, restoreRecords, updateElement,
+  addElement, addFiles, cloneRecord, findElement, previewElement, putFiles, putRecord, recordAt, restoreRecords, rewriteStoredText, updateElement,
   type AddedFiles, type DrawingElement, type Json, type JsonObject, type Scene, type Stamp,
 } from "./scene";
 
@@ -46,6 +46,24 @@ export class Transaction {
     this.lengthBefore = lengthOf(scene);
     this.selectionBefore = [...selection];
     this.dirtyBefore = scene.dirty;
+    history.watch(this);
+  }
+
+  /** A rename's new link text, in the records this transaction would restore or is previewing. */
+  rewriteText(apply: (text: string) => string): void {
+    for (const raw of this.before.values()) rewriteStoredText(raw, apply);
+    for (const [id, patch] of this.pending) {
+      let next = patch, changed = false;
+      for (const key of ["text", "originalText"] as const) {
+        const value = patch[key];
+        if (typeof value !== "string") continue;
+        const rewritten = apply(value);
+        if (rewritten === value) continue;
+        next = { ...next, [key]: rewritten };
+        changed = true;
+      }
+      if (changed) this.pending.set(id, next);
+    }
   }
 
   /** Remember element `id` as it is now, before the first change to it. */
@@ -134,6 +152,7 @@ export class Transaction {
   commit(selection: readonly string[]): boolean {
     if (this.done) return false;
     this.done = true;
+    this.history.unwatch(this);
     for (const [id, patch] of this.pending) {
       const slot = this.slots.get(id)!;
       const base = this.before.get(slot);
@@ -166,6 +185,7 @@ export class Transaction {
   cancel() {
     if (this.done) return;
     this.done = true;
+    this.history.unwatch(this);
     restoreRecords(this.scene, this.before, this.lengthBefore);
     if (this.files) putFiles(this.scene, this.files, false);
     this.scene.dirty = this.dirtyBefore;
@@ -175,12 +195,30 @@ export class Transaction {
 export class DrawingHistory {
   private undoStack: Step[] = [];
   private redoStack: Step[] = [];
+  /** Transactions begun and not yet committed or cancelled. */
+  private live = new Set<Transaction>();
   /** Steps applied since the scene was read; at 0 the scene matches the file it came from. */
   private depth = 0;
   constructor(private readonly stamp: Stamp = {}) {}
 
   begin(scene: Scene, selection: readonly string[]): Transaction {
     return new Transaction(this, scene, selection, this.stamp);
+  }
+
+  /** Remember a transaction until it commits or cancels, so a link update can reach its records. */
+  watch(tx: Transaction): void { this.live.add(tx); }
+  unwatch(tx: Transaction): void { this.live.delete(tx); }
+
+  /**
+   * A rename's new link text in every undo and redo record, and in a gesture still under way.
+   * Undo of a later edit then keeps the new link (S1208 TL).
+   */
+  rewriteText(apply: (text: string) => string): void {
+    for (const step of [...this.undoStack, ...this.redoStack]) {
+      for (const raw of step.before.values()) rewriteStoredText(raw, apply);
+      for (const raw of step.after.values()) rewriteStoredText(raw, apply);
+    }
+    for (const tx of this.live) tx.rewriteText(apply);
   }
 
   push(step: Step) {

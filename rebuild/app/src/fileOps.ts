@@ -5,11 +5,12 @@
 
 import { api, type FileEntry } from "./api";
 import { retargetFileCards } from "./canvas/document";
-import { discardCanvases, holdCanvases, moveOpenCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
+import { discardCanvases, fileCardsUnchanged, fileCardsWritten, holdCanvases, moveOpenCanvases, releaseCanvases, retargetCanvases, saveCanvases, snapshotCanvases } from "./canvas/pending";
 import { notice } from "./shell/notice";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
+import { onSurfaceSave } from "./surfaceSaves";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
 import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, queuedBytes, reservedPaths, retargetHandoff, submitBytes, writeOverBase, writeVaultNote } from "./vaultWrite";
@@ -18,7 +19,7 @@ import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
 import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
-import { moveReach, wrongRewrite } from "./links/update";
+import { type BoardCopy, moveReach, publishingBoardCopy, watchBoardCopies, watchBoardPaths, wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -38,7 +39,7 @@ export const fileSettings = {
   /** Set in a window with no vault: tells the user why nothing was created. */
   noVault: null as (() => void) | null,
   /** Told after a move, with the files (`Vault.fileRefs`) and link-source paths from before it (to update links). */
-  renamed: (_from: string, _to: string, _before: NoteRef[], _sources: readonly string[]) => {},
+  renamed: (_from: string, _to: string, _before: NoteRef[], _sources: readonly string[], _copies: readonly BoardCopy[]) => {},
 };
 
 /** Show `entry` from the create reply. Read the whole list when a parent is missing or a newer disk read already landed. */
@@ -120,11 +121,13 @@ export function keepCanvasCopy(ws: Workspace, path: string, text: string, source
   // under the next free one (S1208 SK review r5). A journaled copy that has not landed yet is
   // named as reserved; its replay creates it.
   const told = (copy: string) => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(copy)}”.`]);
+  const published = publishingBoardCopy(ws, path, text);
   const shown = landed.then((entry) => {
     told(entry.path);
-    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
+    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err)).finally(published);
     return true;
   }, (err) => {
+    published();
     console.warn(`Could not keep the conflicted copy ${name}`, err);
     if (journaled) told(name);
     return false;
@@ -365,11 +368,18 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
   // the source once the rename has removed it. Only this drain may write through the hold.
   holdSaves(ws, under);
   let moved = false;
+  let stopCopies: (() => void) | undefined;
   try {
     const endDrain = beginHoldDrain(under);
     try { await flushSaves(ws, under); await flushHandoff(); } finally { endDrain(); }
     // A failed queue stays put and is retargeted with the file. It cannot recreate the source.
     const before = ws.vault.fileRefs();
+    // A watcher can preserve the only link while linkSources, renamePath
+    // or followMove is pending. Bridge the gap to the updater's listeners.
+    const copies: BoardCopy[] = [];
+    const stopBranches = watchBoardCopies(ws, (path, text) => copies.push({ path, text }));
+    const stopPaths = watchBoardPaths(ws, () => {}, (path, kept) => copies.push({ path, kept }));
+    stopCopies = () => { stopBranches(); stopPaths(); };
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
     const { rivals, movers } = moveReach(before, from, to, ws.vault.links, (path) => !!ws.editors.doc(path));
@@ -386,7 +396,10 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (switched()) return false;
     // With the same files and linking notes the update will use: a link it would write to a moved
     // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
-    const wrong = await wrongRewrite(ws, from, to, before, [...linkers, ...open]);
+    // A canvas or drawing can link to a moved file too. A note-only move is checked in the update
+    // itself; this pre-check reads them when a picture or other file moves (S1208 TL).
+    const surfaces = before.filter((n) => /\.(canvas|excalidraw)$/i.test(n.path)).map((n) => n.path);
+    const wrong = await wrongRewrite(ws, from, to, before, [...linkers, ...open, ...surfaces]);
     // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
     if (switched()) return false;
     if (wrong) {
@@ -436,11 +449,13 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     await step(() => ws.followMove(swap, epoch));
     listed?.();
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
-    await step(() => fileSettings.renamed(from, to, before, sources));
+    await step(() => fileSettings.renamed(from, to, before, sources, copies));
     return true;
   } catch (err) {
     if (!moved) releaseSaves(ws, under);
     throw err;
+  } finally {
+    stopCopies?.();
   }
 }
 
@@ -675,37 +690,71 @@ async function retargetBoards(ws: Workspace, from: string, to: string, vault: st
 }
 
 type BoardUpdate = "done" | "too large" | "failed";
+type StageBoard = (disk: string, next: string | null) => void | ((landed: boolean) => void);
 
 /**
  * One board on disk follows a move (S1208 SK review r3). It is written only over the disk version
  * it read, checked by the backend at the write (`expected`). A board changed since is read again;
  * one deleted since is not created. The backend's exchange has its own limit, in the notes. A board
  * too large to read with its version is reported, not counted as done. Unsaved text of the board,
- * in this window or another, is not touched here: it took the move already or takes it when this
- * write is seen (pending.ts boardChanged), and its own save is checked against its base.
+ * in this window already followed the move. Reconcile the actual card destinations after the
+ * checked write, even if the watcher arrives late or the scan found a redirected card.
  */
-async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<BoardUpdate> {
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string, stage?: StageBoard): Promise<BoardUpdate> {
   for (let tries = 0; tries < 3; tries++) {
-    if (staleRoot(vault)) return "done";
-    // A cheap look first: most boards never show the moved file.
-    let text: string;
-    try { text = await api.readNote(path); } catch { return "done"; }
-    if (change(text) === null) return "done";
-    let disk;
+    if (staleRoot(vault)) return stage ? "failed" : "done";
+    // File cards scan every board. Link updates have already selected their boards and
+    // need the versioned text even if another writer has since updated the link.
+    if (!stage) {
+      let text: string;
+      try { text = await api.readNote(path); } catch { return "done"; }
+      if (change(text) === null) { fileCardsUnchanged(path, text); return "done"; }
+    }
+    // Even a no-op can adopt the returned text. It gets no checked
+    // write to reject a stale reply. A peer's save can arrive before
+    // the next frame delivers the vault's batched modification.
+    let disk, stale = false;
+    const invalidate = (saved: string) => { if (saved === path) stale = true; };
+    const stop = onSurfaceSave(invalidate);
+    const modified = ws.vault.onModified?.(invalidate);
+    const diskChange = ws.vault.onDiskChange?.((_kind, paths) => paths.forEach(invalidate));
     try { disk = await api.noteVersion(vault, path); } catch { return "failed"; }
-    if (!disk) return "done"; // deleted meanwhile
+    finally { stop(); modified?.(); diskChange?.(); }
+    if (stale) continue;
+    if (!disk) return stage ? "failed" : "done"; // deleted meanwhile
     if (disk.text === null) return "too large";
     const next = change(disk.text);
-    if (next === null) return "done";
-    if (staleRoot(vault)) return "done";
-    try {
-      await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
+    if (staleRoot(vault)) return stage ? "failed" : "done";
+    // Before the write, so the echo meets the text this page already expects.
+    let finish;
+    try { finish = stage?.(disk.text, next); }
+    catch (err) { console.warn(err); return "failed"; }
+    if (next === null) {
+      if (!stage) fileCardsUnchanged(path, disk.text);
       return "done";
-    } catch (err) {
-      if (!isDiskConflict(err)) return "failed";
     }
+    let status;
+    try {
+      status = await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
+    } catch (err) {
+      finish?.(false);
+      if (!isDiskConflict(err)) return "failed";
+      continue;
+    }
+    finish?.(status === "sent");
+    if (!stage && status === "sent") fileCardsWritten(path, next);
+    return status === "sent" ? "done" : "failed";
   }
   return "failed";
+}
+
+/**
+ * Write one canvas or drawing after a link update, over the disk version just read.
+ * `stage` sees the versioned source and proposed bytes before each attempt, so a view can
+ * recognize the echo. Its completion runs after each attempt, including before a retry.
+ */
+export function writeRetargeted(ws: Workspace, path: string, change: (text: string) => string | null, stage?: StageBoard): Promise<BoardUpdate> {
+  return track(writing, retargetBoard(ws, path, change, sourceVault(), stage));
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {

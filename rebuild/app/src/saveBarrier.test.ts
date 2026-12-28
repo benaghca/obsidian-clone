@@ -4,8 +4,8 @@
 import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
-import { discardCanvases } from "./canvas/pending";
-import { attachDrawing, discardDrawings } from "./drawing/pending";
+import { attachCanvas, boardChanged, discardCanvases, holdCanvases, releaseCanvases, trackCanvas, useCanvasCopies } from "./canvas/pending";
+import { attachDrawing, commitDrawing, discardDrawings, drawingsPending, saveDrawings, trackDrawing, useDrawingCopies } from "./drawing/pending";
 import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
 import { keepFailedSave, trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
@@ -332,6 +332,24 @@ test("delete trashes the edit still waiting out its debounce", async () => {
   expect(api.writeNote).toHaveBeenCalledTimes(calls);
 });
 
+test("an ordinary note without a mounted editor keeps a newer edit made during a flush", async () => {
+  const notes = editors(), path = "Note.md";
+  await notes.load(path);
+  notes.change(path, { changes: { from: 3, insert: " A" } });
+  const first = notes.snapshot()[0];
+  let second = first;
+  vi.mocked(api.writeNote).mockImplementationOnce(async () => {
+    notes.change(path, { changes: { from: 5, insert: " B" } });
+    second = notes.snapshot()[0];
+  });
+  expect(await notes.flush()).toBe(true);
+  expect(second.gen).toBeGreaterThan(first.gen);
+  expect(vi.mocked(api.writeNote).mock.calls.map(call => [call[1], call[5]])).toEqual([
+    ["old A", "old"], ["old A B", "old A"],
+  ]);
+  expect(notes.snapshot()).toEqual([]);
+});
+
 test("a flush writes the drawing view that edited, not the one opened later", async () => {
   let scene = "scene-a";
   const first = attachDrawing("D.excalidraw", {
@@ -339,9 +357,10 @@ test("a flush writes the drawing view that edited, not the one opened later", as
     onWrote: () => { expect(first.echoing).toBe(true); },
   });
   attachDrawing("D.excalidraw", { prepare: () => "scene-b" });
+  first.setBase("original");
   first.touch();
   await first.flush();
-  expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "scene-a");
+  expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "scene-a", undefined, undefined, undefined, "original");
 
   let release!: () => void;
   let held = true;
@@ -349,14 +368,14 @@ test("a flush writes the drawing view that edited, not the one opened later", as
   scene = "a2";
   first.touch();
   const flushing = first.flush();
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "a2"));
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "a2", undefined, undefined, undefined, "scene-a"));
   scene = "a3";
   first.setText("a3");
   first.touch();
   held = false;
   release();
   await flushing;
-  expect(api.writeNote).toHaveBeenLastCalledWith("D.excalidraw", "a3");
+  expect(api.writeNote).toHaveBeenLastCalledWith("D.excalidraw", "a3", undefined, undefined, undefined, "a2");
 });
 
 test("a window that started alone still flushes when a later window renames", async () => {
@@ -505,6 +524,221 @@ test("a board saved or deleted elsewhere just before the move's write keeps that
   expect(JSON.parse(disk.get(SAVED)!.text).nodes.map((n: { file?: string; text?: string }) => n.file ?? n.text)).toEqual(["New.md", "saved elsewhere"]);
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(disk.has(GONE)).toBe(false);
+});
+
+test.each([
+  ["canvas", "Old"], ["canvas", "New"], ["excalidraw", "Old"], ["excalidraw", "New"],
+])("a rename preserves an external %s edit with [[%s]] through the next local save (S1208 TL)", async (ext, target) => {
+  const path = `Board.${ext}`;
+  const before = [{ path: "Old.md", name: "Old" }, { path, name: "Board" }];
+  const initial = JSON.stringify({ [ext === "canvas" ? "nodes" : "elements"]: [{ id: "t", type: "text", text: "[[Old]]", x: 0 }] });
+  let source = initial, disk = initial;
+  const owned = ext === "canvas" ? attachCanvas(path) : attachDrawing(path);
+  const track = ext === "canvas" ? trackCanvas : trackDrawing;
+  owned.setBase(source);
+  const untrack = track({
+    path, save: async () => {},
+    move(change) { source = change(source) ?? source; },
+    replace(text) { source = text; },
+  });
+  vi.mocked(api.readNote).mockImplementation(async () => disk);
+  vi.mocked(api.noteVersion).mockImplementationOnce(async () => {
+    // The watcher hasn't delivered the other writer's edit yet. They may have fixed the link too.
+    disk = initial.replace('"x":0', '"x":42').replace("Old", target);
+    return { text: disk, version: { mtime_ms: 2, size: disk.length, dev: 1, ino: 1 } };
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (_path, text, expected, _vault, _approved, base) => {
+    if (!expected && base !== disk) throw new Error("note-changed-since-read\n" + disk);
+    disk = text;
+    if (ext === "canvas") boardChanged(path, disk);
+  });
+  const ws = {
+    onMove: () => () => {},
+    vault: { notes: [{ path: "New.md", name: "New" }], onModified: () => () => {}, written() {} },
+    editors: editors(),
+  } as unknown as Workspace;
+  try {
+    // If the other writer already changed the target we adopt it but
+    // performed no rewrite ourselves.
+    expect(await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, null)).toBe(target === "Old" ? 1 : 0);
+    const renamed = initial.replace('"x":0', '"x":42').replace("[[Old]]", "[[New]]");
+    expect(disk).toBe(renamed);
+    expect(source).toBe(renamed);
+    owned.setText(source.replace("[[New]]", "typed [[New]]"));
+    owned.touch();
+    expect(await owned.flush()).toBe(true);
+    expect(vi.mocked(api.writeNote).mock.calls.at(-1)?.[5]).toBe(renamed);
+    expect(disk).toBe(renamed.replace("[[New]]", "typed [[New]]"));
+  } finally {
+    untrack();
+    owned.detach();
+  }
+});
+
+test.each(["held", "disk only", "disk and copy"])("a rename accounts for the surviving canvas link (%s)", async mode => {
+  const path = "Pending.canvas", under = (p: string) => p === path;
+  const initial = '{"nodes":[{"id":"a","type":"text","text":"[[Old]]"}],"edges":[]}';
+  const local = initial.replace("[[Old]]", mode === "held" ? "typed [[Old]]" : mode === "disk only" ? "typed" : "typed [[Old]] [[Old]]");
+  let disk = initial.replace("[[Old]]", "outside [[Old]]");
+  const owned = attachCanvas(path);
+  const copies = vi.fn(() => true as const), failed = vi.fn();
+  useCanvasCopies(copies);
+  owned.setBase(initial);
+  owned.setText(local);
+  owned.touch();
+  vi.mocked(api.readNote).mockImplementation(async () => disk);
+  vi.mocked(api.noteVersion).mockImplementation(async () => ({ text: disk, version: { mtime_ms: 2, size: disk.length, dev: 1, ino: 1 } }));
+  vi.mocked(api.writeNote).mockImplementation(async (_path, text) => { disk = text; });
+  const ws = {
+    onMove: () => () => {}, editors: editors(),
+    vault: { notes: [{ path: "New.md", name: "New" }], onModified: () => () => {}, written() {} },
+  } as unknown as Workspace;
+  if (mode === "held") holdCanvases(under);
+  try {
+    const before = [{ path: "Old.md", name: "Old" }, { path, name: "Pending" }];
+    const count = await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, null, failed);
+    if (mode === "held") {
+      expect(count).toBe(0);
+      expect(failed).toHaveBeenCalledWith([path]);
+      expect(api.writeNote).not.toHaveBeenCalled();
+      expect(owned.text()).toBe(local.replace("Old", "New"));
+      expect(owned.base).toBe(initial);
+    } else {
+      expect(count).toBe(1);
+      if (mode === "disk and copy") expect(failed).toHaveBeenCalledWith([path]);
+      else expect(failed).not.toHaveBeenCalled();
+      expect(disk).toBe(initial.replace("[[Old]]", "outside [[New]]"));
+      expect(copies).toHaveBeenCalledWith(path, local);
+    }
+  } finally {
+    if (mode === "held") releaseCanvases(under);
+    discardCanvases(under);
+  }
+});
+
+test.each(["watcher", "copy in flight", "removed", "already changed", "pending"])("count only surviving link updates (%s)", async mode => {
+  const path = "Count.canvas";
+  const initial = '{"nodes":[{"id":"a","type":"text","text":"plain"}],"edges":[]}';
+  const local = initial.replace("plain", "[[Old]]");
+  let disk = mode === "already changed" ? local : initial;
+  const owned = attachCanvas(path);
+  owned.setBase(disk);
+  if (mode !== "already changed") {
+    owned.setText(local);
+    owned.touch();
+  }
+  let finishCopy = () => {};
+  const copies = vi.fn(() => mode === "copy in flight"
+    ? new Promise<boolean>(resolve => { finishCopy = () => resolve(true); })
+    : true as const);
+  const failed = vi.fn();
+  useCanvasCopies(copies);
+  if (mode === "copy in flight") {
+    disk = initial.replace("plain", "outside");
+    expect(() => boardChanged(path, disk)).toThrow(/not kept yet/);
+  }
+  vi.mocked(api.readNote).mockImplementation(async () => disk);
+  vi.mocked(api.noteVersion).mockImplementation(async () => {
+    if (mode === "removed") owned.setText(initial);
+    if (mode === "already changed") disk = local.replace("Old", "New");
+    return { text: disk, version: { mtime_ms: 2, size: disk.length, dev: 1, ino: 1 } };
+  });
+  const ws = {
+    onMove: () => () => {}, editors: editors(),
+    vault: { notes: [{ path: "New.md", name: "New" }], onModified: () => () => {}, written() {} },
+  } as unknown as Workspace;
+  const before = [{ path: "Old.md", name: "Old" }, { path, name: "Count" }];
+  const ask = vi.fn(async () => {
+    if (mode === "watcher") boardChanged(path, disk = initial.replace("plain", "outside"));
+    if (mode === "copy in flight") {
+      finishCopy();
+      await vi.waitFor(() => expect(owned.dirty).toBe(false));
+    }
+    return true;
+  });
+  const count = await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, ask, failed);
+  expect(ask).toHaveBeenCalledWith(1, 1);
+  expect(count).toBe(mode === "pending" ? 1 : 0);
+  expect(api.writeNote).not.toHaveBeenCalled();
+  if (mode === "pending") expect(owned.text()).toBe(local.replace("Old", "New"));
+  if (mode === "watcher" || mode === "copy in flight") {
+    expect(copies).toHaveBeenCalledWith(path, local);
+    expect(failed).toHaveBeenCalledWith([path]);
+  } else expect(failed).not.toHaveBeenCalled();
+});
+
+test("a journaled copy awaiting publication when discovery starts is reported", async () => {
+  const path = "Waiting.canvas";
+  const initial = '{"nodes":[{"id":"a","type":"text","text":"plain"}]}';
+  const ws = {
+    onMove: () => () => {}, editors: editors(),
+    vault: {
+      files: [{ path }], notes: [{ path: "New.md", name: "New" }], onModified: () => () => {},
+      written() {}, refreshFiles: async () => {},
+    },
+  } as unknown as Workspace;
+  let land!: () => void;
+  vi.mocked(api.createNote).mockImplementation(name => new Promise(resolve => {
+    land = () => resolve({ path: name, name, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: 1 });
+  }));
+  expect(keepCanvasCopy(ws, path, initial.replace("plain", "[[Old]]"))).toBe(true);
+  await vi.waitFor(() => expect(land).toBeDefined());
+  const ask = vi.fn(async () => true), failed = vi.fn();
+  vi.mocked(api.readNote).mockResolvedValue(initial);
+  vi.mocked(api.noteVersion).mockResolvedValue({ text: initial, version: { mtime_ms: 1, dev: 1, ino: 1, size: initial.length } });
+  const before = [{ path: "Old.md", name: "Old" }, { path, name: "Waiting" }];
+  try {
+    expect(await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, ask, failed)).toBe(0);
+    expect(ask).toHaveBeenCalledWith(1, 1);
+    expect(failed).toHaveBeenCalledWith([path]);
+  } finally { land(); }
+});
+
+test("a refused drawing branch stays pending until a flush can keep it", async () => {
+  const path = "Deferred.excalidraw", original = '{"elements":[]}';
+  const a = attachDrawing(path), b = attachDrawing(path);
+  a.setBase(original);
+  b.setBase(original);
+  const first = '{"elements":[{"id":"first"}]}', second = '{"elements":[{"id":"second"}]}';
+  let writable = false;
+  const keep = vi.fn(async () => writable);
+  useDrawingCopies(keep);
+  commitDrawing(a, original, first);
+  expect(commitDrawing(b, original, second)).toBe(first);
+  expect(await saveDrawings()).toBe(false);
+  expect(drawingsPending()).toBe(true);
+  writable = true;
+  expect(await saveDrawings()).toBe(true);
+  expect(keep).toHaveBeenLastCalledWith(path, second);
+  expect(drawingsPending()).toBe(false);
+  expect(vi.mocked(api.writeNote).mock.calls.map(call => call[1])).toEqual([first]);
+});
+
+test("a drawing save keeps an edit made on an older version as a copy and reconciles both splits", async () => {
+  const path = "Both.excalidraw";
+  const initial = '{"elements":[]}', disk = '{"elements":[{"id":"outside"}]}';
+  const local = '{"elements":[{"id":"local"}]}';
+  const copies = vi.fn(() => true as const);
+  useDrawingCopies(copies);
+  const first = attachDrawing(path), second = attachDrawing(path);
+  const views = [vi.fn(), vi.fn()];
+  const untrack = views.map(replace => trackDrawing({ path, save: async () => {}, move() {}, replace }));
+  try {
+    first.setBase(initial);
+    second.setBase(initial);
+    first.setText(local);
+    first.touch();
+    vi.mocked(api.writeNote).mockRejectedValueOnce(new Error("note-changed-since-read\n" + disk));
+    await first.flush();
+    expect(vi.mocked(api.writeNote).mock.calls[0][5]).toBe(initial);
+    expect(copies).toHaveBeenCalledWith(path, local);
+    expect(first.dirty).toBe(false);
+    for (const replace of views) expect(replace).toHaveBeenCalledWith(disk, initial);
+  } finally {
+    for (const stop of untrack) stop();
+    first.detach();
+    second.detach();
+  }
 });
 
 test("a closed board with a UTF-8 BOM follows a rename, keeping the BOM and every other byte (S1208 SK review r8)", async () => {
@@ -804,7 +1038,7 @@ test("the link question refuses Update while a vault switch has the window seale
   ]);
   const { default: main } = await import("./main.ts?raw");
   expect(main).toMatch(/accept: \(\) => \{\s*const blocked = linkUpdateBlocked\(\);\s*if \(blocked\) notice\(\[blocked\], \d+\);\s*return !blocked;/);
-  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled\)/);
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled, copies\)/);
   expect(main).toMatch(/const cancelled = \(\) => notice\(linkCancelLines\(from, to\)/);
 });
 

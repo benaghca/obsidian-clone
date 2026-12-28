@@ -1,13 +1,14 @@
 import { Text } from "@codemirror/state";
 import { beforeEach, expect, test, vi } from "vitest";
 import { readFrontmatter } from "../editor/frontmatter";
-import { updateNoteText } from "../fileOps";
+import { attachCanvas, discardCanvases, snapshotCanvases } from "../canvas/pending";
+import { updateNoteText, writeRetargeted } from "../fileOps";
 import { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
 import { resolveLink, rewriteLinks } from "./internal";
 import { moveReach, updateLinks, wrongRewrite } from "./update";
 
-vi.mock("../fileOps", () => ({ updateNoteText: vi.fn().mockResolvedValue(undefined), isMoving: () => false, movesSettled: async () => {} }));
+vi.mock("../fileOps", () => ({ updateNoteText: vi.fn().mockResolvedValue(undefined), isMoving: () => false, movesSettled: async () => {}, writeRetargeted: vi.fn(async () => "done") }));
 /** A workspace with only what a test sets, plus no moves, no saves and no loaded notes. */
 const fake = (w: { vault: object; editors: object }) =>
   ({ onMove: () => () => {}, ...w, vault: { onModified: () => () => {}, ...w.vault }, editors: { doc: () => undefined, ...w.editors } }) as unknown as Workspace;
@@ -374,11 +375,12 @@ test("the failure notice names the notes and says their links may still be old",
     "Grove could not update the links to “New” in 2 notes: B.md, C.md.",
     "Their links may still point at “Old”.",
   ]);
+  expect(lines?.("Old.md", "New.md", ["B.canvas"])?.join(" ")).toMatch(/conflicted copies.*B\.canvas.*Old/);
   expect(lines?.("Old.md", "New.md", ["1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md"])?.[0]).toBe(
     "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
   );
   const { default: main } = await import("../main.ts?raw");
-  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed(, cancelled)?\)/);
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled, copies\)/);
   expect(main).toMatch(/const failed = \(paths: string\[\]\) => notice\(linkFailureLines\(from, to, paths\)/);
 });
 
@@ -787,6 +789,91 @@ test("an overflow that is not the same value is still followed (S1208 TI review 
   await check("other: {\"1e400\": 1, \"+1e400\": 2}\n");
   await check("other: {\"+1e400\": 1, 1e400: 2}\n");
   await check("other: {1e400: 1, \"1e400\": 2}\n");
+});
+
+test("a canvas text card and a drawing text element follow a rename (S1208 TL)", async () => {
+  const canvas = '{"nodes":[{"id":"t","type":"text","text":"see [[Old#H|a]]"},{"id":"f","type":"file","file":"Old.md"},{"id":"g","type":"group","label":"[[Old]]"}],"edges":[{"id":"e","label":"[[Old]]"}]}';
+  const drawing = '{"type":"excalidraw","elements":[{"id":"t","type":"text","text":"[[Old]]","originalText":"[[Old]]"},{"id":"r","type":"rectangle","text":"[[Old]]"}]}';
+  const before = [
+    { path: "Old.md", name: "Old" },
+    { path: "Source.md", name: "Source" },
+    { path: "Board.canvas", name: "Board.canvas" },
+    { path: "Sketch.excalidraw", name: "Sketch.excalidraw" },
+  ];
+  const texts: Record<string, string> = { "Source.md": "[[Old]]", "Board.canvas": canvas, "Sketch.excalidraw": drawing };
+  const ws = fake({
+    vault: { notes: [{ path: "New.md", name: "New" }, before[1]] },
+    editors: { text: async (path: string) => texts[path] ?? "" },
+  });
+  const ask = vi.fn().mockResolvedValue(true);
+  vi.mocked(writeRetargeted).mockClear();
+  // The count comes from the version actually staged for each write.
+  const write: typeof writeRetargeted = async (_ws, path, change, stage) => {
+    stage!(texts[path], change(texts[path]))?.(true);
+    return "done";
+  };
+  vi.mocked(writeRetargeted).mockImplementationOnce(write).mockImplementationOnce(write);
+  // The drawing stores the link in text and originalText, so both count.
+  expect(await updateLinks(ws, "Old.md", "New.md", before, ["Source.md"], style, ask)).toBe(4);
+  expect(ask).toHaveBeenCalledWith(4, 3);
+  expect(updateNoteText).toHaveBeenCalledWith(ws, "Source.md", "[[New]]", "[[Old]]", "tracked.links");
+  const calls = new Map(vi.mocked(writeRetargeted).mock.calls.map((call) => [call[1], call[2] as (text: string) => string | null]));
+  expect(calls.get("Board.canvas")?.(canvas)).toBe(canvas.replace("see [[Old#H|a]]", "see [[New#H|a]]"));
+  expect(calls.get("Sketch.excalidraw")?.(drawing)).toBe(drawing.replace('"text":"[[Old]]","originalText":"[[Old]]"', '"text":"[[New]]","originalText":"[[New]]"'));
+  expect(calls.get("Board.canvas")?.(canvas)).toContain('"file":"Old.md"');
+  vi.mocked(writeRetargeted).mockClear();
+  vi.mocked(updateNoteText).mockClear();
+  const decline = fake({
+    vault: { notes: [{ path: "New.md", name: "New" }] },
+    editors: { text: async () => canvas },
+  });
+  expect(await updateLinks(decline, "Old.md", "New.md", before.slice(0, 3), [], style, async () => false)).toBe(0);
+  expect(writeRetargeted).not.toHaveBeenCalled();
+  expect(updateNoteText).not.toHaveBeenCalled();
+});
+
+test("a dirty canvas keeps an unsaved move and takes the link in that text (S1208 TL)", async () => {
+  // The disk splice and the unsaved drag must advance together. Only the
+  // link goes into the versioned write. The drag stays in the pending save.
+  const diskText = '{"nodes":[{"id":"t","type":"text","text":"see [[Old]]","x":0},{"id":"f","type":"file","file":"Old.md"}],"edges":[]}';
+  const dirty = diskText.replace('"x":0', '"x":40');
+  vi.stubGlobal("window", {
+    setTimeout: (fn: TimerHandler, ms?: number, ...rest: unknown[]) => globalThis.setTimeout(fn, ms, ...rest),
+    clearTimeout: (id?: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const owned = attachCanvas("Board.canvas");
+  owned.setBase(diskText);
+  owned.setText(dirty);
+  owned.touch();
+  try {
+    const before = [
+      { path: "Old.md", name: "Old" },
+      { path: "Board.canvas", name: "Board.canvas" },
+    ];
+    const ws = fake({
+      vault: { notes: [{ path: "New.md", name: "New" }] },
+      editors: { text: async () => diskText },
+    });
+    vi.mocked(writeRetargeted).mockImplementationOnce(async (_ws, _path, change, stage) => {
+      const next = change(diskText);
+      expect(next).toBe(diskText.replace("[[Old]]", "[[New]]"));
+      stage!(diskText, next)?.(true);
+      return "done";
+    });
+    expect(await updateLinks(ws, "Old.md", "New.md", before, [], style, null)).toBe(1);
+    expect(writeRetargeted).toHaveBeenCalledOnce();
+    expect(snapshotCanvases()[0].base).toBe(diskText.replace("[[Old]]", "[[New]]"));
+    const held = snapshotCanvases().find((row) => row.path === "Board.canvas")?.text ?? "";
+    expect(held).toContain('"x":40');
+    expect(held).toContain("see [[New]]");
+    expect(held).toContain('"file":"Old.md"');
+  } finally {
+    discardCanvases(() => true);
+    owned.detach();
+    vi.unstubAllGlobals();
+  }
 });
 
 test("a no-break space in a different name is still followed (S1208 TI review r11)", async () => {
