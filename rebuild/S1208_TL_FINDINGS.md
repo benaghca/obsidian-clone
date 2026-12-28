@@ -12,6 +12,18 @@ None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voik
 
 None observed during the original app day. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
 
+### Closing a split before its save — fixed in r5
+
+Save an edit in split A. Edit B, switch tabs before the debounce fires, accept a rename and drag in A. On `15cad080` A could miss B's saved edit and write stale canvas content over it. In a drawing this could send the drag to a separate copy. Both now adopt the saved snapshot even after B detaches. The next drag keeps both edits and the renamed link in the original file.
+
+### A pending link survives only in a copy — reported in r5
+
+Add a link to Old locally. Change another card externally before the watcher responds, then accept Old → New. The conflict copy can hold the only link. Grove used to count an update even though that copy still linked to Old. It now counts only applied changes and warns the user to check the affected file and its conflicted copies. The independent copy keeps the original edit. This also covers a watcher delivering the change while the question is open.
+
+### A failed split stayed inert after a successful read — fixed in r5
+
+Fail the first read in a new split, then let the watcher read the same bytes as the working sibling. The new split now loads and clears its error without waiting for a change to the file.
+
 ### Save races identified in review — fixed in r4
 
 - Fail a canvas read with a loaded sibling. The failed view stays inert and shows the error. A successful watcher read can rebuild it.

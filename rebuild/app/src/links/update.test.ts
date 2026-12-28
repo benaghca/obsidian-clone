@@ -375,6 +375,7 @@ test("the failure notice names the notes and says their links may still be old",
     "Grove could not update the links to “New” in 2 notes: B.md, C.md.",
     "Their links may still point at “Old”.",
   ]);
+  expect(lines?.("Old.md", "New.md", ["B.canvas"])?.join(" ")).toMatch(/conflicted copies.*B\.canvas.*Old/);
   expect(lines?.("Old.md", "New.md", ["1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md"])?.[0]).toBe(
     "Grove could not update the links to “New” in 7 notes: 1.md, 2.md, 3.md, 4.md, 5.md and 2 more.",
   );
@@ -806,6 +807,12 @@ test("a canvas text card and a drawing text element follow a rename (S1208 TL)",
   });
   const ask = vi.fn().mockResolvedValue(true);
   vi.mocked(writeRetargeted).mockClear();
+  // The count comes from the version actually staged for each write.
+  const write: typeof writeRetargeted = async (_ws, path, change, stage) => {
+    stage!(texts[path], change(texts[path]))?.(true);
+    return "done";
+  };
+  vi.mocked(writeRetargeted).mockImplementationOnce(write).mockImplementationOnce(write);
   // The drawing stores the link in text and originalText, so both count.
   expect(await updateLinks(ws, "Old.md", "New.md", before, ["Source.md"], style, ask)).toBe(4);
   expect(ask).toHaveBeenCalledWith(4, 3);

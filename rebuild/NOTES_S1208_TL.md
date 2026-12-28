@@ -57,7 +57,7 @@ The open-editor rename is the browser script. A right-click in the tree closes t
 
 ## Size
 
-The final source and test totals appear under Fix r4.
+The final source and test totals appear under Fix r5.
 
 A folder move that contains a canvas reads `linkStyle` before the rename. `saveBoundary.test.ts` gives its workspace the same default Workspace already has, so that read does not throw.
 
@@ -117,3 +117,28 @@ Two additional cases surfaced while developing the oracle. Seed 88 exposed a car
 `git diff --check fe275965`, `npx tsc --noEmit` and all 3,313 Vitest tests in 177 files passed. The headless TL, SK, canvas-notes, drawing, drawing-editor, drawing-tools, drawing-commands, math and math-typing scripts passed. Math passed unchanged on retry after one click-away assertion failed. Builds and tests ran offline through `~/.local/bin/heavy`, one at a time. The two regenerated round28 screenshots were restored. The mixed-ending limitation described in Fix r3 remains.
 
 Including the new oracle, source and tests against fe275965 span 40 files with 2,196 lines added and 502 removed. Against 9d42cd8d this fix adds 530 lines net. Both counts exclude the notes, findings and task brief.
+
+## Fix r5
+
+### Reproductions on 15cad080
+
+Before changing production code, ran `surfaceSaves.test.ts` and `saveBarrier.test.ts` through `heavy`. Nine tests failed and 35 passed.
+
+- Seed 11 failed on both formats. Save A, edit B and close it before the debounce, accept a rename and drag in A. The canvas lost B's edit. The drawing split diverged and the drag needed a copy.
+- Seed 6 failed on both formats. Add the only link locally, change another field externally, then accept the rename before watcher delivery. The surviving copy still linked to the old name and the reported count was one.
+- The wider runs stopped at seed 2 on both formats with an unreported old link on a preserved branch. Three focused cases also returned one instead of zero when a watcher intervened during the question, the pending link was removed or another writer already changed it.
+
+### Changes
+
+- `ownedSave.ts` takes the generation from the snapshot's owner even if its editing split has detached. A retry that takes a newer rebased snapshot takes its generation too. Siblings with newer edits keep them. Ordinary notes already use a path slot independent of mounted editors. The note writer now passes its captured generation through the write, and a test checks both saves and their bases when typing continues during the first one.
+- Rename discovery and the applied count are separate. Count the versioned disk rewrite or the pending rewrite that runs when the write succeeds. Watch for copies from discovery through completion, including a watcher firing during the question and divergent drawing inputs. Report affected files through the existing failure notice, which now mentions conflicted copies. Journaled copies keep their exact bytes and can still contain the old name.
+- A matching read can initialize an unread split from the pending snapshot or disk without disturbing loaded siblings. The TL headless script checks the inert state and error clear before any further file change.
+- The earlier r4 description overstated split coverage. The first draw never produced three splits. Mixing the seed before drawing now gives exactly 107, 106 and 107 runs with one, two and three splits per format. The test checks that distribution and actual overlap between versioned writes. It closes and reopens splits before save, adds and removes links, delays watcher replies and checks edits, copies, JSON bytes, accepted targets and each split against the shared base.
+
+### Verification
+
+The first focused run passed both reproductions in both formats. Canvas seed 88 exposed an ordering error in the oracle. An external redirect during the text write can put the old card path back after the file-card writer has finished. The test now records the version seen by the card scan and preserves a later external redirect. It still requires the file card to follow when the scan saw the old target.
+
+`git diff --check fe275965`, `tsc --noEmit`, the full Vitest suite (177 files) and all nine headless scripts passed. The scripts were S1208 TL, TK, SK, canvas-notes, reading, r27a, r27g, drawing and math. The oracle file took 1.28 seconds in the full run, including 640 seeded runs and four focused cases. The additional cases cover a copy already in flight before discovery and a disk rewrite that updates one link while two remain in the copy. Builds and tests ran offline through `~/.local/bin/heavy`, one at a time. Both generated round28 screenshots were restored. The mixed-ending limitation from r3 remains.
+
+Against `15cad080`, source and tests changed in 11 files with 400 lines added and 87 removed. Against `fe275965` the app changes span 41 files with 2,514 lines added and 507 removed. Both totals exclude the notes, findings and task brief.

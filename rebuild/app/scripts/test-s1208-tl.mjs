@@ -327,6 +327,13 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     'a split that failed to read is inert and shows the error');
   await run(async () => {
     window.resumeReads();
+    const { checkBoard } = await import('/src/canvas/pending.ts');
+    checkBoard('TL/Splits.canvas');
+  });
+  check(await until(async () => (await splits()).filter(s => s.includes('outside')).length === 3 &&
+    await run(() => !document.querySelector('.canvas-view[inert], .canvas-view [role=alert]'))),
+    'an unchanged watcher read clears the failed split without another edit');
+  await run(async () => {
     const { api } = await import('/src/api.ts');
     const { checkBoard } = await import('/src/canvas/pending.ts');
     const path = 'TL/Splits.canvas';

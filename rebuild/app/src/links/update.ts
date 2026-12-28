@@ -8,8 +8,8 @@ import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { pathHeld } from "../holdDrain";
-import { retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
-import { moveOpenDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
+import { onCanvasCopy, retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
+import { moveOpenDrawing, onDrawingCopy, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
 import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
@@ -167,7 +167,7 @@ export async function updateLinks(
   const surfaceKind = (path: string): "canvas" | "drawing" | null => /\.canvas$/i.test(path) ? "canvas" : /\.excalidraw$/i.test(path) ? "drawing" : null;
   const boards: BoardSource[] = before.flatMap((n) => {
     const kind = surfaceKind(n.path);
-    return kind ? [{ src: n.path, path: swap(n.path), kind, read: null }] : [];
+    return kind ? [{ src: n.path, path: swap(n.path), kind }] : [];
   });
 
   // Moves after this one, and changes to notes on disk (saves, outside edits).
@@ -288,7 +288,6 @@ export async function updateLinks(
     }
   };
   const rewriteBoard = (n: BoardSource, text: string) => {
-    n.read = text;
     const links: WrittenLink[] = [];
     const apply = n.kind === "canvas" ? rewriteCanvasLinks : rewriteDrawingLinks;
     const result = apply(text, (markdown, spans) => rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void links.push(link), keep, spans));
@@ -300,8 +299,7 @@ export async function updateLinks(
     while (isMoving()) await movesSettled();
     const path = n.path;
     const pending = heldSurface(n);
-    const r = rewriteBoard(n, pending ?? n.read!);
-    if ("unsafe" in r) { missed.push(path); return 0; }
+    if (pending !== undefined && "unsafe" in rewriteBoard(n, pending)) { missed.push(path); return 0; }
     // Even if the pending link disappeared while the question was up,
     // the accepted update still applies to the surviving disk version.
     const change = changeFor(n);
@@ -316,12 +314,19 @@ export async function updateLinks(
       return 0;
     }
     const stage = n.kind === "canvas" ? stageCanvasLinks : stageDrawingLinks;
-    let count = r.count;
+    let count = 0;
     const done = await writeRetargeted(ws, path, change, (disk, next) => {
       const diskResult = rewriteBoard(n, disk);
       if ("unsafe" in diskResult) throw new Error(`Unsafe link update in ${path}`);
-      count = r.count || diskResult.count;
-      return stage(path, disk, next, change);
+      // A retry, watcher or keystroke may have removed the links we saw
+      // during discovery. Count the pending version only if we change it.
+      count = next === null ? 0 : diskResult.count;
+      return stage(path, disk, next, change, text => {
+        const live = rewriteBoard(n, text);
+        if ("unsafe" in live) { missed.push(path); return false; }
+        if (live.count) count = live.count;
+        return true;
+      });
     });
     if (done !== "done") {
       missed.push(path);
@@ -330,6 +335,17 @@ export async function updateLinks(
     return count;
   };
 
+  // A copy can be created by reconciliation, or independently by a
+  // watcher or a sibling while the user decides. Its path isn't in the
+  // pre-move scan. Report any affected copy alongside the original file.
+  const copied = new Map<BoardSource, number>();
+  const copiedBranch = (path: string, text: string) => {
+    const n = boards.find(board => board.path === path);
+    if (!n) return;
+    const r = rewriteBoard(n, text);
+    if (r.count || "unsafe" in r) copied.set(n, r.count);
+  };
+  const stopCanvas = onCanvasCopy(copiedBranch), stopDrawing = onDrawingCopy(copiedBranch);
   try {
     const edits: Source[] = [];
     const boardEdits: BoardSource[] = [];
@@ -375,7 +391,12 @@ export async function updateLinks(
         slice = await breathe(slice);
       }
     }
-    if (!links && !unread.length) return 0;
+    for (const [board, count] of copied) {
+      if (!count || boardEdits.includes(board) || unread.includes(board.path)) continue;
+      boardEdits.push(board);
+      links += count;
+    }
+    if (!links && !unread.length && !copied.size) return 0;
     if (links && ask && !(await ask(links, edits.length + boardEdits.length))) return 0;
     // A vault switch that has sealed this window (its last check passed, here or in the window
     // that started it) can reload the page at any moment, so the update does not start: it is
@@ -400,9 +421,12 @@ export async function updateLinks(
       written += await writeBoard(n);
       slice = await breathe(slice);
     }
-    if (missed.length) failed?.([...missed]);
+    for (const board of copied.keys()) missed.push(board.path);
+    if (missed.length) failed?.([...new Set(missed)]);
     return written;
   } finally {
+    stopCanvas();
+    stopDrawing();
     untrack?.();
     stopMoves();
     stopChanges();
@@ -431,6 +455,10 @@ export function linkFailureLines(from: string, to: string, failed: readonly stri
   const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
   const word = failed.some((path) => !isNoteFile(path)) ? "file" : "note";
   const notes = failed.length === 1 ? `1 ${word}` : `${failed.length} ${word}s`;
+  if (word === "file") return [
+    `Grove could not update every link to “${noteName(to)}” in ${notes} or their conflicted copies.`,
+    `Check ${shown}${more} and any copies for links to “${noteName(from)}”.`,
+  ];
   return [
     `Grove could not update the links to “${noteName(to)}” in ${notes}: ${shown}${more}.`,
     `Their links may still point at “${noteName(from)}”.`,
@@ -443,7 +471,6 @@ interface BoardSource {
   /** Where the file is now. */
   path: string;
   kind: "canvas" | "drawing";
-  read: string | null;
 }
 
 interface Source {

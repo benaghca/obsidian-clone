@@ -6,6 +6,7 @@ export const {
   hold: holdCanvases, release: releaseCanvases, retarget: retargetCanvases, discard: discardCanvases,
   pending: canvasesPending, snapshot: snapshotCanvases, save: saveCanvases,
   useCopies: useCanvasCopies, reconcile: boardChanged, check: checkBoard, read: readBoard,
+  onCopy: onCanvasCopy, keepCopy: preserveCanvasInput,
   cardsUnchanged: fileCardsUnchanged, cardsWritten: fileCardsWritten,
   moveAll: moveOpenCanvases, move: retargetOpenCanvas, stageLinks: stageCanvasLinks,
 } = createSurfaceSaves((before, after, models) => {

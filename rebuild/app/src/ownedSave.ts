@@ -104,6 +104,7 @@ export interface OwnedSaves {
   base(path: string): string | null;
   setBase(path: string, text: string): void;
   models(path: string): string[];
+  adoptUnread(path: string, disk: string): void;
   /** Forget a path's unsaved text (it was kept elsewhere). */
   drop(path: string): void;
   /** The path's unsaved text, or null. */
@@ -157,8 +158,9 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
 
     async function write(text: string) {
       const source = sourceVault();
-      const hook = editorHook(owner);
-      const writerGen = hook?.gen ?? 0, textGen = owner.gen, since = owner.since;
+      // The slot outlives its editor. Compare peers with the generation of
+      // the bytes being sent, even when that editor has already detached.
+      let hook = editorHook(owner), textGen = owner.gen, since = owner.since;
       hook?.begin?.(text);
       for (let tries = 0; ; tries++) {
         const base = checked ? owner.base : null;
@@ -166,7 +168,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         let status: "queued" | "sent";
         try {
           owner.sending = text;
-          status = await writeVaultNote(slot.path, text, undefined, undefined, source, undefined, undefined, undefined, base ?? undefined);
+          status = await writeVaultNote(slot.path, text, undefined, textGen, source, undefined, undefined, undefined, base ?? undefined);
         } catch (err) {
           owner.sending = null;
           // Ours landed; the backend kept the version it displaced as a conflicted copy.
@@ -176,7 +178,11 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
             if (disk === null || tries >= 2 || !checked) throw err;
             const next = checked.conflict(slot.path, disk, text);
             if (next === null) return;
+            // Reconciliation can rebase a newer edit made during the attempt.
             text = next;
+            hook = editorHook(owner);
+            textGen = owner.gen;
+            since = owner.since;
             continue;
           }
         }
@@ -193,7 +199,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         // Clean siblings take the saved model. A newer dirty sibling keeps its own.
         for (const peer of owner.stack) {
           if (peer === hook) continue;
-          if (owner.disk.dirty && peer.gen > writerGen) continue;
+          if (peer.gen > textGen) continue;
           if (peer.adopt) {
             peer.adopt(text);
             peer.loaded = true;
@@ -266,9 +272,9 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
             if (text === owner.slot.text && owner.base !== null) mine.loaded = true;
             return;
           }
+          mine.loaded = true;
           if (checked?.loaded && owner.base !== null) checked.loaded(owner.slot.path, text);
           else owner.base = text;
-          mine.loaded = true;
         },
         get base() { return owner.base; },
         get published() { return owner.published; },
@@ -339,6 +345,16 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
 
     models(path) {
       return owners.get(path)?.stack.flatMap(peer => peer.current?.() ?? []) ?? [];
+    },
+
+    adoptUnread(path, disk) {
+      const owner = owners.get(path);
+      if (!owner) return;
+      for (const peer of owner.stack) {
+        if (peer.loaded || !peer.adopt || peer.current?.() != null) continue;
+        peer.adopt(owner.disk.dirty ? owner.slot.text : disk);
+        peer.loaded = true;
+      }
     },
 
     drop(path) {

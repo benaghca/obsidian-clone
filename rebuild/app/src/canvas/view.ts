@@ -41,7 +41,7 @@ import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { mediaBody } from "./mediaCard";
 import { canvasEdges } from "./edges";
-import { attachCanvas, checkBoard, holdCanvasWrite, loadCanvas, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, checkBoard, holdCanvasWrite, loadCanvas, preserveCanvasInput, trackCanvas, useCanvasCopies } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -828,7 +828,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   function keepInput(session: Input, text: string) {
     if (session.value() === session.start) { session.stop(); return; }
     session.detached = true;
-    const kept = keepCanvasCopy(ws, owned.path(), withInput(session, text));
+    const kept = preserveCanvasInput(owned.path(), withInput(session, text));
     if (kept !== true) holdKept(kept);
     session.stop();
   }
@@ -851,7 +851,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (shared === source || !inputLost(session, shared, source)) return false;
     session.detached = true;
     if (session.value() !== session.start) {
-      const kept = keepCanvasCopy(ws, owned.path(), withInput(session, shared));
+      const kept = preserveCanvasInput(owned.path(), withInput(session, shared));
       if (kept !== true) holdKept(kept);
     }
     const before = source;

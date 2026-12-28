@@ -31,9 +31,27 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     settled: resumeReads,
     conflict: (path, disk) => reconcile(path, disk) ? owned.held(path) : null,
   });
-  let keepCopy: KeepCopy | null = null;
+  let copier: KeepCopy | null = null;
   const kept = new Map<string, string>();
-  const keeping = new Set<string>();
+  const keeping = new Map<string, string>();
+  const listeners = new Set<(path: string, text: string) => void>();
+
+  // A watcher can split off the only link while a rename question is
+  // open. Once journaled the copy is independent of the original path.
+  function onCopy(listen: (path: string, text: string) => void) {
+    listeners.add(listen);
+    for (const branch of branches) listen(branch.path, branch.text);
+    for (const [path, text] of keeping) listen(path, text);
+    for (const [path, text] of kept) listen(path, text);
+    return () => listeners.delete(listen);
+  }
+
+  function keepCopy(path: string, text: string) {
+    if (!copier) throw new Error(`No place to keep the unsaved edits of ${path}`);
+    const result = copier(path, text);
+    for (const listen of listeners) listen(path, text);
+    return result;
+  }
 
   function move(path: string, change: Change) {
     owned.rewrite(path, change);
@@ -44,7 +62,12 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
   // outside change keep the unsaved version before replacing the open models.
   function reconcile(path: string, disk: string): boolean {
     const base = owned.base(path);
-    if (matches(base, disk) || matches(owned.sending(path), disk) || matches(staged.get(path) ?? null, disk)) return true;
+    if (matches(base, disk)) {
+      // A sibling may have established this base while another read failed.
+      owned.adoptUnread(path, disk);
+      return true;
+    }
+    if (matches(owned.sending(path), disk) || matches(staged.get(path) ?? null, disk)) return true;
     const pending = owned.held(path);
     const models = owned.models(path);
     if (pending !== null) models.push(pending);
@@ -52,19 +75,19 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     if (change) {
       move(path, change);
       owned.setBase(path, disk);
+      owned.adoptUnread(path, disk);
       return true;
     }
     // Include text still being typed in a drawing in any conflicted copy.
     for (const view of [...open]) if (view.path === path) view.finishInput?.();
     const held = owned.held(path);
     if (held !== null && kept.get(path) !== held) {
-      if (!keepCopy) throw new Error(`No place to keep the unsaved edits of ${path}`);
       if (keeping.has(path)) throw new Error(`The unsaved edits of ${path} are still being kept`);
       const done = keepCopy(path, held);
       if (done !== true) {
         // Storage refused the journal record. Until the create lands, keep
         // the edit and the old base so even a concurrent flush stays checked.
-        keeping.add(path);
+        keeping.set(path, held);
         void done.then((ok) => {
           keeping.delete(path);
           if (!ok) return;
@@ -154,7 +177,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
 
   // Keep a proposed echo separate from the actual save base. Delay new saves
   // and re-read any outstanding watcher/first reads after the attempt settles.
-  function stageLinks(path: string, disk: string, next: string | null, change: Change) {
+  function stageLinks(path: string, disk: string, next: string | null, change: Change, acceptPending?: (text: string) => boolean) {
     if (staged.has(path) || owned.sending(path) !== null) throw new Error(`Already updating links in ${path}`);
     if (owned.base(path) !== null) reconcile(path, disk.replace(/^\uFEFF/, ""));
     // Even when another writer already fixed the link, a first read in
@@ -166,6 +189,13 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
       staged.delete(path);
       try {
         if (!landed) return;
+        const held = owned.held(path);
+        if (held !== null && acceptPending && !acceptPending(held)) {
+          // The edit acquired an unsafe link during the write. Keep it
+          // intact and reconcile any disk change as an outside edit.
+          if (next !== null) reconcile(path, next);
+          return;
+        }
         move(path, change);
         if (next !== null && matches(owned.base(path), disk)) owned.setBase(path, next);
       } finally {
@@ -182,7 +212,6 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
   const branches = new Set<Branch>();
   function preserve(branch: Branch): true | Promise<boolean> {
     if (branch.work) return branch.work;
-    if (!keepCopy) throw new Error(`No place to keep the unsaved edits of ${branch.path}`);
     const result = keepCopy(branch.path, branch.text);
     if (result === true) {
       branches.delete(branch);
@@ -239,13 +268,13 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     for (const view of [...open]) view.move?.(change);
   }
 
-  function useCopies(keep: KeepCopy) { keepCopy = keep; }
+  function useCopies(keep: KeepCopy) { copier = keep; }
   const { attach, hold, release, retarget, discard, snapshot } = owned;
   function pending(which: (path: string) => boolean = () => true) {
     return owned.pending(which) || [...branches].some(b => which(b.path));
   }
   return {
     attach, track, holdWrite, save, commitScene, cardsUnchanged, cardsWritten, move, moveAll, useCopies, reconcile, read, check, load, stageLinks,
-    hold, release, retarget, discard, pending, snapshot,
+    hold, release, retarget, discard, pending, snapshot, onCopy, keepCopy,
   };
 }
