@@ -1,0 +1,326 @@
+// S1208 TM: rename and move leave wikilinks and embeds alone inside indented code blocks
+// and CommonMark HTML blocks (in notes, canvas text cards, and drawing text elements),
+// while updating real links outside those blocks (aliases, headings, blocks, shortest paths).
+// Real clicks, right-clicks, hover, drag-and-drop and typing in headless Chromium.
+import { withBrowser, sleep } from './browser.mjs';
+
+await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
+  const until = async (test, tries = 80) => {
+    for (let i = 0; i < tries; i++) {
+      if (await test()) return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  const type = async (text) => {
+    for (const c of text) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: c, text: c, unmodifiedText: c });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: c });
+      await sleep(15);
+    }
+  };
+  const read = (path) => run(async (path) => {
+    const { api } = await import('/src/api.ts');
+    return api.readNote(path).catch(() => null);
+  }, path);
+  const row = (path) => run((path) => {
+    const el = document.querySelector(`.nav-files-container [data-path="${path}"]`);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.x + 30, y: r.y + r.height / 2 };
+  }, path);
+  const menu = async (title) => {
+    const at = await run((title) => {
+      const item = [...document.querySelectorAll('.menu .menu-item')].find((el) => (el.querySelector('.menu-item-title') ?? el).textContent.trim() === title);
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return { x: r.x + Math.min(24, r.width / 2), y: r.y + r.height / 2 };
+    }, title);
+    check(!!at, `menu has ${title}`);
+    if (at) await click(at);
+  };
+  const button = async (title) => {
+    const at = await run((title) => {
+      const item = [...document.querySelectorAll('.modal button')].find((el) => el.textContent.trim() === title);
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }, title);
+    check(!!at, `dialog has ${title}`);
+    if (at) await click(at);
+  };
+
+  const noteText = [
+    '---',
+    'related:',
+    '    - "[[Target]]"',
+    'html: "<div>"',
+    'code: "```"',
+    '---',
+    'See [[Target#Part|alias]] and ![[Target#^blk]] and [md](Target.md#Part)',
+    '',
+    '    [[Target]] ![[Target]] [md](Target.md)',
+    '\t[[Target#^blk]]',
+    '',
+    'Para',
+    '    [[Target]]',
+    '',
+    '- item',
+    '',
+    '      [[Target]]',
+    '     [[Target]]',
+    '',
+    '- fence',
+    '    ```',
+    '    [[Target]]',
+    '    ```',
+    '',
+    '>     [[Target]]',
+    '>    [[Target]]',
+    '',
+    '<pre>',
+    '[[Target]]',
+    '</pre>',
+    '<!-- [[Target]] -->',
+    '<!--',
+    '![[Target]]',
+    '-->',
+    '<div>',
+    '[[Target]]',
+    '</div>',
+    '',
+    '<div>',
+    '',
+    '[[Target]]',
+    '',
+    '</div>',
+    '',
+    '<span class="note">',
+    '[[Target]]',
+    '</span>',
+    '',
+    'Para2',
+    '<span>',
+    '[[Target]]',
+    '</span>',
+    '',
+    'Inline <span>[[Target]]</span>',
+  ].join('\n');
+
+  const cardText = [
+    '    [[Target]]',
+    '- item',
+    '',
+    '      ![[Target]]',
+    '<div>',
+    '[[Target#Part|a]]',
+    '</div>',
+    '',
+    '<!-- [[Target]] -->',
+    'live [[Target#Part|shown]] ![[Target#^blk]]',
+  ].join('\n');
+
+  const canvas = JSON.stringify({
+    nodes: [
+      { id: 't', type: 'text', text: cardText, x: 20, y: 20, width: 340, height: 240 },
+      { id: 'f', type: 'file', file: 'TM/Target.md', x: 400, y: 20, width: 200, height: 80 },
+    ],
+    edges: [],
+  }, null, 2);
+
+  const drawText = '    [[Target]]\n<pre>\n![[Target]]\n</pre>\n[[Target|card]]';
+  const drawing = JSON.stringify({
+    type: 'excalidraw', version: 2, source: 'grove',
+    elements: [
+      { id: 't', type: 'text', x: 10, y: 10, width: 180, height: 80, text: drawText, originalText: drawText, fontSize: 20, fontFamily: 1 },
+    ],
+    appState: { viewBackgroundColor: '#ffffff' }, files: {},
+  });
+
+  const codeOnly = [
+    '    [[OnlyCode]]',
+    '',
+    '<div>',
+    '![[OnlyCode]]',
+    '</div>',
+    '',
+    '<!-- [[OnlyCode]] -->',
+  ].join('\n');
+
+  await run(async (files) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('TM');
+    await api.createFolder('TM/Archive');
+    for (const [path, text] of Object.entries(files)) await api.createNote(path, text);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+    settings.set('app.json', 'alwaysUpdateLinks', false);
+    settings.set('app.json', 'newLinkFormat', 'shortest');
+  }, {
+    'TM/Target.md': '# Target\n\n## Part\n\nBody ^blk\n',
+    'TM/OnlyCode.md': '# OnlyCode\n',
+    'TM/CodeOnly.md': codeOnly,
+    'TM/Notes.md': noteText,
+    'TM/Board.canvas': canvas,
+    'TM/Sketch.excalidraw': drawing,
+  });
+
+  // Expand TM folder.
+  const folder = await row('TM');
+  check(!!folder, 'TM folder is visible in file tree');
+  if (folder) await click(folder);
+  await sleep(150);
+
+  // 1. Renaming a note mentioned ONLY in indented code / HTML blocks asks no question and changes nothing.
+  let at = await row('TM/OnlyCode.md');
+  check(!!at, 'OnlyCode is in the file list');
+  if (at) {
+    await move(at);
+    await click(at, 'right');
+  }
+  await sleep(50);
+  await menu('Rename...');
+  check(await until(() => run(() => document.activeElement?.isContentEditable === true)), 'OnlyCode is ready to rename');
+  await chord('a');
+  await type('OnlyCode2');
+  await press('Enter');
+  check(await until(async () => (await read('TM/OnlyCode2.md')) !== null), 'OnlyCode renamed to OnlyCode2');
+  await sleep(200);
+  check(await run(() => !document.querySelector('.modal')), 'no link-update dialog for code/HTML-only mentions');
+  check((await read('TM/CodeOnly.md')) === codeOnly, 'CodeOnly.md stayed byte-identical');
+
+  // 2. Open the note, canvas and drawing, then rename Target -> Renamed and accept.
+  await run(() => ws.open('TM/Notes.md'));
+  await run(() => ws.open('TM/Board.canvas', { where: 'right' }));
+  await run(() => ws.open('TM/Sketch.excalidraw', { where: 'right' }));
+  check(await until(() => run(() => !!document.querySelector('[data-node-id="t"]') && !!document.querySelector('.drawing-view'))), 'note, canvas and drawing are open');
+
+  at = await row('TM/Target.md');
+  check(!!at, 'Target is in the file list');
+  if (at) {
+    await move(at);
+    await click(at, 'right');
+  }
+  await sleep(50);
+  await menu('Rename...');
+  check(await until(() => run(() => document.activeElement?.isContentEditable === true)), 'Target is ready to rename');
+  await chord('a');
+  await type('Renamed');
+  await press('Enter');
+
+  // Count:
+  // Notes.md: 1 (frontmatter) + 3 (See line) + 1 (Para 4sp) + 1 (list 5sp) + 1 (quote 4sp) + 1 (div blank) + 1 (Para2 span) + 1 (Inline span) = 10
+  // Board.canvas: 2 (live [[Target#Part|shown]] and ![[Target#^blk]])
+  // Sketch.excalidraw: 2 (text + originalText live [[Target|card]])
+  // Total = 14 links in 3 files.
+  const asked = await until(() => run(() => document.querySelector('.modal-content')?.textContent?.includes('Update ')));
+  const question = await run(() => document.querySelector('.modal-content')?.textContent ?? '');
+  check(asked && question.includes('Update 14 links in 3 files'), `dialog counts only live links outside indented code and HTML blocks (${question})`);
+  await button('Update');
+
+  const expectedNote = [
+    '---',
+    'related:',
+    '    - "[[Renamed]]"',
+    'html: "<div>"',
+    'code: "```"',
+    '---',
+    'See [[Renamed#Part|alias]] and ![[Renamed#^blk]] and [md](Renamed.md#Part)',
+    '',
+    '    [[Target]] ![[Target]] [md](Target.md)',
+    '\t[[Target#^blk]]',
+    '',
+    'Para',
+    '    [[Renamed]]',
+    '',
+    '- item',
+    '',
+    '      [[Target]]',
+    '     [[Renamed]]',
+    '',
+    '- fence',
+    '    ```',
+    '    [[Target]]',
+    '    ```',
+    '',
+    '>     [[Target]]',
+    '>    [[Renamed]]',
+    '',
+    '<pre>',
+    '[[Target]]',
+    '</pre>',
+    '<!-- [[Target]] -->',
+    '<!--',
+    '![[Target]]',
+    '-->',
+    '<div>',
+    '[[Target]]',
+    '</div>',
+    '',
+    '<div>',
+    '',
+    '[[Renamed]]',
+    '',
+    '</div>',
+    '',
+    '<span class="note">',
+    '[[Target]]',
+    '</span>',
+    '',
+    'Para2',
+    '<span>',
+    '[[Renamed]]',
+    '</span>',
+    '',
+    'Inline <span>[[Renamed]]</span>',
+  ].join('\n');
+
+  check(await until(async () => (await read('TM/Notes.md')) === expectedNote, 100), `Notes.md kept indented code and HTML blocks and updated real links (${await read('TM/Notes.md')})`);
+
+  const expectedCard = cardText.replace('live [[Target#Part|shown]] ![[Target#^blk]]', 'live [[Renamed#Part|shown]] ![[Renamed#^blk]]');
+  check(await until(async () => {
+    const raw = await read('TM/Board.canvas');
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    return data.nodes.find((n) => n.id === 't').text === expectedCard && data.nodes.find((n) => n.id === 'f').file === 'TM/Renamed.md';
+  }, 100), `Board.canvas kept indented code and HTML blocks and updated live links (${await read('TM/Board.canvas')})`);
+
+  const expectedDraw = drawText.replace('[[Target|card]]', '[[Renamed|card]]');
+  check(await until(async () => {
+    const raw = await read('TM/Sketch.excalidraw');
+    if (!raw) return false;
+    const el = JSON.parse(raw).elements[0];
+    return el.text === expectedDraw && el.originalText === expectedDraw;
+  }, 100), `Sketch.excalidraw kept indented code and HTML blocks and updated live links (${await read('TM/Sketch.excalidraw')})`);
+
+  // 3. Drag TM/Renamed.md into TM/Archive (relative link format to force path rewrite on move).
+  await run(() => {
+    settings.set('app.json', 'newLinkFormat', 'relative');
+    settings.set('app.json', 'alwaysUpdateLinks', true);
+  });
+  const src = await row('TM/Renamed.md');
+  const dst = await row('TM/Archive');
+  check(!!src && !!dst, 'Renamed and Archive are visible for drag move');
+  if (src && dst) {
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: src.x, y: src.y, button: 'left', buttons: 1, clickCount: 1 });
+    for (let step = 1; step <= 6; step++) {
+      await send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: src.x + ((dst.x - src.x) * step) / 6,
+        y: src.y + ((dst.y - src.y) * step) / 6,
+        button: 'left',
+        buttons: 1,
+      });
+      await sleep(20);
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: dst.x, y: dst.y, button: 'left', buttons: 0, clickCount: 1 });
+  }
+  check(await until(async () => (await read('TM/Archive/Renamed.md')) !== null, 100), 'Renamed moved into TM/Archive via drag');
+  check(await until(async () => {
+    const text = await read('TM/Notes.md');
+    return text?.includes('See [[Archive/Renamed#Part|alias]]')
+      && text.includes('    [[Target]] ![[Target]] [md](Target.md)')
+      && text.includes('<div>\n[[Target]]\n</div>')
+      && text.includes('<div>\n\n[[Archive/Renamed]]\n\n</div>');
+  }, 100), `move updated relative links outside code/HTML and preserved indented code and HTML blocks (${await read('TM/Notes.md')})`);
+});

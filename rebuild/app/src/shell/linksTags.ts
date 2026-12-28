@@ -2,6 +2,8 @@
 
 import { splitFrontmatter } from "../editor/frontmatter";
 import { isNotePath } from "../links/external";
+import { markdownBlockReader } from "../links/internal";
+import { frontmatterClose } from "../links/yamlText";
 import { kept } from "../memo";
 import { compareNames } from "../paths";
 import type { NoteSpans } from "./noteSpans";
@@ -99,11 +101,13 @@ export function outgoingTargets({ prose, links }: NoteSpans): string[] {
 /** The [[link]] targets in a note, in order, skipping fenced and inline code, as the backend's link index finds them. */
 export function wikilinkTargets(text: string): string[] {
   const out: string[] = [];
-  const fences = new Fences();
-  for (const raw of text.split("\n")) {
+  const lines = text.split("\n");
+  const frontEnd = frontmatterClose(lines);
+  const fenced = markdownBlockReader({ indented: false, html: false });
+  for (let i = 0; i < lines.length; i++) {
     // Same trailing-CR drop as tagsInText: the fence pattern's `.` does not match CR.
-    const line = raw.replace(/\r$/, "");
-    if (fences.step(line) || !line.includes("[[")) continue;
+    const line = lines[i].replace(/\r$/, "");
+    if ((i > frontEnd && fenced(line)) || !line.includes("[[")) continue;
     for (const m of withoutInlineCode(line).matchAll(WIKILINK)) {
       const target = wikiTarget(m[1]);
       if (target) out.push(target);

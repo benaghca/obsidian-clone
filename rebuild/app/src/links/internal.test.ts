@@ -227,15 +227,15 @@ test("renaming leaves double-backtick spans and short or deeply indented fences 
   ].join("\n"));
   expect(rewrite(fenced.text)).toEqual({ text: fenced.text, count: 0 });
 
-  // The indented fence line stays, and it does not protect the link under it.
-  // An indented code block is not a fence; links there are still rewritten.
+  // The indented fence line stays, and it does not open a fence; it is indented code.
+  // Links in indented code stay, while a link after it at column 0 follows.
   expect(rewrite("```\n    [[Old]]\n    ```\n[[Old]]\n```\n")).toEqual({
     text: "```\n    [[Old]]\n    ```\n[[Old]]\n```\n",
     count: 0,
   });
   expect(rewrite("    [[Old]]\n    ```\n[[Old]]")).toEqual({
-    text: "    [[New name]]\n    ```\n[[New name]]",
-    count: 2,
+    text: "    [[Old]]\n    ```\n[[New name]]",
+    count: 1,
   });
   expect(rewrite("`` a`b ``\n``x``\n````\n```\n[[Keep]]\n````\n    ```\n").count).toBe(0);
   expect(rewrite("`` a`b ``\n``x``\n````\n```\n[[Keep]]\n````\n    ```\n").text).toBe("`` a`b ``\n``x``\n````\n```\n[[Keep]]\n````\n    ```\n");
@@ -432,7 +432,7 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "blank line ends a quoted fence", lines: ["- item", "  > ```", "", "  > [[Old]]", "[[Old]]"], want: ["- item", "  > ```", "", "  > [[New]]", "[[New]]"] },
     { name: "blank line stays inside a list fence", lines: ["- ```", "", "  [[Old]]", "  ```", "[[Old]]"], want: ["- ```", "", "  [[Old]]", "  ```", "[[New]]"] },
     { name: "no space after the marker", lines: ["- item", "  >```", "  >[[Old]]", ">[[Old]]"], want: ["- item", "  >```", "  >[[Old]]", ">[[New]]"] },
-    { name: "four spaces does not open a quote", lines: ["    > ```", "    [[Old]]", "[[Old]]"], want: ["    > ```", "    [[New]]", "[[New]]"] },
+    { name: "four spaces does not open a quote", lines: ["    > ```", "    [[Old]]", "[[Old]]"], want: ["    > ```", "    [[Old]]", "[[New]]"] },
     { name: "an open quote continues past three columns", lines: ["> ```", "    > [[Old]]", "    > ```", "[[Old]]"], want: ["> ```", "    > [[Old]]", "    > ```", "[[New]]"] },
     { name: "an open quote in an item continues past three columns", lines: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[Old]]"], want: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[New]]"] },
     { name: "tab keeps the quote inside the item", lines: ["- item", "\t> ```", "\t> [[Old]]", "> [[Old]]"], want: ["- item", "\t> ```", "\t> [[Old]]", "> [[New]]"] },
@@ -443,7 +443,7 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "dropping one quote opens the next fence", lines: ["- item", "  > > ```", "  > > [[Old]]", "  > ```", "  > [[Old]]", "  [[Old]]"], want: ["- item", "  > > ```", "  > > [[Old]]", "  > ```", "  > [[Old]]", "  [[New]]"] },
     { name: "empty item", lines: ["-", "  > ```", "  > [[Old]]", "> [[Old]]"], want: ["-", "  > ```", "  > [[Old]]", "> [[New]]"] },
     { name: "content column follows a wide first line", lines: ["-    item", "     > ```", "     > [[Old]]", "> [[Old]]"], want: ["-    item", "     > ```", "     > [[Old]]", "> [[New]]"] },
-    { name: "five spaces of padding is not a fence", lines: ["-     ```", "      [[Old]]"], want: ["-     ```", "      [[New]]"] },
+    { name: "five spaces of padding is not a fence", lines: ["-     ```", "      [[Old]]"], want: ["-     ```", "      [[Old]]"] },
     { name: "the quote ends and the link left in the item follows", lines: ["- item", "  > ```", "  > [[Old]]", "  [[Old]]", "  > [[Old]]"], want: ["- item", "  > ```", "  > [[Old]]", "  [[New]]", "  > [[New]]"] },
     { name: "a list marker three columns in", lines: ["   - ```", "     [[Old]]", "     ```", "[[Old]]"], want: ["   - ```", "     [[Old]]", "     ```", "[[New]]"] },
     // One tab reaches column 4, which is both items' content column. The link stays code (S1208 TK r4).
@@ -467,23 +467,54 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "a closed fence ends the item before the lazy line", lines: ["- item", "    ```", "    code", "    ```", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "    ```", "    code", "    ```", "lazy", "    ```", "    [[New]]", "    ```"] },
     { name: "an empty item does not keep a lazy line", lines: ["-", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["-", "lazy", "    ```", "    [[New]]", "    ```"] },
     { name: "a wide line in the paragraph does not hide the next fence", lines: ["- item", "      code", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "      code", "lazy", "    ```", "    [[Old]]", "    ```"] },
+    // Indented code blocks, at top level, in lists and in quotes (S1208 TM).
+    { name: "top-level indented code block", lines: ["    [[Old]]", "    still [[Old]]", "", "    [[Old]]", "[[Old]]"], want: ["    [[Old]]", "    still [[Old]]", "", "    [[Old]]", "[[New]]"] },
+    { name: "indented code cannot interrupt a paragraph", lines: ["para", "    [[Old]]", "", "    [[Old]]"], want: ["para", "    [[New]]", "", "    [[Old]]"] },
+    { name: "indented code after heading and thematic break", lines: ["# Heading", "    [[Old]]", "---", "    [[Old]]", "[[Old]]"], want: ["# Heading", "    [[Old]]", "---", "    [[Old]]", "[[New]]"] },
+    { name: "indented code inside a list item after blank line", lines: ["- item", "", "      [[Old]]", "     [[Old]]", "[[Old]]"], want: ["- item", "", "      [[Old]]", "     [[New]]", "[[New]]"] },
+    { name: "indented code on first line of a list item", lines: ["-     [[Old]]", "      [[Old]]", "    [[Old]]", "[[Old]]"], want: ["-     [[Old]]", "      [[Old]]", "    [[New]]", "[[New]]"] },
+    { name: "indented code in an ordered list item", lines: ["10. item", "", "        [[Old]]", "       [[Old]]"], want: ["10. item", "", "        [[Old]]", "       [[New]]"] },
+    { name: "indented code in a nested list", lines: ["- outer", "  - inner", "", "        [[Old]]", "       [[Old]]", "[[Old]]"], want: ["- outer", "  - inner", "", "        [[Old]]", "       [[New]]", "[[New]]"] },
+    { name: "empty list item followed by indented code", lines: ["-", "      [[Old]]", "     [[Old]]"], want: ["-", "      [[Old]]", "     [[New]]"] },
+    { name: "empty list item closed by blank line before indented code", lines: ["-", "", "    [[Old]]", "[[Old]]"], want: ["-", "", "    [[Old]]", "[[New]]"] },
+    { name: "nested empty list item closed by blank leaves outer item open", lines: ["- -", "", "    [[Old]]"], want: ["- -", "", "    [[New]]"] },
+    { name: "indented code inside a blockquote", lines: ["> intro", ">", ">     [[Old]]", ">    [[Old]]", "[[Old]]"], want: ["> intro", ">", ">     [[Old]]", ">    [[New]]", "[[New]]"] },
+    { name: "indented code after link reference definition", lines: ["[ref]: /url", "    [[Old]]", "[[Old]]"], want: ["[ref]: /url", "    [[Old]]", "[[New]]"] },
+    // HTML blocks (CommonMark types 1-7), at top level, in lists and in quotes (S1208 TM).
+    { name: "HTML type 1 pre block across blank lines", lines: ["<pre>", "[[Old]]", "", "[[Old]]", "</pre>", "[[Old]]"], want: ["<pre>", "[[Old]]", "", "[[Old]]", "</pre>", "[[New]]"] },
+    { name: "HTML type 1 script and style single-line and case-insensitive", lines: ["<SCRIPT>[[Old]]</SCRIPT>", "[[Old]]", "<Style>", "[[Old]]", "</style>", "[[Old]]"], want: ["<SCRIPT>[[Old]]</SCRIPT>", "[[New]]", "<Style>", "[[Old]]", "</style>", "[[New]]"] },
+    { name: "HTML type 1 textarea interrupts paragraph", lines: ["para", "<textarea>", "[[Old]]", "</textarea>", "[[Old]]"], want: ["para", "<textarea>", "[[Old]]", "</textarea>", "[[New]]"] },
+    { name: "HTML type 2 comment single-line and multi-line", lines: ["<!-- [[Old]] -->", "[[Old]]", "<!--", "", "[[Old]]", "-->", "[[Old]]"], want: ["<!-- [[Old]] -->", "[[New]]", "<!--", "", "[[Old]]", "-->", "[[New]]"] },
+    { name: "HTML type 2 comment in quote ended by blank line outside quote", lines: ["> <!--", ">", "> [[Old]]", "", "[[Old]]"], want: ["> <!--", ">", "> [[Old]]", "", "[[New]]"] },
+    { name: "HTML type 3 processing instruction", lines: ["<?xml", "[[Old]]", "?>", "[[Old]]"], want: ["<?xml", "[[Old]]", "?>", "[[New]]"] },
+    { name: "HTML type 4 declaration", lines: ["<!DOCTYPE html", "[[Old]]", ">", "[[Old]]"], want: ["<!DOCTYPE html", "[[Old]]", ">", "[[New]]"] },
+    { name: "HTML type 5 CDATA", lines: ["<![CDATA[", "[[Old]]", "]]>", "[[Old]]"], want: ["<![CDATA[", "[[Old]]", "]]>", "[[New]]"] },
+    { name: "HTML type 6 div interrupts paragraph and ends on blank line", lines: ["para", "<div>", "[[Old]]", "</div>", "[[Old]]", "", "[[Old]]"], want: ["para", "<div>", "[[Old]]", "</div>", "[[Old]]", "", "[[New]]"] },
+    { name: "HTML type 6 with blank lines around inner markdown link", lines: ["<div>", "", "[[Old]]", "", "</div>"], want: ["<div>", "", "[[New]]", "", "</div>"] },
+    { name: "HTML type 6 inside list item ends on blank or list exit", lines: ["- <div>", "  [[Old]]", "", "  [[Old]]", "- <details>", "  [[Old]]", "[[Old]]"], want: ["- <div>", "  [[Old]]", "", "  [[New]]", "- <details>", "  [[Old]]", "[[New]]"] },
+    { name: "HTML type 6 inside blockquote ends on quote exit", lines: ["> <div>", "> [[Old]]", "[[Old]]"], want: ["> <div>", "> [[Old]]", "[[New]]"] },
+    { name: "HTML type 6 interrupts lazy continuation", lines: ["- item", "lazy", "  <div>", "  [[Old]]", "", "  [[Old]]"], want: ["- item", "lazy", "  <div>", "  [[Old]]", "", "  [[New]]"] },
+    { name: "HTML type 7 standalone tag ends on blank line", lines: ["<span class=\"x\">", "[[Old]]", "</span>", "", "[[Old]]"], want: ["<span class=\"x\">", "[[Old]]", "</span>", "", "[[New]]"] },
+    { name: "HTML type 7 cannot interrupt a paragraph or lazy line", lines: ["para", "<span>", "[[Old]]", "</span>", "", "- item", "lazy", "  <span>", "  [[Old]]"], want: ["para", "<span>", "[[New]]", "</span>", "", "- item", "lazy", "  <span>", "  [[New]]"] },
+    { name: "inline HTML tags keep real links updating", lines: ["<span>[[Old]]</span>", "hello <div>[[Old]]</div>", "para", "    <div>", "    [[Old]]"], want: ["<span>[[New]]</span>", "hello <div>[[New]]</div>", "para", "    <div>", "    [[New]]"] },
   ];
   // The rows above are what the editor's Markdown parser treats as a fence. A tab is columns: it
   // advances to the next multiple of four, and `mixed` spends a space before a tab so the tab
   // starts off a stop. Where a row has no room for that, its indent is rounded up to a tab stop.
   const editor = markdownLanguage.parser;
+  const SKIP_NODES = new Set(["FencedCode", "CodeBlock", "HTMLBlock", "CommentBlock", "ProcessingInstructionBlock"]);
   const keptByEditor = (lines: string[]) => {
     const tree = editor.parse(lines.join("\n"));
     let off = 0;
     return lines.map((line) => {
       const at = line.indexOf("[[Old]]");
-      let fenced = false;
+      let skipped = false;
       if (at >= 0) {
         const pos = off + at;
-        tree.iterate({ enter: (n) => void (n.name === "FencedCode" && n.from <= pos && pos < n.to && (fenced = true)) });
+        tree.iterate({ enter: (n) => void (SKIP_NODES.has(n.name) && n.from <= pos && pos < n.to && (skipped = true)) });
       }
       off += line.length + 1;
-      return at >= 0 && !fenced ? line.replace("[[Old]]", "[[New]]") : line;
+      return at >= 0 && !skipped ? line.replace("[[Old]]", "[[New]]") : line;
     });
   };
   const encode = (start: number, n: number, mixed: boolean) => {
@@ -540,6 +571,7 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
   for (const c of cases) {
     expect(rewrite(c.lines), c.name).toEqual(c.want);
     expect(keptByEditor(c.lines), `${c.name} (editor)`).toEqual(c.want);
+    if (!c.lines.some((line) => /^[ \t]/.test(line))) continue;
     const tab = vary(c.lines, false), mixed = vary(c.lines, true);
     expect(tab.some((line) => line.includes("\t")), `${c.name} (tabs)`).toBe(true);
     expect(mixed.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
@@ -591,4 +623,54 @@ test("a rename follows links and embeds in a table, whose pipe is written \\| (S
     count: 4,
   });
   expect(rewriteLinks(text, "Home.md", "pic.png", "art/photo.png", files("Home.md", "Old.md", "Older.md", "pic.png"), files("Home.md", "Old.md", "Older.md", "art/photo.png"), style).text).toContain("| ![[photo.png\\|40]] |");
+});
+
+test("indented code, CommonMark HTML blocks and frontmatter interact cleanly on rename (S1208 TM)", () => {
+  const before = vaultOf("Home.md", "Dir/Old.md", "pic.png");
+  const after = vaultOf("Home.md", "Dir/New.md", "pic.png");
+  const style = { format: "shortest", wikilinks: true } as const;
+  const rewrite = (text: string) => rewriteLinks(text, "Home.md", "Dir/Old.md", "Dir/New.md", before, after, style);
+
+  // Indented code keeps wikilinks, embeds and Markdown links, while links outside keep aliases, headings, blocks and shortest paths.
+  const indented = [
+    "---",
+    "related:",
+    '    - "[[Old]]"',
+    'html: "<div>"',
+    'code: "```"',
+    "---",
+    "    [[Old]] ![[Old#Part|shown]] [old](Dir/Old.md)",
+    "\t[[Old#^blk]]",
+    "[[Old#Part|shown]] ![[Old#^blk]] [old](Dir/Old.md#Part)",
+  ].join("\n");
+  expect(rewrite(indented)).toEqual({
+    text: [
+      "---",
+      "related:",
+      '    - "[[New]]"',
+      'html: "<div>"',
+      'code: "```"',
+      "---",
+      "    [[Old]] ![[Old#Part|shown]] [old](Dir/Old.md)",
+      "\t[[Old#^blk]]",
+      "[[New#Part|shown]] ![[New#^blk]] [old](New.md#Part)",
+    ].join("\n"),
+    count: 4,
+  });
+
+  // CommonMark 0.31.2 HTML block rules beyond Lezer's parser: self-closing type 7, lowercase declaration,
+  // declaration inside a blockquote (where ">" is the quote marker, not the closing ">"), and <pre/> not type 1 or 7.
+  const htmlCases: [string, string[], string[]][] = [
+    ["type 7 self-closing tag", ["<custom-tag />", "[[Old]]", "![[Old]]", "", "[[Old]]"], ["<custom-tag />", "[[Old]]", "![[Old]]", "", "[[New]]"]],
+    ["type 7 prefix tag is allowed, pre self-closing is not", ["<prefix>", "[[Old]]", "", "<pre/>", "[[Old]]"], ["<prefix>", "[[Old]]", "", "<pre/>", "[[New]]"]],
+    ["type 4 lowercase declaration", ["<!doctype html", "[[Old]]", ">", "[[Old]]"], ["<!doctype html", "[[Old]]", ">", "[[New]]"]],
+    ["type 4 inside blockquote ignores quote marker", ["> <!DOCTYPE html", "> [[Old]]", "> >", "> [[Old]]"], ["> <!DOCTYPE html", "> [[Old]]", "> >", "> [[New]]"]],
+    ["type 6 inside blockquote ends on quote blank line", ["> <table>", "> [[Old]]", ">", "> [[Old]]"], ["> <table>", "> [[Old]]", ">", "> [[New]]"]],
+    ["type 6 search tag interrupts paragraph", ["para", "<search>", "[[Old]]", "</search>", "", "[[Old]]"], ["para", "<search>", "[[Old]]", "</search>", "", "[[New]]"]],
+    ["blockquote opening directly with indented code (spaces and tabs)", [">     [[Old]]", ">    [[Old]]", "", ">\t  [[Old]]", ">\t [[Old]]", "[[Old]]"], [">     [[Old]]", ">    [[New]]", "", ">\t  [[Old]]", ">\t [[New]]", "[[New]]"]],
+    ["CRLF HTML block and indented code", ["<div>\r", "[[Old]]\r", "\r", "    [[Old]]\r", "[[Old]]\r"], ["<div>\r", "[[Old]]\r", "\r", "    [[Old]]\r", "[[New]]\r"]],
+  ];
+  for (const [name, lines, want] of htmlCases) {
+    expect(rewrite(lines.join("\n")).text.split("\n"), name).toEqual(want);
+  }
 });

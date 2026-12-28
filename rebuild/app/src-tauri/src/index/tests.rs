@@ -90,6 +90,38 @@ fn resolves_names_paths_aliases_and_skips_code() {
 }
 
 #[test]
+fn skips_fenced_code_inside_lists_and_quotes_for_backlinks() {
+    let idx = Index::from_notes(&[
+        ("Target.md", "target\n"),
+        (
+            "ListQuote.md",
+            concat!(
+                "- item\n",
+                "    ```\n",
+                "    [[Target]] [md](Target.md)\n",
+                "    ```\n",
+                "> ```\n",
+                "> [[Target]]\n",
+                "> ```\n",
+                "- item\n",
+                "lazy\n",
+                "    ```\n",
+                "    [[Target]]\n",
+                "    ```\n",
+                "- ```\n",
+                "  [[Target]]\n",
+                "- [[Target]]\n",
+            ),
+        ),
+    ]);
+    let backs = &idx.backlinks(&["Target.md".into()])["Target.md"];
+    assert_eq!(backs.len(), 1);
+    assert_eq!(backs[0].from, "ListQuote.md");
+    assert_eq!(backs[0].line, 15);
+    assert_eq!(backs[0].text, "- [[Target]]");
+}
+
+#[test]
 fn markdown_links_and_unresolved_targets_for_the_graph() {
     let idx = Index::from_notes(&[
         (

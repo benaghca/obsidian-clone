@@ -132,3 +132,26 @@ test("a board or drawing that cannot be read, or has no link, is left alone (S12
   expect(rewriteDrawingLinks('{"elements":[{"type":"text","text":"hello"}]}', rewrite)).toBeNull();
   expect(renamed("canvas", '{"nodes":[{"type":"text","text":"no link here"}]}').next).toBeNull();
 });
+
+test("canvas text cards and drawing text leave indented code and HTML blocks alone (S1208 TM)", () => {
+  const card = [
+    "    [[Old]]",
+    "- item",
+    "",
+    "      ![[Old]]",
+    "<div>",
+    "[[Old#H|a]]",
+    "</div>",
+    "",
+    "<!-- [[Old]] -->",
+    "live [[Old#H|a]] ![[Old#^b]]",
+  ].join("\\n");
+  const board = `{"nodes":[{"id":"t","type":"text","text":"${card}"}]}`;
+  const wantCard = card.replace("live [[Old#H|a]] ![[Old#^b]]", "live [[New#H|a]] ![[New#^b]]");
+  expect(renamed("canvas", board).next).toBe(`{"nodes":[{"id":"t","type":"text","text":"${wantCard}"}]}`);
+
+  const text = "    [[Old]]\\n<pre>\\n![[Old]]\\n</pre>\\n[[Old|shown]]";
+  const drawing = `{"elements":[{"id":"t","type":"text","text":"${text}","originalText":"${text}"}]}`;
+  const wantText = text.replace("[[Old|shown]]", "[[New|shown]]");
+  expect(renamed("drawing", drawing).next).toBe(`{"elements":[{"id":"t","type":"text","text":"${wantText}","originalText":"${wantText}"}]}`);
+});

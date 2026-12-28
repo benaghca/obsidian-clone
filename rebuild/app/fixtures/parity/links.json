@@ -115,6 +115,10 @@
     { "name": "a same-note heading has an empty file target", "input": "[[#Heading|alias]] [[#^block-id]]", "expected": [], "note": "Obsidian does treat these as links, to a heading or block of the current note. The file target is empty, and this list leaves empty targets out. Both runners agree." },
     { "name": "links written next to each other", "input": "[[A]][[B]] ![[C]]", "expected": ["A", "B", "C"], "note": "No space is required between them. Obsidian agrees." },
     { "name": "an escaped pipe outside a table", "input": "[[Note\\|alias]]", "expected": ["Note"], "note": "Inference from Obsidian Help's table pipe escape ([[Note\\|alias]]): \\| is normalized to | as the alias separator everywhere, so the target is Note." },
-    { "name": "an embed inside inline code", "input": "`![[no.png]]` ![[yes.png]]", "expected": ["yes.png"], "obsidian": ["yes.png"], "note": "Same gap as the inline-code case: TS's wikilinkTargets does not skip inline code, so the embed counts. Rust and Obsidian skip it." }
+    { "name": "an embed inside inline code", "input": "`![[no.png]]` ![[yes.png]]", "expected": ["yes.png"], "obsidian": ["yes.png"], "note": "Same gap as the inline-code case: TS's wikilinkTargets does not skip inline code, so the embed counts. Rust and Obsidian skip it." },
+    { "name": "fenced code inside a list item is skipped", "input": ["- item", "    ```", "    [[No]]", "    ```", "- [[Yes]]"], "expected": ["Yes"] },
+    { "name": "fenced code inside a blockquote is skipped", "input": ["> ```", "> [[No]]", "> ```", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "unclosed fence in a list or quote ends with its container", "input": ["- ```", "  [[No]]", "- [[Yes1]]", "> ```", "> [[No]]", "[[Yes2]]"], "expected": ["Yes1", "Yes2"] },
+    { "name": "lazy continuation fence inside a list item is skipped", "input": ["- item", "lazy", "    ```", "    [[No]]", "    ```", "[[Yes]]"], "expected": ["Yes"] }
   ]
 }

@@ -55,22 +55,22 @@ pub(super) fn parse_note(content: &str) -> Note {
     let mut links = Vec::new();
     let mut lines = Vec::new();
     let no_links = !content.contains("[[") && !content.contains("](");
-    // The open code fence's marker and length, while inside one.
-    let mut fence: Option<(u8, usize)> = None;
+    let has_fence = !no_links && (content.contains("```") || content.contains("~~~"));
+    let fm_close = if has_fence {
+        frontmatter_close(content.lines(), MAX_FRONTMATTER_LINES)
+    } else {
+        None
+    };
+    let mut fences = FenceReader::default();
     for (idx, line) in content.lines().enumerate() {
         lines.push(Line {
             lower: line.to_lowercase(),
             text: line.to_string(),
         });
-        if no_links { continue; }
-        if let Some((marker, len)) = fence {
-            if fence_close(line, marker, len) {
-                fence = None;
-            }
+        if no_links {
             continue;
         }
-        fence = fence_open(line);
-        if fence.is_some() {
+        if has_fence && fm_close.is_none_or(|c| idx > c) && fences.step(line) {
             continue;
         }
         let blanked = blank_inline_code(line);
@@ -94,39 +94,360 @@ pub(super) fn parse_note(content: &str) -> Note {
     }
 }
 
-fn fence_open(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    Item {
+        extra: usize,
+        ordered: bool,
+        blank_first: bool,
+    },
+}
+
+/// Container-aware CommonMark fenced-code reader matching `markdownBlockReader` in
+/// `src/links/internal.ts`: skips fences nested inside lists and blockquotes, including
+/// lazy paragraph continuations, and closes unclosed fences when their container ends.
+#[derive(Default)]
+struct FenceReader {
+    boxes: Vec<Container>,
+    fence: Option<(u8, usize, usize)>,
+    paragraph: bool,
+}
+
+impl FenceReader {
+    fn step(&mut self, line: &str) -> bool {
+        let matched = self.match_prefix(line);
+        if let Some((marker, len, depth)) = self.fence {
+            if matched.n == depth {
+                if matched.indent - matched.col <= 3 {
+                    if let Some((m, n, rest)) = fence_marker(matched.text) {
+                        if m == marker && n >= len && rest.trim().is_empty() {
+                            self.fence = None;
+                            self.paragraph = false;
+                        }
+                    }
+                }
+                return true;
+            }
+            self.fence = None;
+            self.paragraph = false;
+        }
+        if self.paragraph && matched.n < self.boxes.len() && !self.interrupts(&matched) {
+            return false;
+        }
+        let carried = self.paragraph && matched.n == self.boxes.len();
+        self.boxes.truncate(matched.n);
+        if !matched.text.is_empty() {
+            for b in &mut self.boxes {
+                if let Container::Item { blank_first, .. } = b {
+                    *blank_first = false;
+                }
+            }
+        }
+        self.open(line, matched.pos, matched.col, carried)
+    }
+
+    fn match_prefix<'a>(&self, line: &'a str) -> PrefixMatch<'a> {
+        let (mut pos, mut col, mut n) = (0usize, 0usize, 0usize);
+        for b in &self.boxes {
+            match *b {
+                Container::Item {
+                    extra, blank_first, ..
+                } => {
+                    let need = col + extra;
+                    let (indent, rest) = indent_of(&line[pos..], col);
+                    if rest.is_empty() {
+                        if blank_first {
+                            break;
+                        }
+                        n += 1;
+                        let (np, nc) = advance_to(line, pos, col, need);
+                        pos = np;
+                        col = nc.max(need);
+                        continue;
+                    }
+                    if indent >= need {
+                        n += 1;
+                        let (np, nc) = advance_to(line, pos, col, need);
+                        pos = np;
+                        col = nc.max(need);
+                        continue;
+                    }
+                    break;
+                }
+                Container::Quote => {
+                    let Some((np, nc)) = take_quote(line, pos, col, false) else {
+                        break;
+                    };
+                    pos = np;
+                    col = nc;
+                    n += 1;
+                }
+            }
+        }
+        let (indent, text) = indent_of(&line[pos..], col);
+        PrefixMatch {
+            n,
+            pos,
+            col,
+            indent,
+            text,
+        }
+    }
+
+    fn open(&mut self, line: &str, mut pos: usize, mut col: usize, mut carried: bool) -> bool {
+        loop {
+            let edge = col;
+            let (indent, rest) = indent_of(&line[pos..], col);
+            if rest.is_empty() {
+                self.paragraph = false;
+                return false;
+            }
+            if indent - edge > 3 {
+                self.paragraph = carried;
+                return false;
+            }
+            if let Some((marker, len, info)) = fence_marker(rest) {
+                if !(marker == b'`' && info.contains('`')) {
+                    self.fence = Some((marker, len, self.boxes.len()));
+                    self.paragraph = false;
+                    return true;
+                }
+            }
+            if is_atx(rest) {
+                self.paragraph = false;
+                return false;
+            }
+            if let Some((np, nc)) = take_quote(line, pos, col, true) {
+                self.boxes.push(Container::Quote);
+                pos = np;
+                col = nc;
+                carried = false;
+                continue;
+            }
+            if (carried && is_setext(rest)) || is_thematic(rest) {
+                self.paragraph = false;
+                return false;
+            }
+            let Some((mlen, ordered)) = list_marker(rest) else {
+                self.paragraph = true;
+                return false;
+            };
+            if carried && !breaking_bullet(rest, false) && !breaking_ordered(rest, false) {
+                self.paragraph = true;
+                return false;
+            }
+            let bytes = line.as_bytes();
+            let mut at = pos;
+            while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+                at += 1;
+            }
+            let after_col = indent + mlen;
+            let (after_indent, after_rest) = indent_of(&line[at + mlen..], after_col);
+            let basic = after_col + 1;
+            let content = if after_rest.is_empty() || after_indent >= after_col + 5 {
+                basic
+            } else {
+                after_indent
+            };
+            self.boxes.push(Container::Item {
+                extra: content - edge,
+                ordered,
+                blank_first: after_rest.is_empty(),
+            });
+            if after_rest.is_empty() {
+                self.paragraph = false;
+                return false;
+            }
+            let (np, nc) = advance_to(line, at + mlen, after_col, content);
+            pos = np;
+            col = nc.max(content);
+            carried = false;
+        }
+    }
+
+    fn interrupts(&self, matched: &PrefixMatch<'_>) -> bool {
+        if matched.text.is_empty() {
+            return true;
+        }
+        if matched.indent - matched.col >= 4 {
+            return false;
+        }
+        let text = matched.text;
+        if is_atx(text) || is_fence(text) || text.starts_with('>') {
+            return true;
+        }
+        let in_bullet = self
+            .boxes
+            .iter()
+            .any(|b| matches!(b, Container::Item { ordered: false, .. }));
+        let in_ordered = self
+            .boxes
+            .iter()
+            .any(|b| matches!(b, Container::Item { ordered: true, .. }));
+        breaking_bullet(text, in_bullet)
+            || breaking_ordered(text, in_ordered)
+            || is_thematic(text)
+    }
+}
+
+struct PrefixMatch<'a> {
+    n: usize,
+    pos: usize,
+    col: usize,
+    indent: usize,
+    text: &'a str,
+}
+
+fn indent_of(text: &str, mut col: usize) -> (usize, &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => break,
+        }
+        i += 1;
+    }
+    (col, &text[i..])
+}
+
+fn advance_to(line: &str, mut pos: usize, mut col: usize, goal: usize) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    while pos < bytes.len() && col < goal {
+        let w = match bytes[pos] {
+            b' ' => 1,
+            b'\t' => 4 - (col % 4),
+            _ => break,
+        };
+        if col + w > goal {
+            return (pos, goal);
+        }
+        col += w;
+        pos += 1;
+    }
+    (pos, col)
+}
+
+fn take_quote(line: &str, pos: usize, col: usize, opening: bool) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let (mut i, mut c, mut used) = (pos, col, 0usize);
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        let w = if bytes[i] == b'\t' { 4 - (c % 4) } else { 1 };
+        if opening && used + w > 3 {
+            return None;
+        }
+        used += w;
+        c += w;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'>') {
         return None;
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() {
-        return None;
+    i += 1;
+    c += 1;
+    if bytes.get(i) == Some(&b' ') || (!opening && bytes.get(i) == Some(&b'\t')) {
+        c += if bytes[i] == b'\t' { 4 - (c % 4) } else { 1 };
+        i += 1;
     }
-    let marker = bytes[0];
+    Some((i, c))
+}
+
+fn fence_marker(text: &str) -> Option<(u8, usize, &str)> {
+    let bytes = text.as_bytes();
+    let marker = *bytes.first()?;
     if marker != b'`' && marker != b'~' {
         return None;
     }
-    let mut n = 0;
-    while n < bytes.len() && bytes[n] == marker {
-        n += 1;
-    }
-    if n < 3 {
-        return None;
-    }
-    if marker == b'`' && trimmed[n..].contains('`') {
-        return None;
-    }
-    Some((marker, n))
+    let n = bytes.iter().take_while(|&&b| b == marker).count();
+    (n >= 3).then(|| (marker, n, &text[n..]))
 }
 
-fn fence_close(line: &str, marker: u8, len: usize) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+fn is_fence(text: &str) -> bool {
+    fence_marker(text).is_some_and(|(m, _, info)| !(m == b'`' && info.contains('`')))
+}
+
+fn is_atx(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let n = bytes.iter().take_while(|&&b| b == b'#').count();
+    (1..=6).contains(&n) && matches!(bytes.get(n), None | Some(b' ' | b'\t'))
+}
+
+fn is_setext(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&ch) = bytes.first() else {
+        return false;
+    };
+    if ch != b'-' && ch != b'=' {
         return false;
     }
-    let bytes = trimmed.trim_end().as_bytes();
-    bytes.len() >= len && bytes.iter().all(|b| *b == marker)
+    let n = bytes.iter().take_while(|&&b| b == ch).count();
+    bytes[n..].iter().all(|&b| b == b' ' || b == b'\t')
+}
+
+fn is_thematic(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&ch) = bytes.first() else {
+        return false;
+    };
+    if !matches!(ch, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0;
+    for &b in bytes {
+        if b == ch {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn list_marker(text: &str) -> Option<(usize, bool)> {
+    let bytes = text.as_bytes();
+    let &first = bytes.first()?;
+    if matches!(first, b'-' | b'+' | b'*') {
+        return matches!(bytes.get(1), None | Some(b' ' | b'\t')).then_some((1, false));
+    }
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    if !matches!(bytes.get(digits), Some(b'.' | b')')) {
+        return None;
+    }
+    matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t')).then_some((digits + 1, true))
+}
+
+fn breaking_bullet(text: &str, in_bullet: bool) -> bool {
+    let bytes = text.as_bytes();
+    if !matches!(bytes.first(), Some(b'-' | b'+' | b'*')) {
+        return false;
+    }
+    if !matches!(bytes.get(1), None | Some(b' ' | b'\t')) {
+        return false;
+    }
+    in_bullet || bytes.get(2..).is_some_and(|rest| rest.iter().any(|&b| b != b' ' && b != b'\t'))
+}
+
+fn breaking_ordered(text: &str, in_ordered: bool) -> bool {
+    let bytes = text.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=9).contains(&digits) || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+        return false;
+    }
+    let after = digits + 1;
+    if !matches!(bytes.get(after), None | Some(b' ' | b'\t')) {
+        return false;
+    }
+    if in_ordered {
+        return true;
+    }
+    digits == 1
+        && bytes[0] == b'1'
+        && bytes[after..].iter().any(|&b| b != b' ' && b != b'\t')
 }
 
 fn blank_inline_code(line: &str) -> std::borrow::Cow<'_, str> {

@@ -4,7 +4,7 @@
 // ("Automatically update internal links"). Free of the DOM.
 
 import { fileName, isNoteFile, parentDir } from "../paths";
-import { fromYaml, toYaml, yamlTexts } from "./yamlText";
+import { fromYaml, frontmatterClose, toYaml, yamlTexts } from "./yamlText";
 
 export interface NoteLike {
   name: string;
@@ -280,6 +280,30 @@ const LIST_MARK = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
 const ATX = /^#{1,6}(?:[ \t]|$)/;
 /** A setext underline: one or more `-` or `=` and nothing else but trailing space. */
 const SETEXT = /^(-+|=+)[ \t]*$/;
+/** Single-line CommonMark link reference definition (ends before indented code instead of starting a paragraph). */
+const LINK_REF = /^\[(?:\\.|[^\\[\]])+\]:[ \t]*(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$/;
+/**
+ * CommonMark 0.31.2 HTML block start and end conditions (types 1–7). `end === null` marks types 6 and 7,
+ * which run until a blank line. Type 7 (index 6) cannot interrupt a paragraph.
+ */
+const HTML_BLOCKS: readonly [RegExp, RegExp | null][] = [
+  [/^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i, /<\/(?:pre|script|style|textarea)>/i],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|\/?>|$)/i, null],
+  [/^(?:<\/[a-z][a-z0-9-]*[ \t]*>|<(?!(?:pre|script|style|textarea)(?:[ \t/>]|$))[a-z][a-z0-9-]*(?:[ \t]+[a-z_:][a-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>)[ \t]*$/i, null],
+];
+
+function matchHtmlBlock(text: string, breaking: boolean): { end: RegExp | null } | null {
+  if (text[0] !== "<") return null;
+  const limit = breaking ? HTML_BLOCKS.length - 1 : HTML_BLOCKS.length;
+  for (let i = 0; i < limit; i++) {
+    if (HTML_BLOCKS[i][0].test(text)) return { end: HTML_BLOCKS[i][1] };
+  }
+  return null;
+}
 
 /** A thematic break: three or more of the same `-`, `*` or `_`, with only spaces between. */
 function isThematic(text: string): boolean {
@@ -338,17 +362,22 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
 }
 
 /**
- * Tells, line by line, which lines of a note are fenced code (the fences included). A fence lives in the
- * quotes and list items around it, and ends when one of them ends. Those containers are read outside in,
- * so a quote marker is checked against the list that encloses it before the fence is allowed to continue:
- * a marker that has stepped out of the item ends the item and the fence, and the line is read again, so
- * it can open a fence of its own (S1208 TK r3). A quotation nested in a list item does not drop that item,
- * so a fence after the quotation, still indented with the item, stays code (S1208 TK r2).
+ * Tells, line by line, which lines of a note are non-link blocks: fenced code (the fences included),
+ * and optionally indented code blocks and CommonMark HTML blocks (types 1–7). A fence or HTML block
+ * lives in the quotes and list items around it, and ends when one of them ends. Those containers are
+ * read outside in, so a quote marker is checked against the list that encloses it before the block is
+ * allowed to continue: a marker that has stepped out of the item ends the item and the block, and the
+ * line is read again, so it can open a block of its own (S1208 TK r3). A quotation nested in a list
+ * item does not drop that item, so a fence after the quotation, still indented with the item, stays
+ * code (S1208 TK r2).
  *
- * A new quote, list or fence marker is at most three columns from the edge of the container it is opening
- * in. A quote that is already open continues when `>` is the first non-space, however far in, which is how
- * the editor's Markdown parser keeps the block. A list item's content column is measured from that edge,
- * so it follows a quote marker that does or doesn't take its optional space.
+ * A new quote, list, fence or HTML block marker is at most three columns from the edge of the
+ * container it is opening in. Four or more columns past the edge starts an indented code block when
+ * no paragraph is open at that edge (CommonMark 4.4, S1208 TM); when a paragraph is open it continues
+ * the paragraph instead. A quote that is already open continues when `>` is the first non-space,
+ * however far in, which is how the editor's Markdown parser keeps the block. A list item's content
+ * column is measured from that edge, so it follows a quote marker that does or doesn't take its
+ * optional space. An empty list item ends if the line right after it is blank (CommonMark 5.2).
  *
  * A tab advances to the next multiple of four. A list, quote or fence that needs only some of those
  * columns leaves the rest for whatever is nested in it: the cursor stays on the tab (S1208 TK r4).
@@ -359,16 +388,19 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
  * A paragraph continues on a line that drops its quote or list markers, and those containers stay
  * open, which is how the editor keeps a fence indented under the item after a lazy line (S1208 TL).
  * The line ends the paragraph, and the containers that did not continue, when it is blank or starts
- * a block within three columns of where the match failed: a heading, a fence, a quote, a list or a
- * thematic break. A setext underline that still sits in the item ends the paragraph and leaves the
- * item. A line indented four or more columns does not end a paragraph that is already open, so it
- * is not a fence of its own.
+ * a block within three columns of where the match failed: a heading, a fence, an HTML block of types
+ * 1–6, a quote, a list or a thematic break. A setext underline that still sits in the item ends the
+ * paragraph and leaves the item. A line indented four or more columns does not end a paragraph that
+ * is already open, so it is neither a fence nor indented code.
  */
-function fenceReader(): (line: string) => boolean {
+export function markdownBlockReader(options: { indented?: boolean; html?: boolean } = {}): (line: string) => boolean {
+  const skipIndented = options.indented ?? true;
+  const skipHtml = options.html ?? true;
   // `extra` is how far the item's text sits past the parent edge. The edge is column 0, or just after
   // the quote markers and outer items matched on this line.
-  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number; ordered: boolean })[] = [];
+  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number; ordered: boolean; blankFirst?: boolean })[] = [];
   let fence: { marker: string; len: number; depth: number } | null = null;
+  let html: { end: RegExp | null; depth: number } | null = null;
   /** A paragraph is open, so the next line may continue it without repeating list or quote markers. */
   let paragraph = false;
 
@@ -414,7 +446,15 @@ function fenceReader(): (line: string) => boolean {
       if (box.kind === "item") {
         const need = col + box.extra;
         const here = indentOf(line.slice(pos), col);
-        if (!here.rest || here.indent >= need) {
+        if (!here.rest) {
+          if (box.blankFirst) break;
+          n++;
+          const at = advanceTo(line, pos, col, need);
+          pos = at.pos;
+          col = Math.max(at.col, need);
+          continue;
+        }
+        if (here.indent >= need) {
           n++;
           const at = advanceTo(line, pos, col, need);
           pos = at.pos;
@@ -433,21 +473,35 @@ function fenceReader(): (line: string) => boolean {
     return { n, pos, col, indent: rest.indent, text: rest.rest };
   };
   /**
-   * From the parent edge, open quotes and list items, and a fence if the line starts one.
-   * `carried` is true while the paragraph open before this line still reaches the edge: a setext
-   * underline ends it, and four columns of indent continues it instead of starting indented code.
+   * From the parent edge, open quotes and list items, and a fence, indented code or HTML block if the
+   * line starts one. `carried` is true while the paragraph open before this line still reaches the
+   * edge: a setext underline ends it, four columns of indent continues it instead of starting indented
+   * code, and a type 7 HTML block cannot interrupt it.
    */
   const open = (line: string, pos: number, col: number, carried: boolean): boolean => {
     for (;;) {
       const edge = col;
       const here = indentOf(line.slice(pos), col);
       if (!here.rest) { paragraph = false; return false; }
-      if (here.indent - edge > 3) { paragraph = carried; return false; }
+      if (here.indent - edge > 3) {
+        paragraph = carried;
+        return skipIndented && !carried;
+      }
       if (isFence(here.rest)) {
         const f = FENCE.exec(here.rest)!;
         fence = { marker: f[1][0], len: f[1].length, depth: boxes.length };
         paragraph = false;
         return true;
+      }
+      if (skipHtml) {
+        const htmlBlock = matchHtmlBlock(here.rest, carried);
+        if (htmlBlock) {
+          if (htmlBlock.end === null || !htmlBlock.end.test(here.rest)) {
+            html = { end: htmlBlock.end, depth: boxes.length };
+          }
+          paragraph = false;
+          return true;
+        }
       }
       if (ATX.test(here.rest)) { paragraph = false; return false; }
       const quote = takeQuote(line, pos, col, true);
@@ -458,12 +512,13 @@ function fenceReader(): (line: string) => boolean {
         carried = false;
         continue;
       }
+      // A setext underline ends the paragraph it continues. A thematic break takes precedence over a
+      // bullet list marker (`- - -`) and ends any paragraph.
+      if (carried && SETEXT.test(here.rest)) { paragraph = false; return false; }
+      if (isThematic(here.rest)) { paragraph = false; return false; }
       const marker = LIST_MARK.exec(here.rest);
-      if (!marker) {
-        // A setext underline ends the paragraph it continues. A thematic break ends it too,
-        // unless that underline takes the break (the editor prefers the heading).
-        if ((carried && SETEXT.test(here.rest)) || isThematic(here.rest)) paragraph = false;
-        else paragraph = true;
+      if (!marker || (carried && !breakingBullet(here.rest, false) && !breakingOrdered(here.rest, false))) {
+        paragraph = !carried && LINK_REF.test(here.rest) ? false : true;
         return false;
       }
       let at = pos;
@@ -474,7 +529,7 @@ function fenceReader(): (line: string) => boolean {
       const content = !after.rest || after.indent >= afterCol + 5 ? basic : after.indent;
       const head = marker[0][0];
       const ordered = head >= "0" && head <= "9";
-      boxes.push({ kind: "item", extra: content - edge, ordered });
+      boxes.push({ kind: "item", extra: content - edge, ordered, blankFirst: !after.rest });
       if (!after.rest) { paragraph = false; return false; }
       const next = advanceTo(line, at + marker[0].length, afterCol, content);
       pos = next.pos;
@@ -487,7 +542,7 @@ function fenceReader(): (line: string) => boolean {
     if (!matched.text) return true;
     if (matched.indent - matched.col >= 4) return false;
     const text = matched.text;
-    if (ATX.test(text) || isFence(text) || text[0] === ">") return true;
+    if (ATX.test(text) || isFence(text) || text[0] === ">" || (skipHtml && matchHtmlBlock(text, true) !== null)) return true;
     const inBullet = boxes.some((box) => box.kind === "item" && !box.ordered);
     const inOrdered = boxes.some((box) => box.kind === "item" && box.ordered);
     return breakingBullet(text, inBullet) || breakingOrdered(text, inOrdered) || isThematic(text);
@@ -507,10 +562,36 @@ function fenceReader(): (line: string) => boolean {
       fence = null; // a quote or list item around it ended; read this line as its own blocks
       paragraph = false;
     }
+    if (html) {
+      if (matched.n === html.depth) {
+        if (html.end === null) {
+          if (!matched.text) {
+            html = null;
+            paragraph = false;
+            boxes.length = matched.n;
+            return false;
+          }
+          return true;
+        }
+        if (html.end.test(line.slice(matched.pos))) {
+          html = null;
+          paragraph = false;
+        }
+        return true;
+      }
+      html = null; // a quote or list item around it ended; read this line as its own blocks
+      paragraph = false;
+    }
     // The paragraph keeps every container the line dropped, until a block interrupts it.
     if (paragraph && matched.n < boxes.length && !interrupts(matched)) return false;
-    const carried = paragraph;
+    const carried = paragraph && matched.n === boxes.length;
     boxes.length = matched.n;
+    if (matched.text) {
+      for (let i = 0; i < matched.n; i++) {
+        const box = boxes[i];
+        if (box.kind === "item") box.blankFirst = false;
+      }
+    }
     return open(line, matched.pos, matched.col, carried);
   };
 }
@@ -674,7 +755,8 @@ export function rewriteLinks(
   };
   let count = 0;
   const lines = text.split("\n");
-  const fenced = fenceReader();
+  const skip = markdownBlockReader();
+  const frontEnd = frontmatterClose(lines);
   const yaml = yamlTexts(lines);
   let lineAt = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -682,7 +764,7 @@ export function rewriteLinks(
     const line = raw.replace(/\r$/, "");
     const atLine = lineAt;
     lineAt += raw.length + 1;
-    if (fenced(line)) continue;
+    if (i > frontEnd && skip(line)) continue;
     if (!line.includes("[[") && !line.includes("](")) continue;
     // Skip inline code spans by blanking them while matching.
     const masked = maskInlineCode(line);
