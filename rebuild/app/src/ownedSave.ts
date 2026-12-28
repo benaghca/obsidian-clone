@@ -52,7 +52,7 @@ export interface CheckedSaves {
   /** A new split read the disk while siblings already had a base. */
   loaded?(path: string, disk: string): void;
   settled?(path: string): void;
-  written?(path: string, text: string): void;
+  written?(path: string, text: string, kept?: string): void;
   postpone?(path: string): boolean;
   conflict(path: string, disk: string, text: string): string | null;
 }
@@ -162,6 +162,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       // The slot outlives its editor. Compare peers with the generation of
       // the bytes being sent, even when that editor has already detached.
       let hook = editorHook(owner), textGen = owner.gen, since = owner.since;
+      let kept: string | undefined;
       hook?.begin?.(text);
       for (let tries = 0; ; tries++) {
         const base = checked ? owner.base : null;
@@ -173,8 +174,11 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         } catch (err) {
           owner.sending = null;
           // Ours landed; the backend kept the version it displaced as a conflicted copy.
-          if (base !== null && keptOtherVersion(err) !== null) status = "sent";
-          else {
+          const copy = base === null ? null : keptOtherVersion(err);
+          if (copy !== null) {
+            kept = copy;
+            status = "sent";
+          } else {
             const disk = base === null ? null : changedSinceRead(err);
             if (disk === null || tries >= 2 || !checked) throw err;
             const next = checked.conflict(slot.path, disk, text);
@@ -195,7 +199,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
       if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
       owner.published++;
-      checked?.written?.(slot.path, text);
+      checked?.written?.(slot.path, text, kept);
       owner.echoing = true;
       try {
         // Clean siblings take the saved model. A newer dirty sibling keeps its own.

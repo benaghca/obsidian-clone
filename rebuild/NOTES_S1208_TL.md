@@ -57,7 +57,7 @@ The open-editor rename is the browser script. A right-click in the tree closes t
 
 ## Size
 
-The final source and test totals appear under Fix r6.
+The final source and test totals appear under Fix r7.
 
 A folder move that contains a canvas reads `linkStyle` before the rename. `saveBoundary.test.ts` gives its workspace the same default Workspace already has, so that read does not throw.
 
@@ -165,3 +165,24 @@ Ran the strengthened `surfaceSaves.test.ts` before editing production code. Elev
 Passed `tsc --noEmit`, all 3,339 Vitest tests in 177 files with four workers, and all nine headless scripts (S1208 TL, TK, SK, canvas-notes, reading, r27a, r27g, drawing and math). The first full run caught three call assertions that needed the new copies argument. They now check for an empty list on ordinary moves. A multi-caret editor test also failed on the first run and passed unchanged with four workers. The focused oracle passed all 19 tests in 988 ms including startup, with 640 randomized runs and 17 focused cases. Checks ran offline, one at a time through `~/.local/bin/heavy`. The generated round28 screenshots were restored. `git diff --check fe275965` passed.
 
 Against `cd538420`, app source and tests changed in 15 files with 356 lines added and 76 removed (net +280). Against `fe275965` the app changes span 43 files with 2,807 lines added and 520 removed (net +2,287). The mixed-line-ending limitation from r3 remains.
+
+## Fix r7
+
+### Reproductions on 984dc19a
+
+Before production edits, both cases of `links/windowUpdate.test.ts` failed. The test loads a second instance of the save and pending modules and shares the mock disk, vault notifications and window bus. A pop-out save during the question left `[[Old]]` on disk and returned one update instead of two. With the only link saved during discovery, neither format got a question. Copies in the file list, awaiting publication or named by a backend exchange reply went unreported. The TL headless script also failed on the selection after two drawing links grew.
+
+The expanded regression ran again against the original modules read with `git show 984dc19a` through a temporary Vitest loader. Both formats failed again. Two cases also failed on the first implementation. A peer save overtook a versioned read that returned plain text, and a copy appeared during the last reread after the index had been checked.
+
+### Changes
+
+- Listen for raw disk changes before the vault batches them and for modification notifications. Recheck changed boards before asking and through the last group of writes. A mark received during a read stays queued. The versioned writer retries an overtaken read even when the stale text would require no write. Restoring an old target after the board was updated preserves the new edit and reports the path.
+- Use the existing path barrier's window bus to ask peers for Markdown fields with link candidates. This includes pending and sending text, live drawing input and copies awaiting publication. The request leaves editors open and sends no embedded drawing images. An unsaved link still private to another window at completion is reported. A peer that stays open and fails to answer within the existing two-second budget causes the update to fail visibly.
+- Observe copy paths from the pre-move snapshot onward. A checked save forwards the backend's kept path even if the owner detached. With peers, check the backend file index for newly created copies after rereads, since a create can precede the watcher's event. Read those copies without writing them. Affected or unreadable copies are reported under the original board. Existing boards still use checked writes. No backend or file format changes.
+- Map both drawing selection endpoints through the ordered link replacements and keep the selection direction. The headless TL script checks a backward selection, subsequent typing and saved text.
+
+### Verification
+
+Passed `tsc --noEmit`, all 3,341 Vitest tests in 178 files with four workers, and all nine headless scripts (S1208 TL, TK, SK, canvas-notes, reading, r27a, r27g, drawing and math). The independent-window test covers 14 cases per format. SK's two quick renames across 150 boards completed in 662 ms with a longest frame gap of 17 ms. Checks ran offline through `~/.local/bin/heavy`, one at a time. Restored the round28 screenshots. `git diff --check fe275965` passed.
+
+Including the new test, app source and tests against `984dc19a` span nine files with 383 lines added and 45 removed (net +338). Against `fe275965` the app changes span 45 files with 3,149 lines added and 524 removed (net +2,625). The mixed-line-ending limitation from r3 remains.

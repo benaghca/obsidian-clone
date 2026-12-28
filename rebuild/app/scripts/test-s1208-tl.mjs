@@ -424,4 +424,28 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
   await press('Escape');
   check(await until(async () => (await board('TL/Branches.excalidraw')).elements[0].originalText.includes('[[Typed]]')),
     'the live link saves under the new name');
+  await chord('a');
+  await press('Enter');
+  check(await until(() => run(() => document.activeElement?.classList.contains('drawing-text-editor'))), 'the drawing textbox reopens');
+  await send('Input.insertText', { text: '[[Typed]] [[Typed]] tail' });
+  await run(() => {
+    const area = document.activeElement;
+    area.setSelectionRange(area.value.length - 4, area.value.length, 'backward');
+  });
+  await run(async () => {
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, 'TL/Typed.md', 'TypedLonger');
+  });
+  check(await until(() => run(() => document.activeElement?.value?.endsWith('[[TypedLonger]] [[TypedLonger]] tail'))),
+    'both links grow around the live drawing selection');
+  check(await run(() => {
+    const area = document.activeElement;
+    return area.selectionDirection === 'backward' && area.value.slice(area.selectionStart, area.selectionEnd) === 'tail';
+  }), 'the backward selection stays on the same word after both links grow');
+  await type('more');
+  check(await run(() => document.activeElement.value.endsWith('[[TypedLonger]] [[TypedLonger]] more')),
+    'typing after the rename replaces the selected word');
+  await press('Escape');
+  check(await until(async () => (await board('TL/Branches.excalidraw')).elements[0].originalText.includes('[[TypedLonger]] [[TypedLonger]] more')),
+    'the live link saves under the new name');
 });

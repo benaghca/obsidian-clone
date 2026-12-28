@@ -7,15 +7,22 @@ import { beginHoldDrain } from "./holdDrain";
 import { trackWork } from "./editGate";
 import { fileName, isUnder, movedPath } from "./paths";
 import { type SwitchIo, switchIo } from "./vaultSwitch";
+import { sourceVault } from "./vaultRoot";
 import { flushHandoff } from "./vaultWrite";
 
 const HOLD = "grove-path-hold";
 const ACK = "grove-path-ack";
 const DONE = "grove-path-done";
 const DONE_ACK = "grove-path-done-ack";
+const SURFACES = "grove-path-surfaces";
+const SURFACE_REPLY = "grove-path-surfaces-reply";
 const PEER_WAIT_MS = 2_000;
 
+export interface SurfaceSnapshot { path: string; text: string; copy?: boolean }
+
 export interface PathOps {
+  /** Markdown fields still private to this page, including copies awaiting publication. */
+  surfaces?(): SurfaceSnapshot[];
   hold(under: (path: string) => boolean): void;
   release(under: (path: string) => boolean): void;
   flush(under: (path: string) => boolean): Promise<boolean>;
@@ -32,6 +39,8 @@ export interface PathOps {
 }
 
 interface PathBody {
+  vault?: string;
+  rows?: SurfaceSnapshot[];
   id?: string;
   from?: string;
   label?: string;
@@ -143,6 +152,35 @@ async function finishPeers(io: SwitchIo, id: string, ok: boolean, to: string | n
   else void finished.finally(() => unlisten());
 }
 
+/** Ask without holding paths or finishing live input. Null means this is the only window. */
+export async function peerSurfaces(): Promise<SurfaceSnapshot[] | null> {
+  const io = await currentPeers();
+  if (io === "local") return null;
+  if (!io) throw new Error("Could not list the other windows");
+  const id = `${io.self}-${Date.now()}-${Math.random()}`;
+  const pending = new Set(io.others);
+  const rows: SurfaceSnapshot[] = [];
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  const stop = await io.bus.listen(SURFACE_REPLY, payload => {
+    const body = bodyOf(payload);
+    if (body.id !== id || !body.label || !body.rows || !pending.delete(body.label)) return;
+    for (const row of body.rows) rows.push(row);
+    if (!pending.size) finish();
+  });
+  const timer = timerHost().setTimeout(finish, PEER_WAIT_MS);
+  try {
+    await io.bus.emit(SURFACES, { id, from: io.self, vault: sourceVault() });
+    await done;
+    if (pending.size) await dropDeparted(io, pending);
+    if (pending.size) throw new Error("Could not check pending links in another window");
+    return rows;
+  } finally {
+    timerHost().clearTimeout(timer);
+    stop();
+  }
+}
+
 function askHold(io: SwitchIo, id: string, path: string): Promise<boolean> {
   if (!io.others.length) return Promise.resolve(true);
   const pending = new Set(io.others);
@@ -222,6 +260,12 @@ export async function installPathBarrier(ops: PathOps, io?: Pick<SwitchIo, "bus"
     held.get(id)?.untrack();
     held.delete(id);
   };
+  await bus.listen(SURFACES, payload => {
+    const { id, from, vault } = bodyOf(payload);
+    if (!id || from === self) return;
+    const rows = vault === sourceVault() ? ops.surfaces?.() ?? [] : [];
+    void bus.emit(SURFACE_REPLY, { id, label: self, rows });
+  });
   await bus.listen(HOLD, (payload) => {
     const body = bodyOf(payload);
     if (!body.id || !body.path || body.from === self) return;

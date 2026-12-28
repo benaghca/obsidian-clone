@@ -19,7 +19,7 @@ import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
 import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
-import { type BoardCopy, moveReach, publishingBoardCopy, watchBoardCopies, wrongRewrite } from "./links/update";
+import { type BoardCopy, moveReach, publishingBoardCopy, watchBoardCopies, watchBoardPaths, wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -377,7 +377,9 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     // A watcher can preserve the only link while linkSources, renamePath
     // or followMove is pending. Bridge the gap to the updater's listeners.
     const copies: BoardCopy[] = [];
-    stopCopies = watchBoardCopies(ws, (path, text) => copies.push({ path, text }));
+    const stopBranches = watchBoardCopies(ws, (path, text) => copies.push({ path, text }));
+    const stopPaths = watchBoardPaths(ws, () => {}, (path, kept) => copies.push({ path, kept }));
+    stopCopies = () => { stopBranches(); stopPaths(); };
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
     const { rivals, movers } = moveReach(before, from, to, ws.vault.links, (path) => !!ws.editors.doc(path));
@@ -709,11 +711,15 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
       if (change(text) === null) { fileCardsUnchanged(path, text); return "done"; }
     }
     // Even a no-op can adopt the returned text. It gets no checked
-    // write to reject a stale reply if a concurrent local save landed.
+    // write to reject a stale reply. A peer's save can arrive before
+    // the next frame delivers the vault's batched modification.
     let disk, stale = false;
-    const stop = onSurfaceSave(saved => { if (saved === path) stale = true; });
+    const invalidate = (saved: string) => { if (saved === path) stale = true; };
+    const stop = onSurfaceSave(invalidate);
+    const modified = ws.vault.onModified?.(invalidate);
+    const diskChange = ws.vault.onDiskChange?.((_kind, paths) => paths.forEach(invalidate));
     try { disk = await api.noteVersion(vault, path); } catch { return "failed"; }
-    finally { stop(); }
+    finally { stop(); modified?.(); diskChange?.(); }
     if (stale) continue;
     if (!disk) return stage ? "failed" : "done"; // deleted meanwhile
     if (disk.text === null) return "too large";

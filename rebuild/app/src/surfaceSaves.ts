@@ -23,8 +23,9 @@ const matches = (base: string | null, disk: string) => base !== null && (base ==
 
 // A checked save can finish while rename discovery awaits another file.
 // The owner can detach before anyone receives a vault notification.
-const saves = new Set<(path: string, text: string) => void>();
-export function onSurfaceSave(listen: (path: string, text: string) => void) {
+type Saved = (path: string, text: string, kept?: string) => void;
+const saves = new Set<Saved>();
+export function onSurfaceSave(listen: Saved) {
   saves.add(listen);
   return () => saves.delete(listen);
 }
@@ -38,7 +39,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     loaded: reconcile,
     postpone: path => staged.has(path),
     settled: resumeReads,
-    written(path, text) { for (const listen of saves) listen(path, text); },
+    written(path, text, kept) { for (const listen of saves) listen(path, text, kept); },
     conflict: (path, disk) => reconcile(path, disk) ? owned.held(path) : null,
   });
   let copier: KeepCopy | null = null;

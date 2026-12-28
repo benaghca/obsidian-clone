@@ -42,7 +42,7 @@ import { installPathBarrier } from "./pathBarrier";
 import { installVaultSwitch, savesPending } from "./vaultSwitch";
 import { onPageRegainsDisk, pageOwnsDisk, setBackendRoot, setPageVault, sourceVault } from "./vaultRoot";
 import { discardHandoff, keepSettingsInMemory, replayHandoff, retargetHandoff, setBoardCopier, setConfigCapture, setConflictCopier, setDirtyCapture } from "./vaultWrite";
-import { linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
+import { boardSnapshots, linkCancelLines, linkFailureLines, linkUpdateBlocked, updateLinks } from "./links/update";
 import { noteBacklinks, VaultMoved } from "./links/backlinks";
 import { applyAppearance, applyPageSettings } from "./settings/appearance";
 import { listenToPdfFrames } from "./pdfPlace";
@@ -683,6 +683,7 @@ if (isTauri) {
     },
   }).catch((err) => console.error("Could not coordinate vault switches", err));
   void installPathBarrier({
+    surfaces: () => boardSnapshots(ws),
     hold(under) {
       ws.editors.hold(under);
       holdCanvases(under);

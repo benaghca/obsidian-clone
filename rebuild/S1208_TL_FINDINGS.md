@@ -12,6 +12,12 @@ None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voik
 
 None observed during the original app day. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
 
+### A save or conflicted copy in another window — fixed in r7
+
+Rename Old to New while a plain canvas or drawing is open in a pop-out. Let another file trigger the question. Add `[[Old]]` in the pop-out, save and accept. On `984dc19a` only the other file changed and there was no warning. Both saved files now contain `[[New]]`. Declining leaves both alone. The same check covers a save during the first read or the last write.
+
+If the peer still has the link only in an unsaved edit, or another edit restores it after that board's turn, Grove preserves the edit and reports the path. A new conflicted copy containing the link also triggers the warning, including a copy created by the backend during a checked save. Grove leaves its bytes intact and excludes it from the applied count. The regression uses independent window state with a shared mock backend.
+
 ### Restoring the old card text with one paste — fixed in r6
 
 Keep the text card editor open while its link changes from Kept to Again. Select all, paste the exact pre-rename text and leave the editor. On `cd538420` the paste disappeared on redraw because the card still compared edits with its old text. The comparison now follows the external rewrite. The paste saves, and the rename still adds no typing history step.
@@ -75,7 +81,9 @@ Was: the fence reader closed the list on the lazy line, so the fence was read as
 
 ## Broken daily flow
 
-None new. The flows below were walked with keys and the pointer.
+### A drawing selection slips into a renamed link — fixed in r7
+
+In a live drawing text box, select the word after two links to Typed, then rename Typed to TypedLonger. The old offsets put the selection inside the second link. The selection now stays on the word and keeps its direction. The headless TL script types a replacement, leaves the box and checks both links and the replacement on disk.
 
 ### 3. Undo of typing in a text card after the rename — checked
 

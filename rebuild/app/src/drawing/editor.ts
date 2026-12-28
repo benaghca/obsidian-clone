@@ -14,6 +14,8 @@
 import { imageType, isClipboardImage } from "../editor/attachments";
 import { copyOrCut, readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
 import type { Incoming } from "../editor/host";
+import type { LinkSpan } from "../links/internal";
+import type { MarkdownChange } from "../links/surface";
 import { takeDrops } from "../editor/outsideFiles";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
@@ -1512,7 +1514,7 @@ export function drawingEditor(host: EditorHost) {
      * A rename's new link text in every text element, the undo stack, and a box still being typed.
      * The scene is not marked dirty here: the caller keeps a clean file's original bytes.
      */
-    rewriteTexts(apply: (text: string) => string) {
+    rewriteTexts(apply: MarkdownChange) {
       const s = scene();
       if (!s) return;
       history.rewriteText(apply);
@@ -1522,12 +1524,24 @@ export function drawingEditor(host: EditorHost) {
         if (rewriteStoredText(el.raw, apply)) ids.push(el.id);
       }
       if (editing) {
-        const next = apply(editing.area.value);
-        if (next !== editing.area.value) {
-          const start = editing.area.selectionStart ?? next.length;
-          const end = editing.area.selectionEnd ?? start;
-          editing.area.value = next;
-          editing.area.setSelectionRange(Math.min(start, next.length), Math.min(end, next.length));
+        const { area } = editing;
+        const spans: LinkSpan[] = [];
+        const next = apply(area.value, spans);
+        if (next !== area.value) {
+          // Spans are ordered in the old string. Keep an endpoint inside
+          // a target at its offset there, clamped to the new target.
+          const map = (pos: number) => {
+            let shift = 0;
+            for (const { at, end, text } of spans) {
+              if (pos <= at) break;
+              if (pos < end) return shift + at + Math.min(pos - at, text.length);
+              shift += text.length - (end - at);
+            }
+            return pos + shift;
+          };
+          const { selectionStart, selectionEnd, selectionDirection } = area;
+          area.value = next;
+          area.setSelectionRange(map(selectionStart), map(selectionEnd), selectionDirection);
           layoutEditing();
           ids.push(editing.id);
         }
