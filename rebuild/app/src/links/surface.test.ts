@@ -71,6 +71,13 @@ test("a canvas text card is spliced and every other byte stays (S1208 TL)", () =
   expect(change.markdown!("[[Old#^block|shown]] `[[Old]]`")).toBe("[[New#^block|shown]] `[[Old]]`");
 });
 
+test("Unicode-escaped link delimiters are recognized and kept byte for byte (S1208 TL)", () => {
+  const board = '{"nodes":[{"type":"text","text":"\\u005b\\u005BOld]]"}]}';
+  const drawing = '{"elements":[{"type":"text","originalText":"[go\\u005d\\u0028Old.md)"}]}';
+  expect(renamed("canvas", board).next).toBe(board.replace("Old", "New"));
+  expect(renamed("drawing", drawing).next).toBe(drawing.replace("Old", "New"));
+});
+
 test("a folder move rewrites a canvas link from where the board is now (S1208 TL)", () => {
   const before = files("Old/Note.md", "Old/Board.canvas", "Stay.md");
   const after = files("New/Note.md", "New/Board.canvas", "Stay.md");

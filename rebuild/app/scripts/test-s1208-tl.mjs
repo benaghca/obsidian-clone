@@ -195,6 +195,13 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     return body.startsWith('Hello\n') && body.includes('out [[Renamed]]') && !body.includes('QQ') && body.includes('```\n    [[Old]]\n    ```');
   }), `undo removes the typing and keeps the new link (${(await board('TL/Board.canvas')).nodes.find((n) => n.id === 't').text})`);
 
+  // Leave one undo step in the drawing. At depth zero the save uses the original source bytes.
+  const focusDrawing = () => run(() => document.querySelector('.drawing-view').focus());
+  await focusDrawing();
+  await chord('a');
+  await press('ArrowRight');
+  check(await until(async () => (await board('TL/Sketch.excalidraw')).elements[0].x === 11), 'the drawing nudge is saved before the rename');
+
   // A rename that does not click the board leaves the card editor open. The open text follows.
   await double(await aim());
   await sleep(200);
@@ -218,4 +225,17 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     return text.startsWith('ZZHello') && text.includes('see Later') && text.includes('[[Old]]') && text.includes('out Later') && !text.includes('Renamed')
       && body.startsWith('ZZHello\n') && body.includes('see [[Later]]') && body.includes('```\n    [[Old]]\n    ```') && body.endsWith('out [[Later]]');
   }), `the open editor takes the new link and keeps what was typed (${await shown()} | ${await read('TL/Board.canvas')})`);
+  await chord('z');
+  check(await until(async () => {
+    const text = await shown();
+    const body = (await board('TL/Board.canvas')).nodes.find((n) => n.id === 't').text;
+    return text.startsWith('Hello') && text.includes('see Later') && body.startsWith('Hello\n')
+      && body.includes('see [[Later]]') && body.endsWith('out [[Later]]') && body.includes('    [[Old]]');
+  }), 'Ctrl+Z inside the card removes ZZ and keeps both renamed targets in the editor and on disk');
+  await press('Escape');
+  await focusDrawing();
+  await chord('z');
+  const restored = drawing.replace('"text":"[[Old]]","originalText":"see [[Old]]"', '"text":"[[Later]]","originalText":"see [[Later]]"');
+  check(await until(async () => (await read('TL/Sketch.excalidraw')) === restored),
+    'undo to drawing depth zero restores the original bytes with both links renamed');
 });

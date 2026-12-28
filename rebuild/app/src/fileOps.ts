@@ -678,6 +678,7 @@ async function retargetBoards(ws: Workspace, from: string, to: string, vault: st
 }
 
 type BoardUpdate = "done" | "too large" | "failed";
+type StageBoard = (disk: string, next: string | null) => void | (() => void);
 
 /**
  * One board on disk follows a move (S1208 SK review r3). It is written only over the disk version
@@ -687,26 +688,30 @@ type BoardUpdate = "done" | "too large" | "failed";
  * in this window or another, is not touched here: it took the move already or takes it when this
  * write is seen (pending.ts boardChanged), and its own save is checked against its base.
  */
-async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string, stage?: (next: string) => void): Promise<BoardUpdate> {
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string, stage?: StageBoard): Promise<BoardUpdate> {
   for (let tries = 0; tries < 3; tries++) {
     if (staleRoot(vault)) return "done";
-    // A cheap look first: most boards never show the moved file.
-    let text: string;
-    try { text = await api.readNote(path); } catch { return "done"; }
-    if (change(text) === null) return "done";
+    // File cards scan every board. Link updates have already selected their boards and
+    // need the versioned text even if another writer has since updated the link.
+    if (!stage) {
+      let text: string;
+      try { text = await api.readNote(path); } catch { return "done"; }
+      if (change(text) === null) return "done";
+    }
     let disk;
     try { disk = await api.noteVersion(vault, path); } catch { return "failed"; }
     if (!disk) return "done"; // deleted meanwhile
     if (disk.text === null) return "too large";
     const next = change(disk.text);
-    if (next === null) return "done";
     if (staleRoot(vault)) return "done";
     // Before the write, so the echo meets the text this page already expects.
-    stage?.(next);
+    const rollback = stage?.(disk.text, next);
+    if (next === null) return "done";
     try {
       await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
       return "done";
     } catch (err) {
+      rollback?.();
       if (!isDiskConflict(err)) return "failed";
     }
   }
@@ -715,10 +720,10 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
 
 /**
  * Write one canvas or drawing after a link update, over the disk version just read.
- * `stage` runs with the bytes about to be written, before the write, so an open view can
- * treat the echo as its own. The current vault is captured here.
+ * `stage` sees the versioned source and proposed bytes before each attempt, so a view can
+ * recognize the echo. Its optional rollback runs on failure, including before a retry.
  */
-export function writeRetargeted(ws: Workspace, path: string, change: (text: string) => string | null, stage?: (next: string) => void): Promise<BoardUpdate> {
+export function writeRetargeted(ws: Workspace, path: string, change: (text: string) => string | null, stage?: StageBoard): Promise<BoardUpdate> {
   return retargetBoard(ws, path, change, sourceVault(), stage);
 }
 

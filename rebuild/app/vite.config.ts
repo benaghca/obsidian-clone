@@ -38,13 +38,19 @@ const filePath = (url: URL) => decodeURIComponent(url.pathname);
 const katexFonts = `${realpathSync(filePath(new URL("./node_modules", import.meta.url)))}/katex/dist/fonts`;
 const katexFontFiles = {
   name: "grove-katex-font-files",
-  configureServer(server: { middlewares: { use(fn: (req: { url?: string }, res: { setHeader(name: string, value: string): void; end(body: Uint8Array): void }, next: () => void) => void): void } }) {
+  configureServer(server: { middlewares: { use(fn: (req: { url?: string }, res: { statusCode: number; setHeader(name: string, value: string): void; end(body?: Uint8Array): void }, next: () => void) => void): void } }) {
     server.middlewares.use((req, res, next) => {
       const url = (req.url ?? "").split("?")[0];
       const mark = "/katex/dist/fonts/";
       const at = url.indexOf(mark);
       if (at < 0 || !url.endsWith(".woff2")) return next();
-      const name = decodeURIComponent(url.slice(at + mark.length));
+      let name: string;
+      try {
+        name = decodeURIComponent(url.slice(at + mark.length));
+      } catch {
+        res.statusCode = 400;
+        return res.end();
+      }
       if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) return next();
       try {
         const body = readFileSync(`${katexFonts}/${name}`);

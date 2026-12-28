@@ -1,4 +1,4 @@
-import { Annotation } from "@codemirror/state";
+import { Annotation, Transaction } from "@codemirror/state";
 import { EditorView, repositionTooltips, tooltips } from "@codemirror/view";
 import { readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
 import { writeAttachments } from "../editor/saveAttachments";
@@ -8,6 +8,8 @@ import type { EditorHost, Incoming } from "../editor/host";
 import { takeDrops } from "../editor/outsideFiles";
 import { cellMenuShown, menuParent, noteMenuShown } from "../editor/wikilinkComplete";
 import { loneWebUrl } from "../links/external";
+import type { LinkSpan } from "../links/internal";
+import type { MarkdownChange } from "../links/surface";
 import { mediaKind } from "../media";
 import { createNote, fileSettings, renameError } from "../fileOps";
 import { noteName, parentDir } from "../paths";
@@ -303,7 +305,7 @@ function escapeGoesToMenu(target: EventTarget | null): boolean {
 /** A link update wrote this card's text. The editor takes it without an undo step of its own. */
 const externalCardText = Annotation.define<boolean>();
 
-export type TextCardStop = ((paint?: boolean) => void) & { replace?: (text: string) => void };
+export type TextCardStop = ((paint?: boolean) => void) & { rewrite?: (apply: MarkdownChange) => void };
 
 // A temporary note editor owns only the card's Markdown, never a vault note.
 export function editTextCard(card: HTMLElement, content: HTMLElement, text: string, host: EditorHost,
@@ -348,9 +350,15 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   document.addEventListener("pointerdown", e => { if (!card.contains(e.target as Node) && !menus.contains(e.target as Node) && !isCardControl(e.target)) stop(); }, { capture: true, signal: events.signal });
   view.focus();
   const end = stop as TextCardStop;
-  end.replace = (next) => {
-    if (stopped || view.state.doc.toString() === next) return;
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next }, annotations: externalCardText.of(true) });
+  end.rewrite = (apply) => {
+    if (stopped) return;
+    // Map the selection and earlier typing history through the target edits in the live document.
+    const spans: LinkSpan[] = [];
+    apply(view.state.doc.toString(), spans);
+    if (spans.length) view.dispatch({
+      changes: spans.map(({ at, end, text }) => ({ from: at, to: end, insert: text })),
+      annotations: [externalCardText.of(true), Transaction.addToHistory.of(false)],
+    });
   };
   return end;
 }

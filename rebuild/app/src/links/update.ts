@@ -7,7 +7,7 @@
 import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
-import { canvasBase, retargetOpenCanvas, setCanvasBase, snapshotCanvases } from "../canvas/pending";
+import { retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
 import { expectDrawing, moveOpenDrawing, snapshotDrawings } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
 import { writesSealed } from "../saveSeal";
@@ -325,15 +325,11 @@ export async function updateLinks(
         retargetOpenCanvas(n.path, change);
         return r.count;
       }
-      const prev = n.kind === "canvas" ? canvasBase(n.path) : null;
-      let staged = false;
-      const done = await writeRetargeted(ws, n.path, change, (next) => {
-        staged = true;
-        if (n.kind === "canvas") setCanvasBase(n.path, next);
-        else expectDrawing(n.path, next);
+      const done = await writeRetargeted(ws, n.path, change, (disk, next) => {
+        if (n.kind === "canvas") return stageCanvasLinks(n.path, disk, next);
+        if (next !== null) expectDrawing(n.path, next);
       });
       if (done !== "done") {
-        if (staged && n.kind === "canvas" && prev !== null) setCanvasBase(n.path, prev);
         missed.push(n.path);
         return 0;
       }

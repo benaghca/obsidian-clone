@@ -78,3 +78,13 @@ A canvas that already has an unsaved edit does not get the link splice written o
 ## Left for later
 
 See the end of the findings. The day did not add one. The limits of this splice are indented code, HTML blocks, a drawing `text` that splits `[[` across lines, and a canvas save that overlaps the staged base.
+
+## Fix r2
+
+- A clean canvas takes the versioned disk text through `boardChanged` before staging the link write. Each failed attempt rolls back its own staged base. `saveBarrier.test.ts` checks that an external card move survives the next local save, even when the other writer already updated the link.
+- Drawing renames patch `scene.source` even while dirty. The TL script nudges the drawing, renames, undoes to depth zero and compares the saved bytes with the original plus the new targets.
+- The active card applies only link spans with `Transaction.addToHistory.of(false)`. The TL script checks that Ctrl+Z removes earlier typing while both renamed links stay in the editor and on disk.
+- Restored the 25 ms drawing parse budget using the best of nine runs after three warm-ups. The relative and field-read checks still use medians.
+- `surface.test.ts` covers Unicode-escaped wiki and Markdown delimiters without changing their spelling. The dev font handler returns 400 for malformed escapes, checked by `test-math.mjs`. Removed the task brief's extra blank line at EOF.
+
+Passed `git diff --check fe275965`, `npx tsc --noEmit`, all 3,304 Vitest tests in 176 files, and the headless TL, SK, canvas-notes, drawing, drawing-editor, drawing-tools, drawing-commands and math scripts. All builds and tests ran offline through `~/.local/bin/heavy`. Restored the tracked round28 screenshots.

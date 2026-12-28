@@ -13,6 +13,7 @@ import { editorHost } from "../editor/host";
 import { readingMode, release, render } from "../editor/render";
 import { isExternalUrl, isNotePath } from "../links/external";
 import { resolveLink } from "../links/internal";
+import type { SurfaceChange } from "../links/surface";
 import { isDrawingPath, openDrawingImages, renderDrawing } from "../drawing/render";
 import { parseScene } from "../drawing/scene";
 import { mediaKind } from "../media";
@@ -757,30 +758,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { pointing = false; settle(); }, { capture: true, signal: idle.signal });
   for (const type of ["keyup", "focusout"]) el.addEventListener(type, settle, { capture: true, signal: idle.signal });
   function historyButtons() { navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source)); }
-  /** The text of one text card, or undefined when the board has no such card. */
-  const cardMarkdown = (board: string, id: string): string | undefined => {
-    try {
-      const nodes = JSON.parse(board)?.nodes;
-      if (!Array.isArray(nodes)) return undefined;
-      const node = nodes.find((item: { id?: string; type?: string; text?: unknown }) => item?.id === id && item.type === "text");
-      return node && typeof node.text === "string" ? node.text : undefined;
-    } catch { return undefined; }
-  };
   // The board and its steps take a move now; a step taken later already has it.
   // A link update also writes the open text card, so the next keystroke cannot put the old link back.
-  const follow = (change: (text: string) => string | null) => {
+  const follow = (change: SurfaceChange) => {
     moves.push(change);
     const next = change(source);
     if (next === null || next === source) return;
-    const markdown = (change as { markdown?: (text: string) => string }).markdown;
-    if (markdown && input && !input.detached && !input.edge && input.field === "text" && stopText?.replace) {
-      const was = cardMarkdown(source, input.id);
-      const now = cardMarkdown(next, input.id);
-      const live = input.value();
-      if (was !== undefined && now !== undefined && was !== now) {
-        const rewritten = live === was ? now : markdown(live);
-        if (rewritten !== live) stopText.replace(rewritten);
-      }
+    if (change.markdown && input && !input.detached && !input.edge && input.field === "text") {
+      stopText?.rewrite?.(change.markdown);
     }
     source = next;
     historyButtons();

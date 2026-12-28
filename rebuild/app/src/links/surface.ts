@@ -4,8 +4,9 @@
 
 import { type KeptFiles, type LinkMoves, type LinkSpan, type LinkStyle, rewriteLinks } from "./internal";
 
+export type MarkdownChange = (markdown: string, spans?: LinkSpan[]) => string;
 /** A board or drawing change. `markdown` rewrites one text field the same way the file splice does. */
-export type SurfaceChange = ((text: string) => string | null) & { markdown?: (markdown: string) => string };
+export type SurfaceChange = ((text: string) => string | null) & { markdown?: MarkdownChange };
 
 interface RawField { start: number; end: number; raw: string }
 
@@ -105,15 +106,18 @@ function rewriteFields(source: string, fields: readonly RawField[], rewrite: (ma
 const canvasWant = (type: string, key: string) => type === "text" && key === "text";
 const drawingWant = (type: string, key: string) => type === "text" && (key === "text" || key === "originalText");
 
+// A bracket or parenthesis can be a JSON Unicode escape. Decode those candidates before deciding.
+const mayHaveLinks = (source: string) => source.includes("[[") || source.includes("](") || /\\u00(?:5[bBdD]|28)/.test(source);
+
 /** Canvas text cards with their links rewritten, or null when none change or the board cannot be read. */
 export function rewriteCanvasLinks(source: string, rewrite: (markdown: string, spans: LinkSpan[]) => { text: string; count: number }): { text: string; count: number } | null {
-  if (!source.includes("[[") && !source.includes("](")) return null;
+  if (!mayHaveLinks(source)) return null;
   try { return rewriteFields(source, textFields(source, "nodes", canvasWant), rewrite); } catch { return null; }
 }
 
 /** Drawing text elements (`text` and `originalText`) with their links rewritten, or null when none change. */
 export function rewriteDrawingLinks(source: string, rewrite: (markdown: string, spans: LinkSpan[]) => { text: string; count: number }): { text: string; count: number } | null {
-  if (!source.includes("[[") && !source.includes("](")) return null;
+  if (!mayHaveLinks(source)) return null;
   try { return rewriteFields(source, textFields(source, "elements", drawingWant), rewrite); } catch { return null; }
 }
 
@@ -128,6 +132,6 @@ export function surfaceChange(kind: "canvas" | "drawing", from: string, fromAfte
     const result = apply(text, (markdown, spans) => run(markdown, spans));
     return result ? result.text : null;
   }) as SurfaceChange;
-  change.markdown = (markdown: string) => run(markdown).text;
+  change.markdown = (markdown, spans) => run(markdown, spans).text;
   return change;
 }

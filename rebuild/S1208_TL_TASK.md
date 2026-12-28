@@ -16,4 +16,3 @@ TK confirmed in the real app that `[[wikilinks]]` written inside canvas text car
 4. Write `rebuild/S1208_TL_FINDINGS.md` (ranked, with steps and outcomes) and `rebuild/NOTES_S1208_TL.md`.
 5. Keep menus/prompts/popovers opening instantly and all files in Obsidian formats. No new crates/packages (KaTeX, bc-audio, libc already allowed); no Obsidian/Excalidraw code or assets. All build/test runs go strictly one at a time through `~/workspaces/remote/bc-share/grove-1208/gheavy`.
 6. Before committing: `git diff --check`, `tsc --noEmit`, full vitest (through gheavy), and a new `scripts/test-s1208-tl.mjs` plus affected scripts pass. Commit cleanly on `rebuild/s1208-tl` only (never push, never merge into main). End your final response with `DONE_COMMITTED` and the commit SHA.
-

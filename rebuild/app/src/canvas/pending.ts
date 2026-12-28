@@ -189,13 +189,20 @@ export function retargetOpenCanvas(path: string, change: (text: string) => strin
   for (const canvas of [...open]) if (canvas.path === path) canvas.move?.(change);
 }
 
-/** The disk text an open board was based on, and replacing it after a link update is written. */
-export function canvasBase(path: string): string | null {
-  return owned.base(path);
-}
-
-export function setCanvasBase(path: string, text: string): void {
-  owned.setBase(path, text);
+/**
+ * The versioned read can beat the watcher. Bring a clean board up to date first, including
+ * changes beyond file cards, before treating the link write as our own echo. If a local edit
+ * arrived during the read, leave a diverging base for the usual checked save to resolve.
+ */
+export function stageCanvasLinks(path: string, disk: string, next: string | null): (() => void) | undefined {
+  if (owned.base(path) === null) return;
+  const before = plain(disk);
+  if (owned.held(path) === null) boardChanged(path, before);
+  const base = owned.base(path);
+  if (next === null || base === null || plain(base) !== before) return;
+  owned.setBase(path, next);
+  // A failed attempt must not roll back a newer watcher event or a successful local save.
+  return () => { if (owned.base(path) === next) owned.setBase(path, base); };
 }
 
 /** Dirty canvas text a vault reload has to keep. */

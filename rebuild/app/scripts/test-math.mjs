@@ -41,6 +41,7 @@ await withBrowser(async ({ send, run, point, move, click, press, chord, check, o
   check(await run(() => document.querySelector('.cm-math-error').title.includes('notacommand')), 'the error says what was wrong');
   check(await run(() => document.querySelector('.cm-content').textContent.includes('It costs $5 and $10 today.')), '"$5 and $10" stays plain text');
   check(await run(async () => { await document.fonts.ready; return [...document.fonts].some(f => f.family.includes('KaTeX_Main') && f.status === 'loaded'); }), 'KaTeX fonts are loaded from the app itself');
+  check(await run(async () => (await fetch('/katex/dist/fonts/%ZZ.woff2')).status === 400), 'malformed font escapes return 400');
 
   // ---- hover is harmless, click reveals source
   const first = '.cm-math-inline:not(.is-display)';

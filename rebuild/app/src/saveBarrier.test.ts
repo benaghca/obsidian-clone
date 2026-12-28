@@ -4,7 +4,7 @@
 import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
-import { discardCanvases } from "./canvas/pending";
+import { attachCanvas, boardChanged, discardCanvases, trackCanvas } from "./canvas/pending";
 import { attachDrawing, discardDrawings } from "./drawing/pending";
 import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
 import { keepFailedSave, trackWork } from "./editGate";
@@ -505,6 +505,49 @@ test("a board saved or deleted elsewhere just before the move's write keeps that
   expect(JSON.parse(disk.get(SAVED)!.text).nodes.map((n: { file?: string; text?: string }) => n.file ?? n.text)).toEqual(["New.md", "saved elsewhere"]);
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(disk.has(GONE)).toBe(false);
+});
+
+test.each(["Old", "New"])("a rename preserves an external canvas edit with [[%s]] through the next local save (S1208 TL)", async (target) => {
+  const path = "Board.canvas";
+  const before = [{ path: "Old.md", name: "Old" }, { path, name: "Board" }];
+  const initial = '{"nodes":[{"id":"t","type":"text","text":"[[Old]]","x":0}],"edges":[]}';
+  let source = initial, disk = initial;
+  const owned = attachCanvas(path);
+  owned.setBase(source);
+  const untrack = trackCanvas({
+    path, save: async () => {},
+    move(change) { source = change(source) ?? source; },
+    replace(text) { source = text; },
+  });
+  vi.mocked(api.readNote).mockImplementation(async () => disk);
+  vi.mocked(api.noteVersion).mockImplementationOnce(async () => {
+    // The watcher hasn't delivered the other writer's edit yet. They may have fixed the link too.
+    disk = initial.replace('"x":0', '"x":42').replace("Old", target);
+    return { text: disk, version: { mtime_ms: 2, size: disk.length, dev: 1, ino: 1 } };
+  });
+  vi.mocked(api.writeNote).mockImplementation(async (_path, text, expected, _vault, _approved, base) => {
+    if (!expected && base !== disk) throw new Error("note-changed-since-read\n" + disk);
+    disk = text;
+    boardChanged(path, disk);
+  });
+  const ws = {
+    onMove: () => () => {},
+    vault: { notes: [{ path: "New.md", name: "New" }], onModified: () => () => {}, written() {} },
+    editors: editors(),
+  } as unknown as Workspace;
+  try {
+    expect(await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, null)).toBe(1);
+    const renamed = initial.replace('"x":0', '"x":42').replace("[[Old]]", "[[New]]");
+    expect(disk).toBe(renamed);
+    expect(source).toBe(renamed);
+    owned.setText(source.replace("[[New]]", "typed [[New]]"));
+    owned.touch();
+    expect(await owned.flush()).toBe(true);
+    expect(disk).toBe(renamed.replace("[[New]]", "typed [[New]]"));
+  } finally {
+    untrack();
+    owned.detach();
+  }
 });
 
 test("a closed board with a UTF-8 BOM follows a rename, keeping the BOM and every other byte (S1208 SK review r8)", async () => {

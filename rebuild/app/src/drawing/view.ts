@@ -9,6 +9,7 @@ import { api } from "../api";
 import { drawingViewports } from "../canvas/viewports";
 import { deliverForeignChange } from "../vaultRoot";
 import { editsFrozen } from "../editGate";
+import type { SurfaceChange } from "../links/surface";
 import { dragPointer, h, keyButton } from "../shell/dom";
 import { icon } from "../shell/icons";
 import type { Tab } from "../tabs";
@@ -440,13 +441,12 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
   const untrackDrawing = trackDrawing({
     get path() { return owned.path(); },
     save: async () => { await persist(); },
-    move(change) {
+    move(change: SurfaceChange) {
       if (!scene) return;
-      const markdown = (change as { markdown?: (text: string) => string }).markdown;
-      if (markdown) editor.rewriteTexts(markdown);
+      if (change.markdown) editor.rewriteTexts(change.markdown);
+      // Undo to depth zero serializes this source even if the scene is dirty now.
+      scene.source = change(scene.source) ?? scene.source;
       if (!scene.dirty) {
-        const next = change(scene.source);
-        if (next !== null) scene.source = next;
         textSeen = scene.source;
       } else {
         // The echo of the link write drops the pending save. Put the edited scene back and arm it again.
