@@ -386,7 +386,10 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     if (switched()) return false;
     // With the same files and linking notes the update will use: a link it would write to a moved
     // file other than a note must still open that file. Nothing has moved yet (S1208 SV review r3, r4).
-    const wrong = await wrongRewrite(ws, from, to, before, [...linkers, ...open]);
+    // A canvas or drawing can link to a moved file too. A note-only move is checked in the update
+    // itself; this pre-check reads them when a picture or other file moves (S1208 TL).
+    const surfaces = before.filter((n) => /\.(canvas|excalidraw)$/i.test(n.path)).map((n) => n.path);
+    const wrong = await wrongRewrite(ws, from, to, before, [...linkers, ...open, ...surfaces]);
     // Its reads wait, so the vault is checked again here, in the same turn as renamePath (review r5).
     if (switched()) return false;
     if (wrong) {
@@ -684,7 +687,7 @@ type BoardUpdate = "done" | "too large" | "failed";
  * in this window or another, is not touched here: it took the move already or takes it when this
  * write is seen (pending.ts boardChanged), and its own save is checked against its base.
  */
-async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string): Promise<BoardUpdate> {
+async function retargetBoard(ws: Workspace, path: string, change: (text: string) => string | null, vault: string, stage?: (next: string) => void): Promise<BoardUpdate> {
   for (let tries = 0; tries < 3; tries++) {
     if (staleRoot(vault)) return "done";
     // A cheap look first: most boards never show the moved file.
@@ -698,6 +701,8 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
     const next = change(disk.text);
     if (next === null) return "done";
     if (staleRoot(vault)) return "done";
+    // Before the write, so the echo meets the text this page already expects.
+    stage?.(next);
     try {
       await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
       return "done";
@@ -706,6 +711,15 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
     }
   }
   return "failed";
+}
+
+/**
+ * Write one canvas or drawing after a link update, over the disk version just read.
+ * `stage` runs with the bytes about to be written, before the write, so an open view can
+ * treat the echo as its own. The current vault is captured here.
+ */
+export function writeRetargeted(ws: Workspace, path: string, change: (text: string) => string | null, stage?: (next: string) => void): Promise<BoardUpdate> {
+  return retargetBoard(ws, path, change, sourceVault(), stage);
 }
 
 function holdSaves(ws: Workspace, under: (path: string) => boolean) {

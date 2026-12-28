@@ -183,6 +183,21 @@ export function moveOpenCanvases(change: (text: string) => string | null): void 
   for (const canvas of [...open]) canvas.move?.(change);
 }
 
+/** One open board takes a link update: its unsaved text, then the view's board, undo and redo. */
+export function retargetOpenCanvas(path: string, change: (text: string) => string | null): void {
+  owned.rewrite(path, change);
+  for (const canvas of [...open]) if (canvas.path === path) canvas.move?.(change);
+}
+
+/** The disk text an open board was based on, and replacing it after a link update is written. */
+export function canvasBase(path: string): string | null {
+  return owned.base(path);
+}
+
+export function setCanvasBase(path: string, text: string): void {
+  owned.setBase(path, text);
+}
+
 /** Dirty canvas text a vault reload has to keep. */
 export function snapshotCanvases(): { path: string; text: string; gen: number; base?: string }[] {
   return owned.snapshot();

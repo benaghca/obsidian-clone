@@ -1,3 +1,4 @@
+import { Annotation } from "@codemirror/state";
 import { EditorView, repositionTooltips, tooltips } from "@codemirror/view";
 import { readClipboard, readClipboardImageFile, readKeyPaste } from "../editor/clipboard";
 import { writeAttachments } from "../editor/saveAttachments";
@@ -299,9 +300,14 @@ function escapeGoesToMenu(target: EventTarget | null): boolean {
   return editor.dom.classList.contains("cm-table-cell") ? cellMenuShown(editor) : noteMenuShown(editor);
 }
 
+/** A link update wrote this card's text. The editor takes it without an undo step of its own. */
+const externalCardText = Annotation.define<boolean>();
+
+export type TextCardStop = ((paint?: boolean) => void) & { replace?: (text: string) => void };
+
 // A temporary note editor owns only the card's Markdown, never a vault note.
 export function editTextCard(card: HTMLElement, content: HTMLElement, text: string, host: EditorHost,
-  changed: (text: string) => void, finished: (paint: boolean) => void) {
+  changed: (text: string, external?: boolean) => void, finished: (paint: boolean) => void): TextCardStop {
   const events = new AbortController();
   let stopped = false;
   // The `[[` menu (any of the editor's tooltips) is drawn on the page, over the board, as in Obsidian: outside the card
@@ -315,7 +321,10 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   };
   content.replaceChildren(); content.classList.remove("is-reading-mode"); card.classList.add("is-editing");
   const view = new EditorView({ parent: content, state: createNoteState({ doc: text, host, extensions: [
-    EditorView.updateListener.of(update => { if (update.docChanged) changed(update.state.doc.toString()); }),
+    EditorView.updateListener.of(update => {
+      if (!update.docChanged) return;
+      changed(update.state.doc.toString(), update.transactions.some((tr) => tr.annotation(externalCardText)));
+    }),
     tooltips({ parent: menus }), menuParent.of(menus),
   ] }) });
   // A pan, a zoom or a drag moves the card with a style write on it or on the board: the menu, drawn outside, follows.
@@ -338,5 +347,10 @@ export function editTextCard(card: HTMLElement, content: HTMLElement, text: stri
   }, { capture: true, signal: events.signal });
   document.addEventListener("pointerdown", e => { if (!card.contains(e.target as Node) && !menus.contains(e.target as Node) && !isCardControl(e.target)) stop(); }, { capture: true, signal: events.signal });
   view.focus();
-  return stop;
+  const end = stop as TextCardStop;
+  end.replace = (next) => {
+    if (stopped || view.state.doc.toString() === next) return;
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next }, annotations: externalCardText.of(true) });
+  };
+  return end;
 }

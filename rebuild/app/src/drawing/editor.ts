@@ -32,7 +32,7 @@ import { DrawingHistory, stepIds, type Transaction } from "./history";
 import { isLinear, midpoints, pathMidpoint, pointAt, pointsPatch, snapAngle, strokePatch, worldPoints } from "./linear";
 import { restacked, type Restack } from "./order";
 import { drawingColor, fontFamilyCss } from "./render";
-import { findElement, newElementRecord, type DrawingElement, type Json, type JsonObject, type LinearElement, type Point, type Scene, type TextAlign, type TextElement } from "./scene";
+import { findElement, newElementRecord, rewriteStoredText, type DrawingElement, type Json, type JsonObject, type LinearElement, type Point, type Scene, type TextAlign, type TextElement } from "./scene";
 import { arrowTextPatch, freeTextPatch, labelPatch, labelWidthFor, roughMeasure, type Measure, type TextStyle } from "./text";
 import {
   followOf, followPatch, groupResizedPatch, groupRotatedPatch, movedPatch, resizable, resizedPatch,
@@ -1507,6 +1507,32 @@ export function drawingEditor(host: EditorHost) {
     endLive,
     /** A gesture, a live style change or text editing is under way; the scene holds unstamped frames. */
     get busy() { return !!gesture || !!styleTx || !!editing; },
+    /**
+     * A rename's new link text in every text element, the undo stack, and a box still being typed.
+     * The scene is not marked dirty here: the caller keeps a clean file's original bytes.
+     */
+    rewriteTexts(apply: (text: string) => string) {
+      const s = scene();
+      if (!s) return;
+      history.rewriteText(apply);
+      const ids: string[] = [];
+      for (const el of s.elements) {
+        if (el.type !== "text" || el.isDeleted || el.id === editing?.id) continue;
+        if (rewriteStoredText(el.raw, apply)) ids.push(el.id);
+      }
+      if (editing) {
+        const next = apply(editing.area.value);
+        if (next !== editing.area.value) {
+          const start = editing.area.selectionStart ?? next.length;
+          const end = editing.area.selectionEnd ?? start;
+          editing.area.value = next;
+          editing.area.setSelectionRange(Math.min(start, next.length), Math.min(end, next.length));
+          layoutEditing();
+          ids.push(editing.id);
+        }
+      }
+      if (ids.length) host.repaint(ids);
+    },
     get tool() { return tool; },
     get selection() { return [...selection]; },
     dispose() {

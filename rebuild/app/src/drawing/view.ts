@@ -14,7 +14,7 @@ import { icon } from "../shell/icons";
 import type { Tab } from "../tabs";
 import type { Workspace } from "../workspace";
 import { drawingEditor } from "./editor";
-import { attachDrawing } from "./pending";
+import { attachDrawing, trackDrawing } from "./pending";
 import { openDrawingImages, renderDrawing, type DrawingPicture } from "./render";
 import { findElement, parseScene, serializeScene, type Point, type Scene } from "./scene";
 
@@ -434,6 +434,31 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
 
   const flush = () => { void persist(); };
   window.addEventListener("beforeunload", flush);
+  // A rename rewrites links in text elements. A clean drawing keeps the bytes it was read with,
+  // apart from the link text; a dirty one keeps the user's edits. Undo records take the new text
+  // too, so undoing a later stroke does not put the old link back (S1208 TL).
+  const untrackDrawing = trackDrawing({
+    get path() { return owned.path(); },
+    save: async () => { await persist(); },
+    move(change) {
+      if (!scene) return;
+      const markdown = (change as { markdown?: (text: string) => string }).markdown;
+      if (markdown) editor.rewriteTexts(markdown);
+      if (!scene.dirty) {
+        const next = change(scene.source);
+        if (next !== null) scene.source = next;
+        textSeen = scene.source;
+      } else {
+        // The echo of the link write drops the pending save. Put the edited scene back and arm it again.
+        owned.setText(serializeScene(scene));
+        owned.touch();
+      }
+    },
+    expect(text) {
+      ours.push(text);
+      if (ours.length > 4) ours.shift();
+    },
+  });
   // Finish text that is still being typed before writing. A rename flushes,
   // then moves the file, then closes this tab: the path-owned writer follows
   // the new path, so this close does not bring the old file back. A drag in
@@ -449,6 +474,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
       gone = true;
       window.removeEventListener("beforeunload", flush);
       owned.detach();
+      untrackDrawing();
       loadGen++;
       chunkGen++;
       clearTimeout(parseTimer);

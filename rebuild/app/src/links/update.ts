@@ -7,12 +7,15 @@
 import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
-import { isMoving, movesSettled, updateNoteText } from "../fileOps";
+import { canvasBase, retargetOpenCanvas, setCanvasBase, snapshotCanvases } from "../canvas/pending";
+import { expectDrawing, moveOpenDrawing, snapshotDrawings } from "../drawing/pending";
+import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
 import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
 import type { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
 import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, opens, type WrittenLink, rewriteLinks } from "./internal";
+import { rewriteCanvasLinks, rewriteDrawingLinks, surfaceChange } from "./surface";
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
 
@@ -84,11 +87,17 @@ export async function wrongRewrite(
   const moves = movesFor(pairs, before, filesAfter.filter((n) => isNoteFile(n.path)), filesAfter);
   const style = ws.linkStyle();
   for (const src of new Set(sources)) {
-    let text: string | null = ws.editors.doc(src)?.toString() ?? null;
+    // An open canvas or drawing keeps unsaved text outside the note editors.
+    let text: string | null = snapshotCanvases().find((row) => row.path === src)?.text ?? snapshotDrawings().find((row) => row.path === src)?.text ?? null;
+    if (text === null) text = ws.editors.doc(src)?.toString() ?? null;
     if (text === null) text = await ws.editors.text(src).catch(() => null);
     if (text === null) continue; // the update reports a note it cannot read
     let wrong: Misread | null = null;
-    rewriteLinks(text, src, moves, style, swap(src), (link) => void (isNoteFile(link.to) || (wrong ??= misread(link, swap(src), filesAfter))), keep);
+    const hear = (link: WrittenLink) => void (isNoteFile(link.to) || (wrong ??= misread(link, swap(src), filesAfter)));
+    // A canvas or drawing is not Markdown. Check the text cards and text elements the update will write.
+    if (/\.canvas$/i.test(src)) rewriteCanvasLinks(text, (markdown, spans) => rewriteLinks(markdown, src, moves, style, swap(src), hear, keep, spans));
+    else if (/\.excalidraw$/i.test(src)) rewriteDrawingLinks(text, (markdown, spans) => rewriteLinks(markdown, src, moves, style, swap(src), hear, keep, spans));
+    else rewriteLinks(text, src, moves, style, swap(src), hear, keep);
     if (wrong) return wrong;
   }
   return null;
@@ -152,6 +161,13 @@ export async function updateLinks(
   // folder is still named by its old path: links resolve from `src`, and
   // `path` is where the note is now.
   const notes: Source[] = [...new Set(sources)].map((src) => ({ src, path: swap(src), read: null, seen: 0, result: null, links: [], generation: 0 }));
+  // Canvases and drawings are not in the note index. Every one is read; a file with no link to
+  // the move costs a read and changes nothing (S1208 TL).
+  const surfaceKind = (path: string): "canvas" | "drawing" | null => /\.canvas$/i.test(path) ? "canvas" : /\.excalidraw$/i.test(path) ? "drawing" : null;
+  const boards: BoardSource[] = before.flatMap((n) => {
+    const kind = surfaceKind(n.path);
+    return kind ? [{ src: n.path, path: swap(n.path), kind, read: null, seen: 0, result: null, links: [], generation: 0 }] : [];
+  });
 
   // Moves after this one, and changes to notes on disk (saves, outside edits).
   let generation = 0;
@@ -165,6 +181,7 @@ export async function updateLinks(
     moves = build();
     keep = { before, after: filesAfter, at: new Map([...keep.at].map(([was, now]) => [was, later(now)])) };
     for (const n of notes) n.path = later(n.path);
+    for (const n of boards) n.path = later(n.path);
     const was = [...changed];
     changed.clear();
     for (const [path, at] of was) changed.set(later(path), at);
@@ -180,7 +197,7 @@ export async function updateLinks(
   // resolve in `before`. A workspace without the list (unit tests) uses the projection.
   const checkFiles = (): NoteLike[] => ws.vault.fileRefs?.() ?? filesAfter;
   /** Whether a link the note's last rewrite writes would open another file, or none, among the files now. */
-  const unsafe = (n: Source) => {
+  const unsafe = (n: { path: string; links: WrittenLink[] }) => {
     const files = checkFiles();
     return n.links.some((link) => misread(link, n.path, files) !== null);
   };
@@ -251,8 +268,85 @@ export async function updateLinks(
     }
   };
 
+  const heldSurface = (n: BoardSource): string | undefined =>
+    (n.kind === "canvas" ? snapshotCanvases() : snapshotDrawings()).find((row) => row.path === n.path)?.text;
+  /** The board's text: unsaved text this page holds, else the file. Null if it can't be read. */
+  const readBoard = async (n: BoardSource): Promise<string | null> => {
+    for (;;) {
+      while (isMoving()) await movesSettled();
+      const at = generation;
+      n.seen = changes;
+      const live = heldSurface(n);
+      if (typeof live === "string") return live;
+      try {
+        const text = await ws.editors.text(n.path);
+        if (at !== generation || isMoving()) continue;
+        // A test double can answer a non-string. A real read returns a string or throws.
+        return typeof text === "string" ? heldSurface(n) ?? text : "";
+      } catch {
+        if (at === generation) return null;
+      }
+    }
+  };
+  const rewriteBoard = (n: BoardSource, text: string) => {
+    n.read = text;
+    n.generation = generation;
+    n.links = [];
+    const apply = n.kind === "canvas" ? rewriteCanvasLinks : rewriteDrawingLinks;
+    const result = apply(text, (markdown, spans) => rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void n.links.push(link), keep, spans));
+    return (n.result = result && unsafe(n) ? { text, count: 0, unsafe: true } : result ?? { text, count: 0 });
+  };
+  /** Moves and files as they are at the moment of the write, so a later rename is its own step. */
+  const changeFor = (n: BoardSource) => surfaceChange(n.kind, n.src, n.path, moves.map((g) => ({ moved: new Map(g.moved), before: g.before, after: g.after })), style, { before: keep.before, after: keep.after, at: new Map(keep.at) });
+  const writeBoard = async (n: BoardSource): Promise<number> => {
+    for (;;) {
+      while (isMoving()) await movesSettled();
+      const at = generation;
+      const stale = () => (changed.get(n.path) ?? 0) > n.seen;
+      let text = heldSurface(n);
+      if (text === undefined && stale()) {
+        const now = await readBoard(n);
+        if (now === null) { missed.push(n.path); return 0; }
+        if (at !== generation || isMoving() || stale()) { rewriteBoard(n, now); continue; }
+        text = heldSurface(n) ?? now;
+      }
+      text ??= n.read!;
+      const r = text === n.read && n.generation === generation ? n.result! : rewriteBoard(n, text);
+      if ("unsafe" in r || (r.count && unsafe(n))) { missed.push(n.path); return 0; }
+      if (!r.count) return 0;
+      const change = changeFor(n);
+      // Unsaved canvas text saves on its own, checked against the board it was
+      // based on. Writing the link splice of the disk, and pointing that base at
+      // the splice, makes the save see the real disk as someone else's edit and
+      // drop the unsaved move (S1208 SK: two splits, a drag, then a rename).
+      // The splice goes into the unsaved text instead, so that save keeps the
+      // move and the new link. File cards still retarget on their own write.
+      if (n.kind === "canvas" && heldSurface(n) !== undefined) {
+        retargetOpenCanvas(n.path, change);
+        return r.count;
+      }
+      const prev = n.kind === "canvas" ? canvasBase(n.path) : null;
+      let staged = false;
+      const done = await writeRetargeted(ws, n.path, change, (next) => {
+        staged = true;
+        if (n.kind === "canvas") setCanvasBase(n.path, next);
+        else expectDrawing(n.path, next);
+      });
+      if (done !== "done") {
+        if (staged && n.kind === "canvas" && prev !== null) setCanvasBase(n.path, prev);
+        missed.push(n.path);
+        return 0;
+      }
+      // Disk now has the new links. The open view, including unsaved text and undo, follows.
+      if (n.kind === "canvas") retargetOpenCanvas(n.path, change);
+      else moveOpenDrawing(n.path, change);
+      return r.count;
+    }
+  };
+
   try {
     const edits: Source[] = [];
+    const boardEdits: BoardSource[] = [];
     const unread: string[] = [];
     let links = 0;
     let slice = performance.now();
@@ -275,8 +369,26 @@ export async function updateLinks(
         slice = await breathe(slice);
       }
     }
+    for (let i = 0; i < boards.length; i += READ_BATCH) {
+      const batch = boards.slice(i, i + READ_BATCH);
+      const texts = await Promise.all(batch.map(readBoard));
+      for (let k = 0; k < batch.length; k++) {
+        const text = texts[k];
+        if (text === null) {
+          unread.push(batch[k].path);
+          continue;
+        }
+        const r = rewriteBoard(batch[k], text);
+        if ("unsafe" in r && r.unsafe) unread.push(batch[k].path);
+        else if (r.count) {
+          boardEdits.push(batch[k]);
+          links += r.count;
+        }
+        slice = await breathe(slice);
+      }
+    }
     if (!links && !unread.length) return 0;
-    if (links && ask && !(await ask(links, edits.length))) return 0;
+    if (links && ask && !(await ask(links, edits.length + boardEdits.length))) return 0;
     // A vault switch that has sealed this window (its last check passed, here or in the window
     // that started it) can reload the page at any moment, so the update does not start: it is
     // cancelled, and `cancelled` tells the user (S1208 RA review r11, r12). The app's question
@@ -294,6 +406,10 @@ export async function updateLinks(
     let written = 0;
     for (const n of edits) {
       written += await write(n);
+      slice = await breathe(slice);
+    }
+    for (const n of boardEdits) {
+      written += await writeBoard(n);
       slice = await breathe(slice);
     }
     if (missed.length) failed?.([...missed]);
@@ -325,11 +441,25 @@ export function linkCancelLines(from: string, to: string): string[] {
 export function linkFailureLines(from: string, to: string, failed: readonly string[]): string[] {
   const shown = failed.slice(0, 5).join(", ");
   const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
-  const notes = failed.length === 1 ? "1 note" : `${failed.length} notes`;
+  const word = failed.some((path) => !isNoteFile(path)) ? "file" : "note";
+  const notes = failed.length === 1 ? `1 ${word}` : `${failed.length} ${word}s`;
   return [
     `Grove could not update the links to “${noteName(to)}” in ${notes}: ${shown}${more}.`,
     `Their links may still point at “${noteName(from)}”.`,
   ];
+}
+
+interface BoardSource {
+  /** Where the file was when its links were written, which a relative link resolves from. */
+  src: string;
+  /** Where the file is now. */
+  path: string;
+  kind: "canvas" | "drawing";
+  read: string | null;
+  result: { text: string; count: number; unsafe?: true } | null;
+  links: WrittenLink[];
+  seen: number;
+  generation: number;
 }
 
 interface Source {

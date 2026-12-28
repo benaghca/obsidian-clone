@@ -1,4 +1,6 @@
 /// <reference types="vitest/config" />
+/// <reference path="./vite-fs.d.ts" />
+import { readFileSync, realpathSync } from "node:fs";
 import { defineConfig } from "vite";
 import tauriConf from "./src-tauri/tauri.conf.json" with { type: "json" };
 
@@ -28,8 +30,35 @@ const katexWoff2Only = {
   },
 };
 
+// This worktree links node_modules at another tree. Vite's allow list is the
+// workspace root, so KaTeX's /@fs/ font URLs are 403 and formulas fall back.
+// Putting that tree on the allow list makes one frame of a large base scroll
+// miss its budget, so the dev server hands out the woff2 files itself.
+const filePath = (url: URL) => decodeURIComponent(url.pathname);
+const katexFonts = `${realpathSync(filePath(new URL("./node_modules", import.meta.url)))}/katex/dist/fonts`;
+const katexFontFiles = {
+  name: "grove-katex-font-files",
+  configureServer(server: { middlewares: { use(fn: (req: { url?: string }, res: { setHeader(name: string, value: string): void; end(body: Uint8Array): void }, next: () => void) => void): void } }) {
+    server.middlewares.use((req, res, next) => {
+      const url = (req.url ?? "").split("?")[0];
+      const mark = "/katex/dist/fonts/";
+      const at = url.indexOf(mark);
+      if (at < 0 || !url.endsWith(".woff2")) return next();
+      const name = decodeURIComponent(url.slice(at + mark.length));
+      if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) return next();
+      try {
+        const body = readFileSync(`${katexFonts}/${name}`);
+        res.setHeader("Content-Type", "font/woff2");
+        res.end(body);
+      } catch {
+        next();
+      }
+    });
+  },
+};
+
 export default defineConfig(({ mode }) => ({
-  plugins: [katexWoff2Only],
+  plugins: [katexWoff2Only, katexFontFiles],
   clearScreen: false,
   server: {
     port: 1420,

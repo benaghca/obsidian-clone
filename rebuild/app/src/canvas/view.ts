@@ -24,7 +24,7 @@ import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { copyCards, pickCards, placeClip } from "./clip";
 import { canvasReadOnly } from "./controls";
-import { canvasCards, editTextCard } from "./cards";
+import { canvasCards, editTextCard, type TextCardStop } from "./cards";
 import { canvasNavigation } from "./navigation";
 import { editCanvas, rebaseCanvas } from "./document";
 import { canvasEditing } from "./editing";
@@ -96,7 +96,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     return out as T;
   };
   const nodePatch = (node: CanvasNode) => patch(node, drawnNodes), edgePatch = (edge: CanvasEdge) => patch(edge, drawnEdges);
-  let stopText: ((paint?: boolean) => void) | undefined;
+  let stopText: TextCardStop | undefined;
   // The input an open editor holds (S1208 SK review r4): the card or edge and field it edits, what
   // that field held when it began, and what it holds now. Detached: another writer changed that
   // field or removed its target, so the input goes on no board, only into a conflicted copy.
@@ -605,9 +605,11 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
           let checkpoint = false;
           const session: Input = { id: node.id, edge: false, field: "text", start: node.text ?? "", value: () => node.text ?? "", stop: () => stopText?.(false), detached: false };
           input = session;
-          stopText = editTextCard(card, content, node.text ?? "", cardHost, text => {
+          stopText = editTextCard(card, content, node.text ?? "", cardHost, (text, external) => {
             node.text = text;
-            if (session.detached) return;
+            // A rename wrote the new link into the open card. The board's own undo already
+            // replays that, so this keystroke must not add a step or write the card again.
+            if (external || session.detached) return;
             if (!checkpoint) { undo.push(step()); redo = []; checkpoint = true; }
             changed(editCanvas(source, [nodePatch(node)]));
           }, repaint => { stopText = undefined; if (endInput(session)) return; title.textContent = canvasTitle(node); if (repaint) paint(node.text ?? ""); });
@@ -755,11 +757,31 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { pointing = false; settle(); }, { capture: true, signal: idle.signal });
   for (const type of ["keyup", "focusout"]) el.addEventListener(type, settle, { capture: true, signal: idle.signal });
   function historyButtons() { navigation.updateHistory(undo.some(item => item.text !== source), redo.some(item => item.text !== source)); }
+  /** The text of one text card, or undefined when the board has no such card. */
+  const cardMarkdown = (board: string, id: string): string | undefined => {
+    try {
+      const nodes = JSON.parse(board)?.nodes;
+      if (!Array.isArray(nodes)) return undefined;
+      const node = nodes.find((item: { id?: string; type?: string; text?: unknown }) => item?.id === id && item.type === "text");
+      return node && typeof node.text === "string" ? node.text : undefined;
+    } catch { return undefined; }
+  };
   // The board and its steps take a move now; a step taken later already has it.
+  // A link update also writes the open text card, so the next keystroke cannot put the old link back.
   const follow = (change: (text: string) => string | null) => {
     moves.push(change);
     const next = change(source);
     if (next === null || next === source) return;
+    const markdown = (change as { markdown?: (text: string) => string }).markdown;
+    if (markdown && input && !input.detached && !input.edge && input.field === "text" && stopText?.replace) {
+      const was = cardMarkdown(source, input.id);
+      const now = cardMarkdown(next, input.id);
+      const live = input.value();
+      if (was !== undefined && now !== undefined && was !== now) {
+        const rewritten = live === was ? now : markdown(live);
+        if (rewritten !== live) stopText.replace(rewritten);
+      }
+    }
     source = next;
     historyButtons();
     redraw();

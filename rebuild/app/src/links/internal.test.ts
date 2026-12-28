@@ -452,6 +452,21 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "two spaces and a tab reach column four for both list items", lines: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[Old]]"], want: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[New]]"] },
     { name: "a tab leaves the fence more than three columns in", lines: ["- item", "\t  ```", "\t  [[Old]]", "\t  ```", "[[Old]]"], want: ["- item", "\t  ```", "\t  [[New]]", "\t  ```", "[[New]]"] },
     { name: "a tab after > is the quote's optional space", lines: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[Old]]"], want: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[New]]"] },
+    // A lazy line keeps the item, so a fence at its content column stays code (S1208 TL).
+    { name: "lazy line keeps the item's fence", lines: ["- item", "lazy", "    ```", "    [[Old]]", "    ```", "[[Old]]"], want: ["- item", "lazy", "    ```", "    [[Old]]", "    ```", "[[New]]"] },
+    { name: "lazy line, five spaces is still the item's fence", lines: ["- item", "lazy", "     ```", "     [[Old]]", "     ```", "[[Old]]"], want: ["- item", "lazy", "     ```", "     [[Old]]", "     ```", "[[New]]"] },
+    { name: "lazy line, six spaces is inline code", lines: ["- item", "lazy", "      ```", "      [[Old]]", "      ```", "[[Old]]"], want: ["- item", "lazy", "      ```", "      [[New]]", "      ```", "[[New]]"] },
+    { name: "two lazy lines keep the item's fence", lines: ["- item", "lazy", "still", "    ```", "    [[Old]]", "    ```", "[[Old]]"], want: ["- item", "lazy", "still", "    ```", "    [[Old]]", "    ```", "[[New]]"] },
+    { name: "lazy line keeps a nested item's fence", lines: ["- a", "  - b", "lazy", "      ```", "      [[Old]]", "      ```", "[[Old]]"], want: ["- a", "  - b", "lazy", "      ```", "      [[Old]]", "      ```", "[[New]]"] },
+    { name: "a setext line ends the paragraph and the fence stays in the item", lines: ["- item", "lazy", "  ---", "    ```", "    [[Old]]", "    ```", "[[Old]]"], want: ["- item", "lazy", "  ---", "    ```", "    [[Old]]", "    ```", "[[New]]"] },
+    { name: "a heading closes only the inner item", lines: ["- outer", "  - inner", "  # h", "    ```", "    [[Old]]", "    ```", "[[Old]]"], want: ["- outer", "  - inner", "  # h", "    ```", "    [[Old]]", "    ```", "[[New]]"] },
+    { name: "a heading in the item ends it before a lazy line", lines: ["- item", "  # head", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "  # head", "lazy", "    ```", "    [[New]]", "    ```"] },
+    { name: "three spaces after a lazy quote is a fence", lines: ["> q", "lazy", "   ```", "   [[Old]]", "   ```", "[[Old]]"], want: ["> q", "lazy", "   ```", "   [[Old]]", "   ```", "[[New]]"] },
+    { name: "four spaces after a lazy quote stays in the quote", lines: ["> q", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["> q", "lazy", "    ```", "    [[New]]", "    ```"] },
+    { name: "a blank line ends the item before the lazy line", lines: ["- item", "", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "", "lazy", "    ```", "    [[New]]", "    ```"] },
+    { name: "a closed fence ends the item before the lazy line", lines: ["- item", "    ```", "    code", "    ```", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "    ```", "    code", "    ```", "lazy", "    ```", "    [[New]]", "    ```"] },
+    { name: "an empty item does not keep a lazy line", lines: ["-", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["-", "lazy", "    ```", "    [[New]]", "    ```"] },
+    { name: "a wide line in the paragraph does not hide the next fence", lines: ["- item", "      code", "lazy", "    ```", "    [[Old]]", "    ```"], want: ["- item", "      code", "lazy", "    ```", "    [[Old]]", "    ```"] },
   ];
   // The rows above are what the editor's Markdown parser treats as a fence. A tab is columns: it
   // advances to the next multiple of four, and `mixed` spends a space before a tab so the tab

@@ -9,6 +9,10 @@ interface PendingDrawing {
   readonly path: string;
   /** Write the waiting edit now, if any; resolves when every save so far is on disk. */
   save(): Promise<void>;
+  /** Links in text elements follow a rename. The view keeps unsaved edits and its undo stack. */
+  move?(change: (text: string) => string | null): void;
+  /** Bytes this page just wrote, so the echo does not clear the drawing's undo stack. */
+  expect?(text: string): void;
 }
 
 const open = new Set<PendingDrawing>();
@@ -58,6 +62,17 @@ export function drawingsPending(which: (path: string) => boolean = () => true): 
 /** Dirty drawing text a vault reload has to keep. */
 export function snapshotDrawings(): { path: string; text: string; gen: number }[] {
   return owned.snapshot();
+}
+
+/** One open drawing takes a link update: its unsaved text, then the view (elements, undo, a text box). */
+export function moveOpenDrawing(path: string, change: (text: string) => string | null): void {
+  owned.rewrite(path, change);
+  for (const drawing of [...open]) if (drawing.path === path) drawing.move?.(change);
+}
+
+/** Remember a link update this page wrote, so the file watcher does not reload the drawing. */
+export function expectDrawing(path: string, text: string): void {
+  for (const drawing of [...open]) if (drawing.path === path) drawing.expect?.(text);
 }
 
 /** Write the waiting edits of every drawing whose path passes `which`. */

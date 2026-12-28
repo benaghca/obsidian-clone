@@ -87,6 +87,7 @@ function renameWs(notes: NoteEditors, path: string): Workspace {
       written: vi.fn(),
     },
     editors: notes,
+    linkStyle: () => ({ format: "shortest" as const, wikilinks: true }),
     followMove: vi.fn(async () => {}),
     forget: vi.fn(async () => {}),
     saveNow: async () => true,

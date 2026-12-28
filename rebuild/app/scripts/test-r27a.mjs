@@ -107,7 +107,8 @@ await withBrowser(async ({ run, press, click, fill, check }) => {
   });
   check(bar.fontSize === '12px', `status bar text is 12px (${bar.fontSize})`);
   check(bar.color === bar.muted, 'status bar text is the muted colour');
-  check(bar.justify === 'flex-end' && bar.rectRight >= bar.innerWidth - 2 && bar.rectLeft > bar.innerWidth / 2, 'status bar is a right-hand cluster');
+  // Chromium 159 reports the specified `flex-end` as the computed value `flow-end`.
+  check((bar.justify === 'flex-end' || bar.justify === 'flow-end') && bar.rectRight >= bar.innerWidth - 2 && bar.rectLeft > bar.innerWidth / 2, 'status bar is a right-hand cluster');
   check(bar.whiteSpace === 'nowrap', 'status bar stays on one line');
   const tops = bar.items.map((item) => item.top);
   check(Math.max(...tops) - Math.min(...tops) < 3, 'status bar items share one row');

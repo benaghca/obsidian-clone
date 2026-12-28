@@ -1,0 +1,221 @@
+// S1208 TL: a rename updates wikilinks in a canvas text card and a drawing text element.
+// Real keys and clicks in headless Chromium. A fenced link stays. Declining leaves the
+// wikilinks and still retargets a file card. Accepting updates an open card, and undo of
+// the typing does not put the old link back.
+import { withBrowser, sleep } from './browser.mjs';
+
+await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
+  const until = async (test, tries = 80) => { for (let i = 0; i < tries; i++) { if (await test()) return true; await sleep(50); } return false; };
+  const type = async (text) => {
+    for (const c of text) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: c, text: c, unmodifiedText: c });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: c });
+      await sleep(15);
+    }
+  };
+  const read = (path) => run(async (path) => { const { api } = await import('/src/api.ts'); return api.readNote(path).catch(() => null); }, path);
+  const board = async (path) => JSON.parse(await read(path));
+  const row = (path) => run((path) => {
+    const el = document.querySelector(`.nav-files-container [data-path="${path}"]`);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.x + 30, y: r.y + r.height / 2 };
+  }, path);
+  const menu = async (title) => {
+    const at = await run((title) => {
+      const item = [...document.querySelectorAll('.menu .menu-item')].find((el) => (el.querySelector('.menu-item-title') ?? el).textContent.trim() === title);
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return { x: r.x + Math.min(24, r.width / 2), y: r.y + r.height / 2 };
+    }, title);
+    check(!!at, `menu has ${title}`);
+    if (at) await click(at);
+  };
+  const button = async (title) => {
+    const at = await run((title) => {
+      const item = [...document.querySelectorAll('.modal button')].find((el) => el.textContent.trim() === title);
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }, title);
+    check(!!at, `dialog has ${title}`);
+    if (at) await click(at);
+  };
+
+  const card = 'Hello\nsee [[Old]]\n- item\nlazy\n    ```\n    [[Old]]\n    ```\nout [[Old]]';
+  const canvas = JSON.stringify({
+    nodes: [
+      { id: 'g', type: 'group', label: '[[Old]]', x: 0, y: 0, width: 720, height: 400 },
+      { id: 't', type: 'text', text: card, x: 40, y: 48, width: 340, height: 240 },
+      { id: 'f', type: 'file', file: 'TL/Old.md', x: 420, y: 48, width: 240, height: 90 },
+    ],
+    edges: [{ id: 'e', fromNode: 't', fromSide: 'right', toNode: 'f', toSide: 'left', label: '[[Old]]' }],
+  });
+  const drawing = JSON.stringify({
+    type: 'excalidraw', version: 2, source: 'grove',
+    elements: [
+      { id: 't', type: 'text', x: 10, y: 10, width: 140, height: 28, text: '[[Old]]', originalText: 'see [[Old]]', fontSize: 20, fontFamily: 1 },
+      { id: 'r', type: 'rectangle', x: 10, y: 60, width: 40, height: 40, text: '[[Old]]' },
+    ],
+    appState: { viewBackgroundColor: '#ffffff' }, files: {},
+  });
+  const other = JSON.stringify({
+    nodes: [
+      { id: 't', type: 'text', text: '[[Keep]]', x: 20, y: 20, width: 200, height: 80 },
+      { id: 'f', type: 'file', file: 'TL/Keep.md', x: 260, y: 20, width: 200, height: 80 },
+    ],
+    edges: [],
+  });
+
+  await run(async (files) => {
+    const { api } = await import('/src/api.ts');
+    await api.createFolder('TL');
+    for (const [path, text] of Object.entries(files)) await api.createNote(path, text);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+    settings.set('app.json', 'alwaysUpdateLinks', false);
+    settings.set('app.json', 'newLinkFormat', 'shortest');
+  }, {
+    'TL/Keep.md': '# Keep\n',
+    'TL/Old.md': '# Old\n',
+    'TL/Source.md': '[[Old]]\n',
+    'TL/Other.canvas': other,
+    'TL/Board.canvas': canvas,
+    'TL/Sketch.excalidraw': drawing,
+  });
+
+  // Decline: the wikilink stays, the file card still follows.
+  const folder = await row('TL');
+  check(!!folder, 'the TL folder is in the file list');
+  if (folder) await click(folder);
+  await sleep(150);
+  let at = await row('TL/Keep.md');
+  check(!!at, 'Keep is in the file list');
+  if (at) await click(at, 'right');
+  await sleep(80);
+  await menu('Rename...');
+  check(await until(() => run(() => document.activeElement?.isContentEditable === true)), 'the file name is ready to edit');
+  await chord('a');
+  await type('Kept');
+  await press('Enter');
+  check(await until(() => run(() => document.querySelector('.modal-content')?.textContent?.includes('Update 1 link in 1 file'))), `declining asks about the one card (${await run(() => document.querySelector('.modal-content')?.textContent ?? '')})`);
+  await button("Don't update");
+  check(await until(async () => {
+    const text = await read('TL/Other.canvas');
+    return text?.includes('[[Keep]]') && text.includes('"file":"TL/Kept.md"') && !text.includes('[[Kept]]');
+  }), `declining leaves the wikilink and retargets the file card (${await read('TL/Other.canvas')})`);
+
+  // Accept, with the board open and a typed suffix that undo must be able to remove.
+  await run(() => ws.open('TL/Sketch.excalidraw'));
+  check(await until(() => run(() => !!document.querySelector('.drawing-view'))), 'the drawing is open');
+  // A second tab in the same pane would close the drawing. Keep it open beside the board.
+  await run(() => ws.open('TL/Board.canvas', { where: 'right' }));
+  check(await until(() => run(() => !!document.querySelector('[data-node-id="t"] .canvas-node-content'))), 'the text card is drawn');
+  await sleep(200);
+  await run(() => {
+    const log = [];
+    window.__tl = log;
+    const view = document.querySelector('.canvas-view');
+    for (const type of ['pointerdown', 'click', 'dblclick']) view.addEventListener(type, (e) => {
+      const hit = e.target;
+      log.push({ t: type, trusted: e.isTrusted, prevented: e.defaultPrevented, id: hit.closest?.('[data-node-id]')?.dataset.nodeId ?? null, cls: String(hit.className ?? '').slice(0, 60), zoom: document.querySelector('.canvas-world')?.classList.contains('is-zoomed-out') === true });
+    }, true);
+  });
+  // A zoomed-out board uses the first double-click to frame the card. The point stays off links
+  // and off the top and bottom edges, which fit the card instead of editing it.
+  const aim = () => run(() => {
+    const card = document.querySelector('[data-node-id="t"]');
+    const r = card.getBoundingClientRect();
+    const spots = [[r.width / 2, 40], [48, 40], [r.width / 2, r.height / 2]];
+    for (const [dx, dy] of spots) {
+      const x = r.x + dx, y = r.y + dy;
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+      const hit = document.elementFromPoint(x, y);
+      if (hit?.closest('[data-node-id="t"]') && !hit.closest('a, [data-href], .canvas-node-resizer, .canvas-node-connection-point, .canvas-selection-menu')) return { x, y };
+    }
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  await double(await aim());
+  await sleep(200);
+  if (!await run(() => !!document.querySelector('[data-node-id="t"].is-editing .cm-content'))) await double(await aim());
+  const opened = await until(() => run(() => !!document.querySelector('[data-node-id="t"].is-editing .cm-content')));
+  check(opened, opened ? 'the card editor is open' : `the card editor is open (${JSON.stringify(await run(() => window.__tl))})`);
+  await press('End');
+  await type('QQ');
+  check(await until(async () => (await read('TL/Board.canvas'))?.includes('QQ')), 'the typed suffix is saved');
+
+  at = await row('TL/Old.md');
+  check(!!at, 'Old is in the file list');
+  if (at) await click(at, 'right');
+  await sleep(80);
+  await menu('Rename...');
+  check(await until(() => run(() => document.activeElement?.isContentEditable === true)), 'Old is ready to rename');
+  await chord('a');
+  await type('Renamed');
+  await press('Enter');
+  const asked = await until(() => run(() => document.querySelector('.modal-content')?.textContent?.includes('Update ')));
+  const question = await run(() => document.querySelector('.modal-content')?.textContent ?? '');
+  check(asked && question.includes('Update 5 links in 3 files'), `the card, the note and the drawing are counted (${question})`);
+  await button('Update');
+  check(await until(async () => {
+    const text = await read('TL/Board.canvas');
+    if (!text) return false;
+    const data = JSON.parse(text);
+    const body = data.nodes.find((n) => n.id === 't').text;
+    return body.startsWith('HelloQQ\n') && body.includes('see [[Renamed]]') && body.includes('```\n    [[Old]]\n    ```') && body.endsWith('out [[Renamed]]')
+      && data.nodes.find((n) => n.id === 'f').file === 'TL/Renamed.md'
+      && data.nodes.find((n) => n.id === 'g').label === '[[Old]]'
+      && data.edges[0].label === '[[Old]]';
+  }, 100), `the open board follows the rename and keeps the fenced link (${await read('TL/Board.canvas')})`);
+  const drawn = JSON.parse(await read('TL/Sketch.excalidraw'));
+  const textEl = drawn.elements.find((el) => el.id === 't');
+  const shape = drawn.elements.find((el) => el.id === 'r');
+  check(textEl.text === '[[Renamed]]' && textEl.originalText === 'see [[Renamed]]' && shape.text === '[[Old]]', `the drawing text follows and the shape does not (${JSON.stringify(textEl)} ${shape.text})`);
+  check((await read('TL/Source.md')) === '[[Renamed]]\n', `the note follows too (${await read('TL/Source.md')})`);
+  const drawingText = () => run(() => [...document.querySelectorAll('.drawing-view text')].map((el) => el.textContent).join('|'));
+  check(await until(async () => (await drawingText()).includes('[[Renamed]]')), `the open drawing shows the new link (${await drawingText()})`);
+
+  // The rename click already left the card. A press on empty board focuses it, then undo drops the
+  // typing. The link update is not an undo step, so the new name stays.
+  const blank = await run(() => {
+    const view = document.querySelector('.canvas-view');
+    const r = view.getBoundingClientRect();
+    for (let y = r.bottom - 20; y > r.top + 20; y -= 16) {
+      for (let x = r.left + 16; x < r.right - 48; x += 28) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit?.closest('.canvas-view') && !hit.closest('.canvas-controls, .canvas-card-menu, .canvas-selection-menu, .canvas-node, [data-edge-id], button, a')) return { x, y };
+      }
+    }
+    return { x: r.left + 12, y: r.bottom - 12 };
+  });
+  await click(blank);
+  await chord('z');
+  check(await until(async () => {
+    const body = (await board('TL/Board.canvas')).nodes.find((n) => n.id === 't').text;
+    return body.startsWith('Hello\n') && body.includes('out [[Renamed]]') && !body.includes('QQ') && body.includes('```\n    [[Old]]\n    ```');
+  }), `undo removes the typing and keeps the new link (${(await board('TL/Board.canvas')).nodes.find((n) => n.id === 't').text})`);
+
+  // A rename that does not click the board leaves the card editor open. The open text follows.
+  await double(await aim());
+  await sleep(200);
+  if (!await run(() => !!document.querySelector('[data-node-id="t"].is-editing .cm-content'))) await double(await aim());
+  check(await until(() => run(() => !!document.querySelector('[data-node-id="t"].is-editing .cm-content'))), 'the card editor is open again');
+  await press('Home');
+  await type('ZZ');
+  check(await until(async () => (await read('TL/Board.canvas'))?.includes('ZZHello')), 'the open card saved the extra typing');
+  await run(() => settings.set('app.json', 'alwaysUpdateLinks', true));
+  await run(async () => {
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, 'TL/Renamed.md', 'Later');
+  });
+  // The editor draws a wikilink as its name, and the source stays in the card. Both have to move together.
+  const shown = () => run(() => document.querySelector('[data-node-id="t"].is-editing .cm-content')?.innerText ?? '');
+  check(await until(async () => {
+    const text = await shown();
+    const file = await read('TL/Board.canvas');
+    if (!file) return false;
+    const body = JSON.parse(file).nodes.find((n) => n.id === 't').text;
+    return text.startsWith('ZZHello') && text.includes('see Later') && text.includes('[[Old]]') && text.includes('out Later') && !text.includes('Renamed')
+      && body.startsWith('ZZHello\n') && body.includes('see [[Later]]') && body.includes('```\n    [[Old]]\n    ```') && body.endsWith('out [[Later]]');
+  }), `the open editor takes the new link and keeps what was typed (${await shown()} | ${await read('TL/Board.canvas')})`);
+});

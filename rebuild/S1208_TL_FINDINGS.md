@@ -1,0 +1,121 @@
+# S1208 TL — canvas and drawing links follow a rename
+
+A working day in the real Tauri app built from this branch, inside a private headless sway (`ROUND=tl`, its own Wayland socket, 1600×1000). Real keys, clicks, right-clicks, one drag and hover. Vault: `/tmp/grove-s1208-tl-vault`. The day was weighted on canvas text cards, drawing text, rename, move and links. TK finding 7 is the gap this round closes: a rename already updated notes and canvas file cards, and left wikilinks in text cards and drawings pointing at the old name.
+
+Ranked: crash, data loss, broken daily flow, rough spot. "Fixed" means fixed on this branch. Obsidian was not run beside Grove. What an earlier round says Obsidian does is quoted from that round.
+
+## Crash
+
+None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voikko are not installed) and one GTK title-bar warning. The window stayed up through the day, a quit and a start. Sway and the app were stopped at the end.
+
+## Data loss
+
+None found. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
+
+### 1. A canvas text card and a drawing's text keep the old wikilink — fixed
+
+TK finding 7, and TH finding C for an embed in a text card. **Steps:** `TL/Alpha.md` is linked from `Welcome.md`, from `TL/Beta.md` (a live link, a link inside a lazy-continuation fence, and a link after it), from a canvas text card with the same shape, from a canvas file card, and from a drawing text element (`text` and `originalText`). A group label, an edge label and a rectangle's text also say `[[Alpha]]`. Rename Alpha to Renamed and accept the dialog.
+
+Was, on fe275965: the note links and the file card followed. The text card and the drawing stayed `[[Alpha]]`.
+
+**After:** the dialog said "Update 7 links in 4 files to point at the new name?" Accepting it wrote:
+
+- `Welcome.md`: `See [[Renamed]].` (shortest path, not `[[TL/Renamed]]`).
+- `TL/Beta.md`: `See [[Renamed]].` and `out [[Renamed]]`. The fence after the lazy line still says `[[Alpha]]`.
+- The canvas text card: `see [[Renamed]]` and `out [[Renamed]]`. The same fence still says `[[Alpha]]`. The file card's `file` is `TL/Renamed.md`.
+- The drawing text element: `text` is `[[Renamed]]` and `originalText` is `see [[Renamed]]`. Both showed in the open split.
+- Left alone: the group label `[[Alpha]]`, the edge label `[[Alpha]]`, and the rectangle's `text` `[[Alpha]]`.
+
+`Board.canvas` stayed indent-2 JSON. `Sketch.excalidraw` stayed one line. Only the link text and the file-card path changed. (`links/surface.ts`, `links/update.ts`, `links/internal.ts`)
+
+### 2. A lazy line under a list item drops the fence that follows — fixed
+
+TK's review NIT, also wrong on a73fe935. **Steps:** a list item, a lazy continuation, then a fence indented under the item:
+
+```
+- item
+lazy
+    ```
+    [[Alpha]]
+    ```
+```
+
+Was: the fence reader closed the list on the lazy line, so the fence was read as ordinary text and the link inside it was rewritten.
+
+**After:** that link stays, in `TL/Beta.md` and in the canvas text card. A link after the fence (`out [[Renamed]]`) still follows. The same shape is in `links/internal.test.ts`, checked against the editor's Markdown parser. (`links/internal.ts`, `fenceReader`)
+
+## Broken daily flow
+
+None new. The flows below were walked with keys and the pointer.
+
+### 3. Undo of typing in a text card after the rename — checked
+
+**Steps:** double-click the text card, type a prefix, accept the rename, click empty canvas, Ctrl+Z.
+
+The card had been ` DayHello` (the caret was at the start of the line). After Ctrl+Z the disk text starts `Hello` and still has `see [[Renamed]]`, the fenced `[[Alpha]]` and `out [[Renamed]]`. The drawing's history of the link is patched the same way in `drawing/history.test.ts`: undo of a later move keeps `[[New]]`.
+
+### 4. Declining the update leaves the wikilink — checked
+
+**Steps:** rename `TL/Keep.md` to Kept. The dialog said "Update 1 link in 1 file to point at the new name?" Click Don't update.
+
+`TL/Kept.md` still says `[[Keep]]`. The canvas links from finding 1 were unchanged. File cards are retargeted on their own path, before the answer; this rename had no file card. The headless browser script covers the case that does: declining leaves `[[Keep]]` in the note and still writes the file card to `TL/Kept.md`.
+
+### 5. A drag in the file tree — checked
+
+**Steps:** drag `TL/Beta.md` onto `TL/Inbox`.
+
+The file is `TL/Inbox/Beta.md`. The body is intact, including the fence `[[Alpha]]` and `out [[Renamed]]`. Nothing linked to Beta, so there was no dialog. Inbox was collapsed after the drop; opening it showed Beta and Note.
+
+### 6. An open card editor takes the new link — checked in headless Chromium
+
+A right-click in the file tree is a pointerdown outside the card, so the editor closes before the rename dialog. The browser script turns on `alwaysUpdateLinks` and calls `renameFile` while the card editor is still open.
+
+The editor stayed open. Its shown text starts `ZZHello`, shows `see Later` and `out Later` (the widget hides the brackets) and still shows the fenced `[[Old]]`. On disk the card is `ZZHello`, `see [[Later]]`, the fence, `out [[Later]]`, and the file card is `TL/Later.md`.
+
+## Rough spots
+
+None new that broke a daily flow. These were already true, or they are limits of this splice, and the day did not lose text because of them.
+
+- **Indented code** (four spaces, no fence) is still rewritten. TI left this. Not in this vault.
+- **HTML blocks** can still have a link rewritten. The fence reader does not treat them as blocks. Not in this vault.
+- **A drawing `text` that wraps `[[` across lines** can miss that field while `originalText` updates. Each field is rewritten on its own. Not in this vault.
+- **Both `text` and `originalText` count.** One visual link stored twice was two of the seven. A rectangle is not a text element, so its `text` is left alone, and a text element with no `originalText` does not gain one.
+- **There is no undo of the rename in the file explorer** (ROUND20). Undo here is the canvas step stack and the drawing's history, plus renaming the note back, which runs the same update.
+- **A save that starts while a canvas base is staged** for the link write can fail `note-changed-since-read` and retry. The echo has to match the spliced disk text, and a link-only write is not a file-card move, so the base is set before the write. The day did not hit this.
+- **The caret in an open text card** can move when the whole card text is replaced. The browser script's editor stayed on the typed prefix.
+- **Opening another file in the drawing's pane closes the drawing.** A split keeps it. The day used "Open to the right". The browser script opens the canvas with `{ where: 'right' }` for the same reason.
+
+## Carried over from TA–TK
+
+**Fixed here**
+
+| Logged by | What | Where it stands |
+|---|---|---|
+| TK 7, TH C | a canvas text card and a drawing's text keep the old wikilink | finding 1 |
+| TK review NIT | a lazy line under a list item drops the following fence | finding 2 |
+
+**Still open.** None of these crashed or lost text in this day. The list is the one TK left, minus finding 7.
+
+- **TI:** links in an indented code block are still rewritten. HTML blocks are the same kind of hole.
+- **TI:** the Rust backlink index counts links in fenced code inside lists and quotes. The markdown rewriter now keeps the lazy-continuation fence. The parser was not changed. Welcome's backlinks stayed 0, because nothing links to Welcome.
+- **TH J, F, D, E:** a right-click on a drawn callout, a table that stays painted as selected, Tab in a long table, a table command joining the next undo step. Not repeated.
+- **TD:** Bases formula helpers and the two view controls that do nothing. No base was opened today.
+- **TD:** Collapse all, a tag shown without its property line, and the quick switcher query `Lab/Books`. Ctrl+O was used for Welcome only.
+- **TJ:** a note in two windows follows on save or on a window change, not key by key. Not repeated.
+- **TJ:** only a note opens in a window of its own.
+- **TJ:** a drop in the middle of a fast drag lands behind the pointer. This drag stopped on Inbox and the file moved.
+- **TG:** "Create new note from template" fills `{{title}}` with "Untitled". Not used.
+- **TG:** a web-page embed holds the keyboard. Not opened.
+- **TB / TH:** `gst-plugins-good` is not installed, so the real app cannot play audio or video. Nothing was installed.
+- **TE:** CSS snippets are not applied, by decision.
+- **TI:** Ctrl+Z inside a find field under WebKitGTK. Not tried. Ctrl+Z of the canvas card worked.
+- **TI:** a rename made outside Grove does not update links. Obsidian does not either (TI). Not tried.
+
+## Checked, and the file was intact
+
+- **Rename, accept.** Dialog "Update 7 links in 4 files". Notes, the text card, the file card and the drawing followed. Fences, the group label, the edge label and the rectangle stayed. Formatting of both JSON files stayed.
+- **Undo.** Ctrl+Z removed the typed prefix and kept `[[Renamed]]` and the fence.
+- **Rename, decline.** Dialog "Update 1 link in 1 file". `[[Keep]]` stayed in `TL/Kept.md`.
+- **Drag.** Beta moved to `TL/Inbox/Beta.md` with its links and fence intact.
+- **Menus and the switcher.** The file menu opened on the click (Open in new tab, Open to the right, Open in new window, Make a copy, Move file to..., Bookmark, Merge entire file with..., Copy path, Rename..., Delete). The drawing menu adds Export as SVG, Export as PNG and Copy as PNG. Ctrl+O opened at once; typing Welcome and Enter opened the note.
+- **Typing and restart.** "Still here." was saved. The status went from 7 words / 45 characters to 9 words / 57 characters. Quit and start restored Welcome beside Sketch, with `[[Renamed]]` and the new line. Word count after the start was 9 / 57.
