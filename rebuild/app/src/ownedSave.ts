@@ -47,6 +47,8 @@ interface Owner {
  * to write (it kept the unsaved text elsewhere and dropped it). It may set the base.
  */
 export interface CheckedSaves {
+  /** A new split read the disk while siblings already had a base. */
+  loaded?(path: string, disk: string): void;
   conflict(path: string, disk: string, text: string): string | null;
 }
 
@@ -235,7 +237,11 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
         },
         get dirty() { return owner.disk.dirty; },
         get echoing() { return owner.echoing; },
-        setBase(text) { if (!owner.disk.dirty) owner.base = text; },
+        setBase(text) {
+          if (owner.disk.dirty || owner.dropped) return;
+          if (checked?.loaded && owner.base !== null) checked.loaded(owner.slot.path, text);
+          else owner.base = text;
+        },
         get published() { return owner.published; },
       };
     },

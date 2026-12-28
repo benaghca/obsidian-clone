@@ -142,9 +142,8 @@ function ownershipMayHaveChanged(): void {
  * A foreign modify may replace a view only when it is this file, it is not
  * our own echo, and the page still owns the backend.
  */
-export function deliverForeignChange(matches: boolean, echoing: boolean, drop: () => void, load: () => void): void {
+export function deliverForeignChange(matches: boolean, echoing: boolean, load: () => void): void {
   if (!matches || echoing || !pageOwnsDisk()) return;
-  drop();
   load();
 }
 

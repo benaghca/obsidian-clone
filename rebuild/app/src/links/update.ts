@@ -8,7 +8,7 @@ import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
-import { expectDrawing, moveOpenDrawing, snapshotDrawings } from "../drawing/pending";
+import { moveOpenDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
 import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
@@ -315,27 +315,20 @@ export async function updateLinks(
       if ("unsafe" in r || (r.count && unsafe(n))) { missed.push(n.path); return 0; }
       if (!r.count) return 0;
       const change = changeFor(n);
-      // Unsaved canvas text saves on its own, checked against the board it was
-      // based on. Writing the link splice of the disk, and pointing that base at
-      // the splice, makes the save see the real disk as someone else's edit and
-      // drop the unsaved move (S1208 SK: two splits, a drag, then a rename).
-      // The splice goes into the unsaved text instead, so that save keeps the
-      // move and the new link. File cards still retarget on their own write.
-      if (n.kind === "canvas" && heldSurface(n) !== undefined) {
-        retargetOpenCanvas(n.path, change);
+      // A pending edit already has a checked save. Apply the rename to its
+      // snapshot and all views together, without racing it with another write.
+      if (heldSurface(n) !== undefined) {
+        const move = n.kind === "canvas" ? retargetOpenCanvas : moveOpenDrawing;
+        move(n.path, change);
         return r.count;
       }
-      const done = await writeRetargeted(ws, n.path, change, (disk, next) => {
-        if (n.kind === "canvas") return stageCanvasLinks(n.path, disk, next);
-        if (next !== null) expectDrawing(n.path, next);
-      });
+      const stage = n.kind === "canvas" ? stageCanvasLinks : stageDrawingLinks;
+      const path = n.path;
+      const done = await writeRetargeted(ws, path, change, (disk, next) => stage(path, disk, next, change));
       if (done !== "done") {
         missed.push(n.path);
         return 0;
       }
-      // Disk now has the new links. The open view, including unsaved text and undo, follows.
-      if (n.kind === "canvas") retargetOpenCanvas(n.path, change);
-      else moveOpenDrawing(n.path, change);
       return r.count;
     }
   };

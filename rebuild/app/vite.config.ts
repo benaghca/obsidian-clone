@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 /// <reference path="./vite-fs.d.ts" />
 import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import tauriConf from "./src-tauri/tauri.conf.json" with { type: "json" };
 
@@ -34,8 +35,7 @@ const katexWoff2Only = {
 // workspace root, so KaTeX's /@fs/ font URLs are 403 and formulas fall back.
 // Putting that tree on the allow list makes one frame of a large base scroll
 // miss its budget, so the dev server hands out the woff2 files itself.
-const filePath = (url: URL) => decodeURIComponent(url.pathname);
-const katexFonts = `${realpathSync(filePath(new URL("./node_modules", import.meta.url)))}/katex/dist/fonts`;
+const katexFonts = `${realpathSync(fileURLToPath(new URL("./node_modules", import.meta.url)))}/katex/dist/fonts`;
 const katexFontFiles = {
   name: "grove-katex-font-files",
   configureServer(server: { middlewares: { use(fn: (req: { url?: string }, res: { statusCode: number; setHeader(name: string, value: string): void; end(body?: Uint8Array): void }, next: () => void) => void): void } }) {

@@ -88,3 +88,12 @@ See the end of the findings. The day did not add one. The limits of this splice 
 - `surface.test.ts` covers Unicode-escaped wiki and Markdown delimiters without changing their spelling. The dev font handler returns 400 for malformed escapes, checked by `test-math.mjs`. Removed the task brief's extra blank line at EOF.
 
 Passed `git diff --check fe275965`, `npx tsc --noEmit`, all 3,304 Vitest tests in 176 files, and the headless TL, SK, canvas-notes, drawing, drawing-editor, drawing-tools, drawing-commands and math scripts. All builds and tests ran offline through `~/.local/bin/heavy`. Restored the tracked round28 screenshots.
+
+## Fix r3
+
+- Canvas and drawing splits now share the reconciliation code in `surfaceSaves.ts`. A split's first read, a watcher and a versioned rename all reconcile newer content across the open views. The proposed link write stays separate from the checked save base until it lands and all views take the change. Reads that overlap the write are repeated.
+- Drawing saves now carry a base, including through vault handoff. A conflicting drawing is kept as a separate JSON file. A rename no longer schedules a save just because a scene has undo history. Echo comparisons ignore the BOM and line-ending style.
+- The TL script reproduced all six new failures on be017b70. It exercises CRLF undo, an outside drawing edit through the debounce and next nudge, and a drag in the older of two canvas splits. Unit tests cover checked saves, retries and handoff.
+- The Vite font handler uses Node's `fileURLToPath` for native paths. Mixed line endings remain a backend limitation. `note_version` normalizes breaks and the writer restores one style for the file, so a mix of LF and CRLF can change outside the link spans. Preserving that mix requires changing the shared versioned read and write path.
+
+Passed `git diff --check fe275965`, `npx tsc --noEmit`, all 3,309 Vitest tests in 176 files and the headless TL, SK, canvas-notes, drawing, drawing-editor, drawing-tools, drawing-commands, math and math-typing scripts. Tests ran offline through `~/.local/bin/heavy` on Linux. Restored the round28 screenshots and original dependency symlink. No Rust changes. Source and tests grew by four lines net against be017b70.

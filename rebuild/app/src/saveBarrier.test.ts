@@ -5,7 +5,7 @@ import { resetEditGateForTests } from "./editGate";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "./api";
 import { attachCanvas, boardChanged, discardCanvases, trackCanvas } from "./canvas/pending";
-import { attachDrawing, discardDrawings } from "./drawing/pending";
+import { attachDrawing, discardDrawings, trackDrawing, useDrawingCopies } from "./drawing/pending";
 import { deleteFile, keepCanvasCopy, renameFile, updateNoteText } from "./fileOps";
 import { keepFailedSave, trackWork } from "./editGate";
 import { updateLinks } from "./links/update";
@@ -349,14 +349,14 @@ test("a flush writes the drawing view that edited, not the one opened later", as
   scene = "a2";
   first.touch();
   const flushing = first.flush();
-  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "a2"));
+  await vi.waitFor(() => expect(api.writeNote).toHaveBeenCalledWith("D.excalidraw", "a2", undefined, undefined, undefined, "scene-a"));
   scene = "a3";
   first.setText("a3");
   first.touch();
   held = false;
   release();
   await flushing;
-  expect(api.writeNote).toHaveBeenLastCalledWith("D.excalidraw", "a3");
+  expect(api.writeNote).toHaveBeenLastCalledWith("D.excalidraw", "a3", undefined, undefined, undefined, "a2");
 });
 
 test("a window that started alone still flushes when a later window renames", async () => {
@@ -507,14 +507,17 @@ test("a board saved or deleted elsewhere just before the move's write keeps that
   expect(disk.has(GONE)).toBe(false);
 });
 
-test.each(["Old", "New"])("a rename preserves an external canvas edit with [[%s]] through the next local save (S1208 TL)", async (target) => {
-  const path = "Board.canvas";
+test.each([
+  ["canvas", "Old"], ["canvas", "New"], ["excalidraw", "Old"], ["excalidraw", "New"],
+])("a rename preserves an external %s edit with [[%s]] through the next local save (S1208 TL)", async (ext, target) => {
+  const path = `Board.${ext}`;
   const before = [{ path: "Old.md", name: "Old" }, { path, name: "Board" }];
-  const initial = '{"nodes":[{"id":"t","type":"text","text":"[[Old]]","x":0}],"edges":[]}';
+  const initial = JSON.stringify({ [ext === "canvas" ? "nodes" : "elements"]: [{ id: "t", type: "text", text: "[[Old]]", x: 0 }] });
   let source = initial, disk = initial;
-  const owned = attachCanvas(path);
+  const owned = ext === "canvas" ? attachCanvas(path) : attachDrawing(path);
+  const track = ext === "canvas" ? trackCanvas : trackDrawing;
   owned.setBase(source);
-  const untrack = trackCanvas({
+  const untrack = track({
     path, save: async () => {},
     move(change) { source = change(source) ?? source; },
     replace(text) { source = text; },
@@ -528,7 +531,7 @@ test.each(["Old", "New"])("a rename preserves an external canvas edit with [[%s]
   vi.mocked(api.writeNote).mockImplementation(async (_path, text, expected, _vault, _approved, base) => {
     if (!expected && base !== disk) throw new Error("note-changed-since-read\n" + disk);
     disk = text;
-    boardChanged(path, disk);
+    if (ext === "canvas") boardChanged(path, disk);
   });
   const ws = {
     onMove: () => () => {},
@@ -543,10 +546,38 @@ test.each(["Old", "New"])("a rename preserves an external canvas edit with [[%s]
     owned.setText(source.replace("[[New]]", "typed [[New]]"));
     owned.touch();
     expect(await owned.flush()).toBe(true);
+    expect(vi.mocked(api.writeNote).mock.calls.at(-1)?.[5]).toBe(renamed);
     expect(disk).toBe(renamed.replace("[[New]]", "typed [[New]]"));
   } finally {
     untrack();
     owned.detach();
+  }
+});
+
+test("a drawing save keeps an edit made on an older version as a copy and reconciles both splits", async () => {
+  const path = "Both.excalidraw";
+  const initial = '{"elements":[]}', disk = '{"elements":[{"id":"outside"}]}';
+  const local = '{"elements":[{"id":"local"}]}';
+  const copies = vi.fn(() => true as const);
+  useDrawingCopies(copies);
+  const first = attachDrawing(path), second = attachDrawing(path);
+  const views = [vi.fn(), vi.fn()];
+  const untrack = views.map(replace => trackDrawing({ path, save: async () => {}, move() {}, replace }));
+  try {
+    first.setBase(initial);
+    second.setBase(initial);
+    first.setText(local);
+    first.touch();
+    vi.mocked(api.writeNote).mockRejectedValueOnce(new Error("note-changed-since-read\n" + disk));
+    await first.flush();
+    expect(vi.mocked(api.writeNote).mock.calls[0][5]).toBe(initial);
+    expect(copies).toHaveBeenCalledWith(path, local);
+    expect(first.dirty).toBe(false);
+    for (const replace of views) expect(replace).toHaveBeenCalledWith(disk, initial);
+  } finally {
+    for (const stop of untrack) stop();
+    first.detach();
+    second.detach();
   }
 });
 

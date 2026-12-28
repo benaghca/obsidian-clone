@@ -678,7 +678,7 @@ async function retargetBoards(ws: Workspace, from: string, to: string, vault: st
 }
 
 type BoardUpdate = "done" | "too large" | "failed";
-type StageBoard = (disk: string, next: string | null) => void | (() => void);
+type StageBoard = (disk: string, next: string | null) => void | ((landed: boolean) => void);
 
 /**
  * One board on disk follows a move (S1208 SK review r3). It is written only over the disk version
@@ -705,15 +705,20 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
     const next = change(disk.text);
     if (staleRoot(vault)) return "done";
     // Before the write, so the echo meets the text this page already expects.
-    const rollback = stage?.(disk.text, next);
+    let finish;
+    try { finish = stage?.(disk.text, next); }
+    catch (err) { console.warn(err); return "failed"; }
     if (next === null) return "done";
+    let status;
     try {
-      await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
-      return "done";
+      status = await writeVaultNote(path, next, () => ws.vault.written(path), undefined, vault, disk.version);
     } catch (err) {
-      rollback?.();
+      finish?.(false);
       if (!isDiskConflict(err)) return "failed";
+      continue;
     }
+    finish?.(status === "sent");
+    return "done";
   }
   return "failed";
 }
@@ -721,7 +726,7 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
 /**
  * Write one canvas or drawing after a link update, over the disk version just read.
  * `stage` sees the versioned source and proposed bytes before each attempt, so a view can
- * recognize the echo. Its optional rollback runs on failure, including before a retry.
+ * recognize the echo. Its completion runs after each attempt, including before a retry.
  */
 export function writeRetargeted(ws: Workspace, path: string, change: (text: string) => string | null, stage?: StageBoard): Promise<BoardUpdate> {
   return retargetBoard(ws, path, change, sourceVault(), stage);

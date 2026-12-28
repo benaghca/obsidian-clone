@@ -41,7 +41,7 @@ import { canvasBodies } from "./bodies";
 import { linkFrameBody } from "./linkFrame";
 import { mediaBody } from "./mediaCard";
 import { canvasEdges } from "./edges";
-import { attachCanvas, checkBoard, holdCanvasWrite, readBoard, trackCanvas, useCanvasCopies } from "./pending";
+import { attachCanvas, checkBoard, holdCanvasWrite, loadCanvas, trackCanvas, useCanvasCopies } from "./pending";
 
 const NS = "http://www.w3.org/2000/svg";
 function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...children: SVGElement[]) {
@@ -74,7 +74,7 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   const host = ws.editors.viewOf(group).state.facet(editorHost)!;
   const world = h("div", { class: "canvas-world" });
   const el = h("div", { class: "view-content canvas-view", "aria-label": "Canvas", tabindex: "0" }, world);
-  let gone = false, generation = 0, loading = 0, source = "";
+  let gone = false, generation = 0, source = "";
   // Files moved while this view was open. Each undo or redo step records how many it has already
   // seen, and takes only the later ones when it is used (S1208 SK review r2, r3).
   const moves: ((text: string) => string | null)[] = [];
@@ -227,24 +227,6 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
   }, () => draw());
   const openCreateMenu = (box: { x: number; y: number; width: number; height: number }, at: { x: number; y: number }) =>
     cardActions.createMenu({ ...box, atStart: true }, at);
-  async function load() {
-    if (owned.dirty) {
-      source = owned.text(); undo = []; redo = [];
-      draw();
-      return;
-    }
-    const mine = ++loading;
-    // The page's guarded read (S1208 SK review r6, r7): it answers with the latest read of the
-    // board, read again if a save of this page landed while it was out.
-    const text = await new Promise<string>((resolve) => readBoard(owned.path(), resolve, () => resolve("")));
-    if (gone || mine !== loading) return;
-    if (owned.dirty) return;
-    owned.setBase(text);
-    if (text === source && world.childElementCount) return;
-    owned.drop();
-    source = text; undo = []; redo = [];
-    draw();
-  }
   async function draw() {
     clear();
     const mine = ++generation; building = true;
@@ -878,6 +860,10 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
     if (changedPath !== owned.path() || owned.echoing || !pageOwnsDisk()) return;
     checkBoard(changedPath);
   });
-  void load();
+  loadCanvas(owned, (text) => {
+    if (gone || (text === source && world.childElementCount)) return;
+    source = text;
+    void draw();
+  }, () => { if (!gone && !world.childElementCount) void draw(); });
   return { el, dispose() { gone = true; untrack(); idle.abort(); presentation.dispose(); unregisterPresentation(); flush(); owned.detach(); window.removeEventListener("beforeunload", flush); navigation.dispose(); cardActions.dispose(); unwatch(); stopEmbeds(); clear(); el.remove(); } };
 }

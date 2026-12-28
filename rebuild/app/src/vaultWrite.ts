@@ -1288,8 +1288,8 @@ function persistOwn(): boolean {
  * Which of two records of one file follows the other (S1208 SK review r5, r6). A generation is
  * one page's count, so between two pages only a base says it: the record written over the
  * other's text follows it ("a" or "b"). Two pages' records with bases, neither written over the
- * other, are independent edits ("both"), and so are two pages' records of a board where either
- * has no base (one from before S1208 SK), or of a drawing (review r9: its saves carry no base):
+ * other, are independent edits ("both"), and so are two pages' records of a board or drawing
+ * where either has no base (including records from before checked saves):
  * neither may go unseen. Null: one page's records, or two
  * notes with no base to tell by; the generation decides, as before.
  */
@@ -1469,7 +1469,7 @@ function keepAside(loser: NoteHandoff, raw?: string): void {
 
 /**
  * A board handed off with no base (S1208 SK review r6): one from before S1208 SK, or one whose
- * page never read it, and any drawing (review r8: its saves carry no base). Nothing says whether the board on disk is older or newer, so a board on
+ * page never read it, or an older drawing record. Nothing says which is newer, so a board on
  * disk with other text stays, and this one is kept as a conflicted copy beside it. A board that
  * can't be read is created only if it is still missing (a create refuses an existing file).
  */
@@ -1774,8 +1774,8 @@ async function replayOverBase(flight: Flight, text: string, base: string): Promi
  * copy beside it ("kept"). Null until that copy is kept: the record replays again.
  */
 async function mergeOnto(path: string, text: string, base: string, found: string): Promise<{ text: string; base: string } | "kept" | null> {
-  if (/\.canvas$/i.test(path)) {
-    const moved = filePathMoves(editorForm(base), found);
+  if (UNMERGED.test(path)) {
+    const moved = /\.canvas$/i.test(path) && filePathMoves(editorForm(base), found);
     if (moved) return { text: applyFileMoves(text, moved) ?? text, base: found };
     return boardCopier && await boardCopier(path, text) === true ? "kept" : null;
   }

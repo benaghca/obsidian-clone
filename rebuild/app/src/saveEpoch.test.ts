@@ -504,7 +504,7 @@ test("a late vault callback does not replace a page that still belongs to the ol
   const reads = vi.mocked(api.readNote).mock.calls.length;
   vi.mocked(api.readNote).mockResolvedValue("from-b");
   let dropped = false;
-  deliverForeignChange(true, owned.echoing, () => { dropped = true; owned.drop(); }, () => { throw new Error("loaded the new vault"); });
+  deliverForeignChange(true, owned.echoing, () => { dropped = true; owned.drop(); throw new Error("loaded the new vault"); });
   await notes.reload("Same.md");
   expect(dropped).toBe(false);
   expect(owned.dirty).toBe(true);

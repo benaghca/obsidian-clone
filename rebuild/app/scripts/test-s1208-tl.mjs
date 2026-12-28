@@ -58,7 +58,7 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
       { id: 'r', type: 'rectangle', x: 10, y: 60, width: 40, height: 40, text: '[[Old]]' },
     ],
     appState: { viewBackgroundColor: '#ffffff' }, files: {},
-  });
+  }, null, 2).replaceAll('\n', '\r\n');
   const other = JSON.stringify({
     nodes: [
       { id: 't', type: 'text', text: '[[Keep]]', x: 20, y: 20, width: 200, height: 80 },
@@ -71,6 +71,15 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     const { api } = await import('/src/api.ts');
     await api.createFolder('TL');
     for (const [path, text] of Object.entries(files)) await api.createNote(path, text);
+    // Tauri returns LF from note_version, restores the file's CRLF on write and reads it back raw.
+    const version = api.noteVersion, write = api.writeNote;
+    window.restoreDrawingIO = () => { api.noteVersion = version; api.writeNote = write; };
+    api.noteVersion = async (vault, path) => {
+      const disk = await version(vault, path);
+      return path === 'TL/Sketch.excalidraw' && disk?.text ? { ...disk, text: disk.text.replaceAll('\r\n', '\n') } : disk;
+    };
+    api.writeNote = (path, text, ...args) => write(path,
+      path === 'TL/Sketch.excalidraw' ? text.replace(/\r?\n/g, '\r\n') : text, ...args);
     await ws.vault.refreshFiles();
     await ws.vault.refreshLinks();
     settings.set('app.json', 'alwaysUpdateLinks', false);
@@ -235,7 +244,73 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
   await press('Escape');
   await focusDrawing();
   await chord('z');
-  const restored = drawing.replace('"text":"[[Old]]","originalText":"see [[Old]]"', '"text":"[[Later]]","originalText":"see [[Later]]"');
+  const restored = drawing.replace('[[Old]]', '[[Later]]').replace('see [[Old]]', 'see [[Later]]');
   check(await until(async () => (await read('TL/Sketch.excalidraw')) === restored),
-    'undo to drawing depth zero restores the original bytes with both links renamed');
+    'undo to drawing depth zero restores the original CRLF bytes with both links renamed');
+
+  // The scene has history and a saved edit. A watcher has not delivered the outside edit yet.
+  await run(() => window.restoreDrawingIO());
+  await chord('a');
+  await press('ArrowRight');
+  check(await until(async () => (await board('TL/Sketch.excalidraw')).elements[0].x === 11), 'another drawing step is saved');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const { renameFile } = await import('/src/fileOps.ts');
+    const path = 'TL/Sketch.excalidraw';
+    const data = JSON.parse(await api.readNote(path));
+    Object.assign(data.elements[0], { x: 80, text: 'outside [[Later]]' });
+    await api.writeNote(path, JSON.stringify(data, null, 2));
+    await renameFile(ws, 'TL/Later.md', 'Final');
+  });
+  check(await until(async () => (await drawingText()).includes('outside [[Final]]')), `the open scene takes the external text and the rename (${await drawingText()} / ${JSON.stringify((await board('TL/Sketch.excalidraw')).elements[0])})`);
+  await sleep(450);
+  check((await board('TL/Sketch.excalidraw')).elements[0].x === 80, 'the previous drawing step does not re-arm a stale save');
+  await focusDrawing();
+  await chord('a');
+  await press('ArrowRight');
+  check(await until(async () => {
+    const t = (await board('TL/Sketch.excalidraw')).elements[0];
+    return t.x === 81 && t.text === 'outside [[Final]]';
+  }), 'a new local drawing save keeps the external edit');
+
+  // Only the second split reads the outside edit before the rename. Edit in the first split.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('TL/Splits.canvas', JSON.stringify({
+      nodes: [{ id: 'split', type: 'text', text: 'first [[Final]]', x: 0, y: 0, width: 180, height: 100 }], edges: [],
+    }));
+    await ws.vault.refreshFiles();
+    await ws.open('TL/Splits.canvas');
+  });
+  const splits = () => run(() => [...document.querySelectorAll('[data-node-id="split"]')].map(el => el.textContent));
+  check(await until(async () => (await splits())[0]?.includes('first')), 'the first split has the original card');
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    const path = 'TL/Splits.canvas';
+    await api.writeNote(path, (await api.readNote(path)).replace('first', 'outside'));
+    ws.split();
+  });
+  check(await until(async () => (await splits())[1]?.includes('outside')), 'the second split reads the newer disk content');
+  await run(async () => {
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, 'TL/Final.md', 'Both');
+  });
+  check(await until(async () => {
+    const texts = await splits();
+    return texts.length === 2 && texts.every(t => t.includes('outside') && t.includes('Both'));
+  }), `both splits show the outside edit and renamed link (${await splits()})`);
+  const start = await run(() => {
+    const r = document.querySelector('[data-node-id="split"]').getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', buttons: 1, clickCount: 1 });
+  for (let dx = 10; dx <= 50; dx += 10) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...start, x: start.x + dx, button: 'left', buttons: 1 });
+    await sleep(16);
+  }
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...start, x: start.x + 50, button: 'left', buttons: 0, clickCount: 1 });
+  check(await until(async () => {
+    const card = (await board('TL/Splits.canvas')).nodes[0];
+    return card.x !== 0 && card.text === 'outside [[Both]]';
+  }), `dragging in the first split saves over the reconciled board (${await read('TL/Splits.canvas')})`);
 });

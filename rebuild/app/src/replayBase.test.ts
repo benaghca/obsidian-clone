@@ -388,10 +388,27 @@ test("a board's record is retired by a later save of the page that holds its edi
   expect(kept).toEqual([board("A.md", "first", "mine")]);
 });
 
+test("a checked drawing handed off before a rename keeps both JSON documents intact on conflict", async () => {
+  const path = "Sketch.excalidraw", base = '{"elements":[]}';
+  const mine = '{"elements":[{"text":"[[Old]]"}]}', outside = '{"elements":[{"text":"outside [[New]]"}]}';
+  disk.set(path, base);
+  sealWrites();
+  setDirtyCapture(() => [{ path, text: mine, gen: 1, base }]);
+  expect(preserveAccepted("/vault-a")).toBe(true);
+  setDirtyCapture(() => []);
+  disk.set(path, outside);
+  unsealWrites();
+  const kept: string[] = [];
+  setBoardCopier((_path, text) => { kept.push(text); return true; });
+  expect(await flushHandoff()).toBe(true);
+  expect(disk.get(path)).toBe(outside);
+  expect(kept).toEqual([mine]);
+});
+
 test("a drawing handed off with no base is kept as a copy beside a drawing changed elsewhere, not written over it (S1208 SK review r8)", async () => {
   disk.set("D.excalidraw", "drawing first");
   sealWrites();
-  // A drawing's saves carry no base, now as before S1208 SK.
+  // A drawing record from before checked saves.
   setDirtyCapture(() => [{ path: "D.excalidraw", text: "drawing mine", gen: 1 }]);
   expect(preserveAccepted("/vault-a")).toBe(true);
   setDirtyCapture(() => []);
