@@ -602,7 +602,14 @@ export function createCanvasView(ws: Workspace, path: string, group: Group, tab:
             node.text = text;
             // A rename wrote the new link into the open card. The board's own undo already
             // replays that, so this keystroke must not add a step or write the card again.
-            if (external || session.detached) return;
+            if (external) {
+              // The next paste can restore exactly the pre-rename text.
+              // Advance only this field, preserving any gesture in progress.
+              const drawn = drawnNodes.get(node.id);
+              if (drawn) drawn.text = text;
+              return;
+            }
+            if (session.detached) return;
             if (!checkpoint) { undo.push(step()); redo = []; checkpoint = true; }
             changed(editCanvas(source, [nodePatch(node)]));
           }, repaint => { stopText = undefined; if (endInput(session)) return; title.textContent = canvasTitle(node); if (repaint) paint(node.text ?? ""); });

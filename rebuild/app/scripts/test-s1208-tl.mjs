@@ -241,7 +241,23 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
     return text.startsWith('Hello') && text.includes('see Later') && body.startsWith('Hello\n')
       && body.includes('see [[Later]]') && body.endsWith('out [[Later]]') && body.includes('    [[Old]]');
   }), 'Ctrl+Z inside the card removes ZZ and keeps both renamed targets in the editor and on disk');
+  // A single replacement back to the last drawn text is a real edit.
+  const paste = async () => {
+    await chord('a');
+    await send('Input.insertText', { text: 'Paste [[Kept]]' });
+  };
+  const pasted = async () => (await board('TL/Board.canvas')).nodes.find(n => n.id === 't').text;
+  await paste();
+  check(await until(async () => await pasted() === 'Paste [[Kept]]'), 'the pre-rename text is saved');
+  await run(async () => {
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, 'TL/Kept.md', 'Again');
+  });
+  check(await until(async () => await pasted() === 'Paste [[Again]]' && (await shown()).includes('Again')),
+    'the open card takes the second rename');
+  await paste();
   await press('Escape');
+  check(await until(async () => await pasted() === 'Paste [[Kept]]'), 'one paste restoring the pre-rename text survives redraw');
   await focusDrawing();
   await chord('z');
   const restored = drawing.replace('[[Old]]', '[[Later]]').replace('see [[Old]]', 'see [[Later]]');
@@ -387,4 +403,25 @@ await withBrowser(async ({ send, run, press, chord, click, double, check }) => {
   })), 'both the unsaved nudge and live typing survive in separate drawings');
   await run(() => window.releaseBranches());
   check((await board('TL/Branches.excalidraw')).elements[0].x === 90, 'the outside drawing survives');
+
+  // The only link is in a live textarea. It has no shared snapshot yet.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('TL/Typing.md', '# Typing');
+    await ws.vault.refreshFiles();
+    [...document.querySelectorAll('.drawing-view')].at(-1).focus();
+  });
+  await chord('a');
+  await press('Enter');
+  check(await until(() => run(() => document.activeElement?.classList.contains('drawing-text-editor'))), 'a fresh drawing textbox is active');
+  await send('Input.insertText', { text: ' [[Typing]]' });
+  await run(async () => {
+    const { renameFile } = await import('/src/fileOps.ts');
+    await renameFile(ws, 'TL/Typing.md', 'Typed');
+  });
+  check(await until(() => run(() => document.activeElement?.value?.includes('[[Typed]]'))),
+    'the only link follows the rename without closing the drawing textbox');
+  await press('Escape');
+  check(await until(async () => (await board('TL/Branches.excalidraw')).elements[0].originalText.includes('[[Typed]]')),
+    'the live link saves under the new name');
 });

@@ -145,7 +145,7 @@ test("a move uses the existing editor, tab and link-following path", async () =>
   expect(api.renamePath).toHaveBeenCalledWith("A/Unique.md", "B/Unique.md");
   expect(moved).toHaveBeenCalledOnce();
   expect(moving.followMove).toHaveBeenCalledOnce();
-  expect(renamed).toHaveBeenCalledWith("A/Unique.md", "B/Unique.md", moving.vault.notes, []);
+  expect(renamed).toHaveBeenCalledWith("A/Unique.md", "B/Unique.md", moving.vault.notes, [], []);
   renamed.mockRestore();
 });
 
@@ -174,7 +174,7 @@ test("asks for every moved note's link sources before rename and passes that lis
   expect(api.renamePath).not.toHaveBeenCalled();
   release(sources);
   await movingNote;
-  expect(renamed).toHaveBeenCalledWith("A", "B/A 2", before, sources);
+  expect(renamed).toHaveBeenCalledWith("A", "B/A 2", before, sources, []);
   expect(vi.mocked(api.linkSources).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.renamePath).mock.invocationCallOrder[0]);
   expect(vi.mocked(moving.followMove).mock.invocationCallOrder[0]).toBeLessThan(renamed.mock.invocationCallOrder[0]);
   renamed.mockRestore();
@@ -201,7 +201,7 @@ test("a drawing keeps its extension on rename, and its embeds are looked up befo
   await renameFile(drawing, "B/Sketch.excalidraw", "Plan");
   expect(api.linkSources).toHaveBeenCalledWith(["B/Sketch.excalidraw"]);
   expect(api.renamePath).toHaveBeenCalledWith("B/Sketch.excalidraw", "B/Plan.excalidraw");
-  expect(renamed).toHaveBeenCalledWith("B/Sketch.excalidraw", "B/Plan.excalidraw", refs, ["B/Note.md"]);
+  expect(renamed).toHaveBeenCalledWith("B/Sketch.excalidraw", "B/Plan.excalidraw", refs, ["B/Note.md"], []);
   renamed.mockRestore();
 });
 

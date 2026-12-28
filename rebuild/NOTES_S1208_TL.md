@@ -57,7 +57,7 @@ The open-editor rename is the browser script. A right-click in the tree closes t
 
 ## Size
 
-The final source and test totals appear under Fix r5.
+The final source and test totals appear under Fix r6.
 
 A folder move that contains a canvas reads `linkStyle` before the rename. `saveBoundary.test.ts` gives its workspace the same default Workspace already has, so that read does not throw.
 
@@ -142,3 +142,26 @@ The first focused run passed both reproductions in both formats. Canvas seed 88 
 `git diff --check fe275965`, `tsc --noEmit`, the full Vitest suite (177 files) and all nine headless scripts passed. The scripts were S1208 TL, TK, SK, canvas-notes, reading, r27a, r27g, drawing and math. The oracle file took 1.28 seconds in the full run, including 640 seeded runs and four focused cases. The additional cases cover a copy already in flight before discovery and a disk rewrite that updates one link while two remain in the copy. Builds and tests ran offline through `~/.local/bin/heavy`, one at a time. Both generated round28 screenshots were restored. The mixed-ending limitation from r3 remains.
 
 Against `15cad080`, source and tests changed in 11 files with 400 lines added and 87 removed. Against `fe275965` the app changes span 41 files with 2,514 lines added and 507 removed. Both totals exclude the notes, findings and task brief.
+
+## Fix r6
+
+### Reproductions on cd538420
+
+Ran the strengthened `surfaceSaves.test.ts` before editing production code. Eleven tests failed and five passed. The oracle now decides whether a question is required from the fixture, edits, live typing and surviving versions, including copies from the start of the move. An accepted update without a failure must leave no eligible old target, regardless of whether the updater asked. The checks on edits, bytes, split distribution, writer overlap, bases and applied counts remain.
+
+- **Save during discovery.** Seed 17 failed on canvas and drawing. The first read captured plain text, the local save finished during the second read, and the update counted only the second file. With no second match, canvas seed 25 never got a question.
+- **Copy before the updater.** Seed 36 failed on both formats. During the real rename's `linkSources` call, the watcher preserved the local link and cleared the dirty snapshot. Only the second file updated and the copy went unreported. With no second match, drawing seed 44 never got a question. The wider canvas run also caught seeds 13, 27 and 65 when the file-card writer ran first.
+- Seed 55 added the first link during the question on both formats. Canvas seed 33 added it during another board's write. Drawing seed 63 held it only in a live text box. All were missed. The separate save-barrier test saw no question for a journaled copy awaiting publication. The headless TL script lost a single paste restoring a card's exact pre-rename text.
+
+### Changes
+
+- Checked surface saves tell the updater which bytes landed even if the owner detached. Discovery considers saved, sending and pending text and active drawing input. It checks local candidates again after the question and each group of writes, without rereading the whole vault or closing an editor.
+- The move starts observing copies with the pre-move file list and passes them to the updater. The updater listens through its final check. A journaled copy stays visible to discovery until publication. An affected copy triggers the existing failure notice and stays byte-identical.
+- Two further tests failed during development. Seed 14 on both formats let a pending save overtake the versioned read. A stale no-op could otherwise bypass the checked write entirely. The writer now retries that read. A second seed 33 case restored a link after the first board's write. Grove reports that path and preserves the new edit.
+- An external card rewrite advances the drawn text baseline only. The headless TL script checks the paste after redraw and a link typed only into a live drawing text box through Escape and save.
+
+### Verification
+
+Passed `tsc --noEmit`, all 3,339 Vitest tests in 177 files with four workers, and all nine headless scripts (S1208 TL, TK, SK, canvas-notes, reading, r27a, r27g, drawing and math). The first full run caught three call assertions that needed the new copies argument. They now check for an empty list on ordinary moves. A multi-caret editor test also failed on the first run and passed unchanged with four workers. The focused oracle passed all 19 tests in 988 ms including startup, with 640 randomized runs and 17 focused cases. Checks ran offline, one at a time through `~/.local/bin/heavy`. The generated round28 screenshots were restored. `git diff --check fe275965` passed.
+
+Against `cd538420`, app source and tests changed in 15 files with 356 lines added and 76 removed (net +280). Against `fe275965` the app changes span 43 files with 2,807 lines added and 520 removed (net +2,287). The mixed-line-ending limitation from r3 remains.

@@ -429,7 +429,7 @@ fileSettings.confirmMerge = async (from, into) => {
 };
 ws.vault.onDiskChange((kind, paths) => holdOutside(ws, kind, paths));
 ws.vault.onOutside((batch, coming) => followOutside(ws, batch, coming));
-fileSettings.renamed = (from, to, before, sources) => {
+fileSettings.renamed = (from, to, before, sources, copies) => {
   const ask = appSettings().alwaysUpdateLinks
     ? null
     : async (links: number, notes: number) => {
@@ -453,7 +453,7 @@ fileSettings.renamed = (from, to, before, sources) => {
   // A note the accepted update could not change is named in a notice, not only in the console.
   const failed = (paths: string[]) => notice(linkFailureLines(from, to, paths), 12000);
   const cancelled = () => notice(linkCancelLines(from, to), 12000);
-  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled).catch((err) => {
+  void updateLinks(ws, from, to, before, sources, ws.linkStyle(), ask, failed, cancelled, copies).catch((err) => {
     console.warn("Could not update links", err);
     notice([`Grove could not update the links to “${noteName(to)}”.`, "Some links may still use the old name."], 12000);
   });

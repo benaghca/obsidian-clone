@@ -667,6 +667,33 @@ test.each(["watcher", "copy in flight", "removed", "already changed", "pending"]
   } else expect(failed).not.toHaveBeenCalled();
 });
 
+test("a journaled copy awaiting publication when discovery starts is reported", async () => {
+  const path = "Waiting.canvas";
+  const initial = '{"nodes":[{"id":"a","type":"text","text":"plain"}]}';
+  const ws = {
+    onMove: () => () => {}, editors: editors(),
+    vault: {
+      files: [{ path }], notes: [{ path: "New.md", name: "New" }], onModified: () => () => {},
+      written() {}, refreshFiles: async () => {},
+    },
+  } as unknown as Workspace;
+  let land!: () => void;
+  vi.mocked(api.createNote).mockImplementation(name => new Promise(resolve => {
+    land = () => resolve({ path: name, name, is_dir: false, mtime_ms: 0, ctime_ms: 0, size: 1 });
+  }));
+  expect(keepCanvasCopy(ws, path, initial.replace("plain", "[[Old]]"))).toBe(true);
+  await vi.waitFor(() => expect(land).toBeDefined());
+  const ask = vi.fn(async () => true), failed = vi.fn();
+  vi.mocked(api.readNote).mockResolvedValue(initial);
+  vi.mocked(api.noteVersion).mockResolvedValue({ text: initial, version: { mtime_ms: 1, dev: 1, ino: 1, size: initial.length } });
+  const before = [{ path: "Old.md", name: "Old" }, { path, name: "Waiting" }];
+  try {
+    expect(await updateLinks(ws, "Old.md", "New.md", before, [], { format: "shortest", wikilinks: true }, ask, failed)).toBe(0);
+    expect(ask).toHaveBeenCalledWith(1, 1);
+    expect(failed).toHaveBeenCalledWith([path]);
+  } finally { land(); }
+});
+
 test("a refused drawing branch stays pending until a flush can keep it", async () => {
   const path = "Deferred.excalidraw", original = '{"elements":[]}';
   const a = attachDrawing(path), b = attachDrawing(path);
@@ -1011,7 +1038,7 @@ test("the link question refuses Update while a vault switch has the window seale
   ]);
   const { default: main } = await import("./main.ts?raw");
   expect(main).toMatch(/accept: \(\) => \{\s*const blocked = linkUpdateBlocked\(\);\s*if \(blocked\) notice\(\[blocked\], \d+\);\s*return !blocked;/);
-  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled\)/);
+  expect(main).toMatch(/updateLinks\(ws, from, to, before, sources, ws\.linkStyle\(\), ask, failed, cancelled, copies\)/);
   expect(main).toMatch(/const cancelled = \(\) => notice\(linkCancelLines\(from, to\)/);
 });
 

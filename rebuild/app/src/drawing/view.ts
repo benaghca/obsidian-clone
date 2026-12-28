@@ -416,6 +416,7 @@ export function createDrawingView(ws: Workspace, path: string, tab: Tab) {
     save: async () => { await persist(); },
     replace,
     finishInput: editor.endLive,
+    liveText: editor.liveText,
     move(change: SurfaceChange) {
       textSeen = change(textSeen) ?? textSeen;
       if (!scene) return;

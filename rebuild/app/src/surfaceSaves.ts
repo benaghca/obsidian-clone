@@ -10,6 +10,7 @@ type SurfaceView = {
   readonly path: string;
   save(): Promise<void>;
   finishInput?(): void;
+  liveText?(): string | undefined;
 } & ({ move?: never; replace?: never } | {
   move(change: Change): void;
   replace(text: string, before: string | null): void;
@@ -20,6 +21,14 @@ interface BoardRead { waiting: { take: (text: string) => void; failed: () => voi
 const plain = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 const matches = (base: string | null, disk: string) => base !== null && (base === disk || plain(base) === plain(disk));
 
+// A checked save can finish while rename discovery awaits another file.
+// The owner can detach before anyone receives a vault notification.
+const saves = new Set<(path: string, text: string) => void>();
+export function onSurfaceSave(listen: (path: string, text: string) => void) {
+  saves.add(listen);
+  return () => saves.delete(listen);
+}
+
 export function createSurfaceSaves(fileMoves?: (before: string, after: string, models: string[]) => Change | null) {
   const open = new Set<SurfaceView>();
   const inflight = new Set<{ path: string; work: Promise<void> }>();
@@ -29,6 +38,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     loaded: reconcile,
     postpone: path => staged.has(path),
     settled: resumeReads,
+    written(path, text) { for (const listen of saves) listen(path, text); },
     conflict: (path, disk) => reconcile(path, disk) ? owned.held(path) : null,
   });
   let copier: KeepCopy | null = null;
@@ -177,7 +187,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
 
   // Keep a proposed echo separate from the actual save base. Delay new saves
   // and re-read any outstanding watcher/first reads after the attempt settles.
-  function stageLinks(path: string, disk: string, next: string | null, change: Change, acceptPending?: (text: string) => boolean) {
+  function stageLinks(path: string, disk: string, next: string | null, change: Change, acceptPending?: (text: string | null) => boolean) {
     if (staged.has(path) || owned.sending(path) !== null) throw new Error(`Already updating links in ${path}`);
     if (owned.base(path) !== null) reconcile(path, disk.replace(/^\uFEFF/, ""));
     // Even when another writer already fixed the link, a first read in
@@ -190,7 +200,7 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
       try {
         if (!landed) return;
         const held = owned.held(path);
-        if (held !== null && acceptPending && !acceptPending(held)) {
+        if (acceptPending && !acceptPending(held)) {
           // The edit acquired an unsafe link during the write. Keep it
           // intact and reconcile any disk change as an outside edit.
           if (next !== null) reconcile(path, next);
@@ -241,6 +251,15 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
     return next;
   }
 
+  // The active drawing textarea is still a preview. Reading it must
+  // neither close the editor nor commit an unfinished gesture.
+  function liveTexts() {
+    return [...open].flatMap(view => {
+      const text = view.liveText?.();
+      return text ? [{ path: view.path, text }] : [];
+    });
+  }
+
   function track(view: SurfaceView) {
     open.add(view);
     return () => { open.delete(view); };
@@ -275,6 +294,6 @@ export function createSurfaceSaves(fileMoves?: (before: string, after: string, m
   }
   return {
     attach, track, holdWrite, save, commitScene, cardsUnchanged, cardsWritten, move, moveAll, useCopies, reconcile, read, check, load, stageLinks,
-    hold, release, retarget, discard, pending, snapshot, onCopy, keepCopy,
+    hold, release, retarget, discard, pending, snapshot, onCopy, keepCopy, liveTexts, sending: owned.sending,
   };
 }

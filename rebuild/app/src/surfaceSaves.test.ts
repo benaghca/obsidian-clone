@@ -6,17 +6,18 @@ import { editCanvas, rebaseCanvas, retargetFileCards } from "./canvas/document";
 import type { CanvasNode } from "./canvas/model";
 import { attachCanvas, checkBoard, discardCanvases, loadCanvas, trackCanvas, useCanvasCopies } from "./canvas/pending";
 import { attachDrawing, checkDrawing, commitDrawing, discardDrawings, loadDrawing, trackDrawing, useDrawingCopies } from "./drawing/pending";
-import { followBoardMove, writeRetargeted } from "./fileOps";
-import { updateLinks } from "./links/update";
+import { fileSettings, followBoardMove, renameFile, writeRetargeted } from "./fileOps";
+import type { SurfaceChange } from "./links/surface";
+import { type BoardCopy, updateLinks, watchBoardCopies } from "./links/update";
 import type { Workspace } from "./workspace";
 
-vi.mock("./api", () => ({ isTauri: false, api: { readNote: vi.fn(), noteVersion: vi.fn(), writeNote: vi.fn() } }));
+vi.mock("./api", () => ({ isTauri: false, api: { readNote: vi.fn(), noteVersion: vi.fn(), writeNote: vi.fn(), linkSources: vi.fn(), renamePath: vi.fn() } }));
 
 const plain = (s: string) => s.replaceAll("\r\n", "\n");
 const tick = async () => { await Promise.resolve(); await Promise.resolve(); };
 function check(ok: boolean, why: string) { if (!ok) throw new Error(why); }
 
-async function run(seed: number, canvas: boolean, regression?: "pending" | "close") {
+async function run(seed: number, canvas: boolean, regression?: "pending" | "close" | "save" | "version" | "copy" | "question" | "write" | "restore" | "live") {
   // Spread consecutive seeds across the high bits before the first draw.
   let state = Math.imul(seed, 0x9e3779b9);
   const pick = (n: number) => {
@@ -31,6 +32,11 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
   const [attach, track, load, watch, copies, discard] = canvas
     ? [attachCanvas, trackCanvas, loadCanvas, checkBoard, useCanvasCopies, discardCanvases] as const
     : [attachDrawing, trackDrawing, loadDrawing, checkDrawing, useDrawingCopies, discardDrawings] as const;
+  // A second matching file forces an accepted update even if discovery
+  // skipped the board under test. Also exercise the lone-link case.
+  const other = "Second.canvas";
+  let second = seed === 25 || seed === 44 ? "{}" : '{"nodes":[{"type":"text","text":"[[Start]]"}]}';
+  const timing = regression !== undefined && regression !== "pending" && regression !== "close";
   const added = new Set<string>();
   const removals = new Map<string, string[]>();
   const log: string[] = [], local: string[] = [], kept: string[] = [];
@@ -90,15 +96,24 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
     if (delay) await new Promise<void>(resolve => late.push(resolve));
     return text;
   });
-  vi.mocked(api.noteVersion).mockImplementation(async () => {
+  vi.mocked(api.noteVersion).mockImplementation(async (_, file) => {
+    if (file === other) return { text: second, version: { mtime_ms: 1, dev: 1, ino: 2, size: second.length } };
     if (failVersion) throw new Error("version unavailable");
-    return { text: plain(disk), version: { mtime_ms: version, dev: 1, ino: 1, size: disk.length } };
+    const result = { text: plain(disk), version: { mtime_ms: version, dev: 1, ino: 1, size: disk.length } };
+    if (regression === "version" && views[0].handle.dirty) await views[0].handle.flush();
+    return result;
   });
   let renaming: { from: string; to: string } | undefined;
   let invalidSplice = false;
   let unchecked = false, draining = false, overlap = false;
   let inFlight = 0, racedWriters = false;
   vi.mocked(api.writeNote).mockImplementation(async (_path, text, expected, _vault, _approved, base) => {
+    if (_path === other) {
+      check(!!expected && text === second.replace("[[Start]]", "[[Name1]]"), "bad secondary write");
+      second = text;
+      if (regression === "write" || regression === "restore") views[0].edit(false, "add");
+      return;
+    }
     if (overlap && expected) {
       if (++inFlight > 1) racedWriters = true;
       watch(path);
@@ -147,7 +162,11 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
     }
     const stop = track({
       path, replace, finishInput: finish, save: async () => { finish(); await handle.flush(); },
-      move(change) { if (model !== null) model = change(model) ?? model; },
+      liveText: () => typing,
+      move(change: SurfaceChange) {
+        if (model !== null) model = change(model) ?? model;
+        if (change.markdown) typing = change.markdown(typing);
+      },
     });
     return {
       index, handle, stop, finish, model: () => model, typing: () => typing,
@@ -202,16 +221,33 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
   const deliver = async () => { for (const resolve of late.splice(0).reverse()) resolve(); await tick(); };
   async function rename(accept: boolean) {
     const from = link, to = "Name" + ++renames;
-    const ws = {
-      onMove: () => () => {}, editors: { text: () => api.readNote(path) },
-      vault: { onModified: () => () => {}, written() {}, notes: [{ path: to + ".md", name: to }] },
-    } as unknown as Workspace;
-    const before = [{ path: from + ".md", name: from }, { path, name: path }];
-    renaming = { from, to };
-    followBoardMove(from + ".md", to + ".md");
     const owner = views[0].handle;
-    const at = disk, start = kept.length;
     const old = "[[" + from + "]]", next = "[[" + to + "]]";
+    const before = [{ path: from + ".md", name: from }, { path, name: path }];
+    const after = { path: to + ".md", name: to };
+    if (timing) before.push({ path: other, name: other });
+    let moved = false;
+    const ws = {
+      onMove: () => () => {}, followMove: async () => { moved = true; },
+      editors: {
+        hold() {}, release() {}, move() {}, flush() {}, doc() {},
+        text: async (file: string) => {
+          if (file !== other) return api.readNote(path);
+          // The first read captured the old disk. Hold up its batch until
+          // the pending save lands and the shared snapshot disappears.
+          if (regression === "save") await owner.flush();
+          return second;
+        },
+      },
+      vault: {
+        onModified: () => () => {}, written() {}, notes: [after], files: before, isFolder: () => false,
+        fileRefs: () => moved ? [after, ...before.slice(1)] : before,
+      },
+    } as unknown as Workspace;
+    renaming = { from, to };
+    if (regression !== "copy") { moved = true; followBoardMove(from + ".md", to + ".md"); }
+    const at = regression === "save" || regression === "version" ? owner.text() : disk, start = kept.length;
+    const eligible = !pendingOnly || [disk, ...(owner.dirty ? [owner.text()] : []), ...views.map(v => v.typing())].some(text => text.includes(old));
     const order = draining ? 0 : pick(3);
     let scanned = 0;
     const cards = async () => {
@@ -221,23 +257,51 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
         return retargetFileCards(s, from + ".md", to + ".md");
       });
     };
-    if (order === 1) await cards();
-    const since = kept.length;
+    const early: BoardCopy[] = [];
+    if (order === 1) {
+      const stop = watchBoardCopies(ws, (path, text) => early.push({ path, text }));
+      try { await cards(); } finally { stop(); }
+    }
     let missed = false, asked = false;
     let writing: Promise<void> | undefined;
     failVersion = !draining && order !== 2 && !pick(12);
     race = !draining && !pick(6);
-    const count = await updateLinks(ws, from + ".md", to + ".md", before, [], { format: "shortest", wikilinks: true },
-      async () => {
-        asked = true;
-        if (order === 2) {
-          overlap = true;
-          writing = cards();
-          watch(path);
-          if (pick(2)) await deliver();
-        }
-        return accept;
-      }, paths => { missed = paths.includes(path); });
+    let discovered = 0;
+    const ask = async (_links: number, files: number) => {
+      asked = true;
+      discovered = files;
+      if (regression === "question") views[0].edit(false, "add");
+      if (order === 2) {
+        overlap = true;
+        writing = cards();
+        watch(path);
+        if (pick(2)) await deliver();
+      }
+      return accept;
+    };
+    const failed = (paths: string[]) => { missed = paths.includes(path); };
+    const format = { format: "shortest", wikilinks: true } as const;
+    let count: number;
+    if (regression === "copy") {
+      vi.mocked(api.linkSources).mockImplementationOnce(async () => {
+        watch(path);
+        await tick();
+        return [];
+      });
+      const original = fileSettings.renamed;
+      let job: Promise<number> | undefined;
+      try {
+        fileSettings.renamed = (from, to, list, sources, copies) => {
+          check(kept.length === start + 1 && !owner.dirty, "watcher did not preserve pending link before updater");
+          job = updateLinks(ws, from, to, list, sources, format, ask, failed, undefined, copies);
+        };
+        await renameFile(ws, from + ".md", to);
+        check(!!job, "rename did not start updater");
+        count = await job!;
+      } finally { fileSettings.renamed = original; }
+    } else {
+      count = await updateLinks(ws, from + ".md", to + ".md", before, [], format, ask, failed, undefined, early);
+    }
     await writing;
     failVersion = race = overlap = false;
     if (!writing && order !== 1) await cards();
@@ -247,14 +311,24 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
     // The text write can race a new outside redirect *after* the card
     // writer finished. That redirect is an edit to preserve (seed 88).
     check(!canvas || redirected > scanned || file !== from + ".md", "missed file card");
-    const versions = [disk, ...kept.slice(since), ...(owner.dirty ? [owner.text()] : [])];
-    if (accept && asked && !missed) {
+    const versions = [disk, ...kept.slice(start), ...(owner.dirty ? [owner.text()] : []), ...views.map(v => v.typing())];
+    const expected = eligible || versions.some(text => text.includes(old) || text.includes(next));
+    check(!expected || asked, "eligible link skipped during discovery");
+    if (accept && !missed) {
       check(versions.every(text => !text.includes(old)), "accepted rename missed surviving link, count " + count);
       check(count === 0 || versions.some(text => text.includes(next)), "counted absent link");
-      link = to;
+      if (expected) link = to;
     } else if (missed && versions.some(text => text.includes(next))) link = to; // a copy alone may have failed
     else check(!versions.some(text => text.includes(next)), "declined or failed rename wrote text");
-    if (pendingOnly && draining) {
+    if (timing) {
+      const another = second !== "{}" ? 1 : 0;
+      check(!another || second.includes(next), "second matching board not updated");
+      check(discovered === another + Number(eligible), "missed board in question");
+      if (regression === "copy") check(missed && count === another, "unreported or counted conflict copy");
+      else if (regression === "restore") {
+        check(missed && count === another + 1 && owner.text().includes(old), "late edit silently missed or overwritten");
+      } else check(!missed && count === another + 1, "missed local link");
+    } else if (pendingOnly && draining) {
       check(asked && kept.length > start, "pending-only conflict not exercised");
       check(missed ? count === 0 : count === 1 && kept.at(-1)!.includes(next), "pending link not updated or reported");
     }
@@ -306,9 +380,9 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
     for (const v of views) { v.read(!pendingOnly && !closeWriter && !pick(4)); await tick(); }
     draining = true; // isolate the opening race from extra injected edits
     if (pendingOnly) {
-      log.push("add pending link, outside edit, accept");
-      views[pick(size)].edit(false, "add");
-      external(false);
+      log.push(regression ?? "add pending link, outside edit, accept");
+      if (regression !== "question" && regression !== "write") views[pick(size)].edit(regression === "live", "add");
+      if (!timing || regression === "copy") external(false);
       await rename(true);
     } else if (closeWriter) {
       log.push("save A, edit and close B, rename, drag A");
@@ -365,6 +439,10 @@ async function run(seed: number, canvas: boolean, regression?: "pending" | "clos
 test.each([
   ["close", 11, true], ["close", 11, false],
   ["pending", 6, true], ["pending", 6, false],
+  ["save", 17, true], ["save", 17, false], ["save", 25, true],
+  ["version", 14, true], ["version", 14, false],
+  ["copy", 36, true], ["copy", 36, false], ["copy", 44, false],
+  ["question", 55, true], ["question", 55, false], ["write", 33, true], ["restore", 33, true], ["live", 63, false],
 ] as const)("%s before rename, seed %i (canvas %s)", async (scenario, seed, canvas) => {
   vi.stubGlobal("window", { setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {} });
   try { await run(seed, canvas, scenario); }

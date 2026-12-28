@@ -8,15 +8,39 @@ import type { LinkIndex } from "../api";
 import type { NoteRef } from "../editor/host";
 import { TRACKED_EDIT, trackWork } from "../editGate";
 import { pathHeld } from "../holdDrain";
-import { onCanvasCopy, retargetOpenCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
-import { moveOpenDrawing, onDrawingCopy, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
+import { onCanvasCopy, retargetOpenCanvas, sendingCanvas, snapshotCanvases, stageCanvasLinks } from "../canvas/pending";
+import { liveDrawingTexts, moveOpenDrawing, onDrawingCopy, sendingDrawing, snapshotDrawings, stageDrawingLinks } from "../drawing/pending";
 import { isMoving, movesSettled, updateNoteText, writeRetargeted } from "../fileOps";
+import { onSurfaceSave } from "../surfaceSaves";
 import { writesSealed } from "../saveSeal";
 import { isNoteFile, isUnder, movedPath, noteName, parentDir } from "../paths";
 import type { Workspace } from "../workspace";
 import { pathCmp } from "../listPatch";
-import { type KeptFiles, type LinkMoves, type LinkStyle, type NoteLike, opens, type WrittenLink, rewriteLinks } from "./internal";
+import { type KeptFiles, type LinkMoves, type LinkSpan, type LinkStyle, type NoteLike, opens, type WrittenLink, rewriteLinks } from "./internal";
 import { rewriteCanvasLinks, rewriteDrawingLinks, surfaceChange } from "./surface";
+
+export interface BoardCopy { path: string; text: string }
+type CopyListener = (path: string, text: string) => void;
+// A journaled copy can outlive its pending edit but still be missing
+// from fileRefs until the create reply is published.
+const publishing = new Set<BoardCopy & { ws: Workspace }>();
+const listeners = new Set<(copy: BoardCopy & { ws: Workspace }) => void>();
+export function publishingBoardCopy(ws: Workspace, path: string, text: string) {
+  const copy = { ws, path, text };
+  publishing.add(copy);
+  for (const listen of listeners) listen(copy);
+  return () => { publishing.delete(copy); };
+}
+
+export function watchBoardCopies(ws: Workspace, listen: CopyListener) {
+  const hear = (copy: BoardCopy & { ws: Workspace }) => {
+    if (copy.ws === ws) listen(copy.path, copy.text);
+  };
+  for (const copy of publishing) hear(copy);
+  listeners.add(hear);
+  const canvas = onCanvasCopy(listen), drawing = onDrawingCopy(listen);
+  return () => { listeners.delete(hear); canvas(); drawing(); };
+}
 
 type MovePair = { old: string; now: string; note: boolean; order: number };
 
@@ -143,6 +167,7 @@ export async function updateLinks(
   ask: ((links: number, notes: number) => Promise<boolean>) | null,
   failed?: (paths: string[]) => void,
   cancelled?: () => void,
+  copies: readonly BoardCopy[] = [],
 ): Promise<number> {
   const swap = (p: string) => movedPath(p, from, to);
   const pairs: MovePair[] = before.filter((n) => isUnder(n.path, from)).map((n, order) => ({ old: n.path, now: swap(n.path), note: isNoteFile(n.path), order }));
@@ -170,6 +195,8 @@ export async function updateLinks(
     return kind ? [{ src: n.path, path: swap(n.path), kind }] : [];
   });
 
+  const byPath = new Map(boards.map(n => [n.path, n]));
+
   // Moves after this one, and changes to notes on disk (saves, outside edits).
   let generation = 0;
   let changes = 0;
@@ -182,7 +209,11 @@ export async function updateLinks(
     moves = build();
     keep = { before, after: filesAfter, at: new Map([...keep.at].map(([was, now]) => [was, later(now)])) };
     for (const n of notes) n.path = later(n.path);
-    for (const n of boards) n.path = later(n.path);
+    byPath.clear();
+    for (const n of boards) {
+      n.path = later(n.path);
+      byPath.set(n.path, n);
+    }
     const was = [...changed];
     changed.clear();
     for (const [path, at] of was) changed.set(later(path), at);
@@ -287,19 +318,36 @@ export async function updateLinks(
       }
     }
   };
-  const rewriteBoard = (n: BoardSource, text: string) => {
+  const rewriteBoard = (n: BoardSource, text: string, live = false) => {
     const links: WrittenLink[] = [];
     const apply = n.kind === "canvas" ? rewriteCanvasLinks : rewriteDrawingLinks;
-    const result = apply(text, (markdown, spans) => rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void links.push(link), keep, spans));
+    const rewrite = (markdown: string, spans?: LinkSpan[]) =>
+      rewriteLinks(markdown, n.src, moves, style, n.path, (link) => void links.push(link), keep, spans);
+    const result = live ? rewrite(text) : apply(text, rewrite);
     return result && unsafe({ path: n.path, links }) ? { count: 0, unsafe: true } : result ?? { count: 0 };
   };
   /** Moves and files as they are at the moment of the write, so a later rename is its own step. */
   const changeFor = (n: BoardSource) => surfaceChange(n.kind, n.src, n.path, moves.map((g) => ({ moved: new Map(g.moved), before: g.before, after: g.after })), style, { before: keep.before, after: keep.after, at: new Map(keep.at) });
+  // A save can retire the pending snapshot after the batch read, or
+  // even after this board's turn. Keep the latest bytes for discovery.
+  const saved = new Map<BoardSource, string>();
   const writeBoard = async (n: BoardSource): Promise<number> => {
     while (isMoving()) await movesSettled();
     const path = n.path;
     const pending = heldSurface(n);
-    if (pending !== undefined && "unsafe" in rewriteBoard(n, pending)) { missed.push(path); return 0; }
+    const localCount = (text: string | null) => {
+      const held = text === null ? null : rewriteBoard(n, text);
+      if (held && "unsafe" in held) return null;
+      let typing = 0;
+      if (n.kind === "drawing") for (const input of liveDrawingTexts()) {
+        if (input.path !== path) continue;
+        const live = rewriteBoard(n, input.text, true);
+        if ("unsafe" in live) return null;
+        typing += live.count;
+      }
+      return held?.count || typing;
+    };
+    if (localCount(pending ?? null) === null) { missed.push(path); return 0; }
     // Even if the pending link disappeared while the question was up,
     // the accepted update still applies to the surviving disk version.
     const change = changeFor(n);
@@ -322,9 +370,11 @@ export async function updateLinks(
       // during discovery. Count the pending version only if we change it.
       count = next === null ? 0 : diskResult.count;
       return stage(path, disk, next, change, text => {
-        const live = rewriteBoard(n, text);
-        if ("unsafe" in live) { missed.push(path); return false; }
-        if (live.count) count = live.count;
+        // The checked write supersedes any saves seen before this point.
+        saved.delete(n);
+        const local = localCount(text);
+        if (local === null) { missed.push(path); return false; }
+        if (local) count = local;
         return true;
       });
     });
@@ -340,15 +390,20 @@ export async function updateLinks(
   // pre-move scan. Report any affected copy alongside the original file.
   const copied = new Map<BoardSource, number>();
   const copiedBranch = (path: string, text: string) => {
-    const n = boards.find(board => board.path === path);
+    const n = byPath.get(path);
     if (!n) return;
     const r = rewriteBoard(n, text);
     if (r.count || "unsafe" in r) copied.set(n, r.count);
   };
-  const stopCanvas = onCanvasCopy(copiedBranch), stopDrawing = onDrawingCopy(copiedBranch);
+  const stopSaves = onSurfaceSave((path, text) => {
+    const board = byPath.get(path);
+    if (board) saved.set(board, text);
+  });
+  const stopCopies = watchBoardCopies(ws, copiedBranch);
   try {
+    for (const copy of copies) copiedBranch(swap(copy.path), copy.text);
     const edits: Source[] = [];
-    const boardEdits: BoardSource[] = [];
+    const boardEdits = new Set<BoardSource>();
     const unread: string[] = [];
     let links = 0;
     let slice = performance.now();
@@ -385,19 +440,48 @@ export async function updateLinks(
         if (!r.count && !("unsafe" in r) && live !== undefined) r = rewriteBoard(batch[k], text);
         if ("unsafe" in r && r.unsafe) unread.push(batch[k].path);
         else if (r.count) {
-          boardEdits.push(batch[k]);
+          boardEdits.add(batch[k]);
           links += r.count;
         }
         slice = await breathe(slice);
       }
     }
+    // Recheck only local candidates, without another vault scan. A
+    // previously plain board can acquire its first link during the
+    // question or while another file is being written.
+    const processed = new Set<BoardSource>();
+    const collectLocal = () => {
+      const consider = (n: BoardSource, text: string, live = false) => {
+        if (boardEdits.has(n) || unread.includes(n.path)) return;
+        const r = rewriteBoard(n, text, live);
+        if ("unsafe" in r || (r.count && processed.has(n))) unread.push(n.path);
+        else if (r.count) {
+          boardEdits.add(n);
+          links += r.count;
+        }
+      };
+      for (const { path, text } of [...snapshotCanvases(), ...snapshotDrawings()]) {
+        const n = byPath.get(path);
+        if (!n) continue;
+        consider(n, text);
+        const sending = n.kind === "canvas" ? sendingCanvas(path) : sendingDrawing(path);
+        if (sending !== null && sending !== text) consider(n, sending);
+      }
+      for (const { path, text } of liveDrawingTexts()) {
+        const n = byPath.get(path);
+        if (n) consider(n, text, true);
+      }
+      for (const [n, text] of saved) consider(n, text);
+      saved.clear();
+    };
+    collectLocal();
     for (const [board, count] of copied) {
-      if (!count || boardEdits.includes(board) || unread.includes(board.path)) continue;
-      boardEdits.push(board);
+      if (!count || boardEdits.has(board) || unread.includes(board.path)) continue;
+      boardEdits.add(board);
       links += count;
     }
     if (!links && !unread.length && !copied.size) return 0;
-    if (links && ask && !(await ask(links, edits.length + boardEdits.length))) return 0;
+    if (links && ask && !(await ask(links, edits.length + boardEdits.size))) return 0;
     // A vault switch that has sealed this window (its last check passed, here or in the window
     // that started it) can reload the page at any moment, so the update does not start: it is
     // cancelled, and `cancelled` tells the user (S1208 RA review r11, r12). The app's question
@@ -409,7 +493,7 @@ export async function updateLinks(
       return 0;
     }
     untrack ??= trackWork(label);
-    missed.push(...unread);
+
     // One write at a time: write_note runs on the window's main thread, and the
     // window paints between them.
     let written = 0;
@@ -417,16 +501,25 @@ export async function updateLinks(
       written += await write(n);
       slice = await breathe(slice);
     }
-    for (const n of boardEdits) {
-      written += await writeBoard(n);
-      slice = await breathe(slice);
+    // Check again after each group of writes. If a user puts an old
+    // link back on a board already updated, report it and keep their edit.
+    collectLocal();
+    while (boardEdits.size) {
+      for (const n of boardEdits) {
+        written += await writeBoard(n);
+        processed.add(n);
+        slice = await breathe(slice);
+      }
+      boardEdits.clear();
+      collectLocal();
     }
+    missed.push(...unread);
     for (const board of copied.keys()) missed.push(board.path);
     if (missed.length) failed?.([...new Set(missed)]);
     return written;
   } finally {
-    stopCanvas();
-    stopDrawing();
+    stopCopies();
+    stopSaves();
     untrack?.();
     stopMoves();
     stopChanges();

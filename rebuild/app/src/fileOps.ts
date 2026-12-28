@@ -10,6 +10,7 @@ import { notice } from "./shell/notice";
 import { trackWork } from "./editGate";
 import { beginHoldDrain } from "./holdDrain";
 import { coordinatePaths } from "./pathBarrier";
+import { onSurfaceSave } from "./surfaceSaves";
 import { writesSealed } from "./saveSeal";
 import { backendRoot, sourceVault } from "./vaultRoot";
 import { changedSinceRead, discardHandoff, isDiskConflict, keptOtherVersion, flushHandoff, journalVaultCreate, queueVaultCopy, queueVaultCreate, queuedBytes, reservedPaths, retargetHandoff, submitBytes, writeOverBase, writeVaultNote } from "./vaultWrite";
@@ -18,7 +19,7 @@ import { emptyDrawing } from "./drawing/scene";
 import type { ViewMode } from "./editor/editor";
 import type { NoteRef } from "./editor/host";
 import { fileName, isNoteFile, isUnder, movedPath, noteName, parentDir, viewFileExt } from "./paths";
-import { moveReach, wrongRewrite } from "./links/update";
+import { type BoardCopy, moveReach, publishingBoardCopy, watchBoardCopies, wrongRewrite } from "./links/update";
 import type { OpenWhere } from "./tabs";
 import type { Workspace } from "./workspace";
 import { conflictCopyStem } from "./editor/merge3";
@@ -38,7 +39,7 @@ export const fileSettings = {
   /** Set in a window with no vault: tells the user why nothing was created. */
   noVault: null as (() => void) | null,
   /** Told after a move, with the files (`Vault.fileRefs`) and link-source paths from before it (to update links). */
-  renamed: (_from: string, _to: string, _before: NoteRef[], _sources: readonly string[]) => {},
+  renamed: (_from: string, _to: string, _before: NoteRef[], _sources: readonly string[], _copies: readonly BoardCopy[]) => {},
 };
 
 /** Show `entry` from the create reply. Read the whole list when a parent is missing or a newer disk read already landed. */
@@ -120,11 +121,13 @@ export function keepCanvasCopy(ws: Workspace, path: string, text: string, source
   // under the next free one (S1208 SK review r5). A journaled copy that has not landed yet is
   // named as reserved; its replay creates it.
   const told = (copy: string) => notice([`“${fileName(path)}” changed elsewhere while you were editing it. Your version is kept in “${fileName(copy)}”.`]);
+  const published = publishingBoardCopy(ws, path, text);
   const shown = landed.then((entry) => {
     told(entry.path);
-    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err));
+    void publish(ws, entry, epoch).catch((err) => console.warn(`Could not show the conflicted copy ${name}`, err)).finally(published);
     return true;
   }, (err) => {
+    published();
     console.warn(`Could not keep the conflicted copy ${name}`, err);
     if (journaled) told(name);
     return false;
@@ -365,11 +368,16 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
   // the source once the rename has removed it. Only this drain may write through the hold.
   holdSaves(ws, under);
   let moved = false;
+  let stopCopies: (() => void) | undefined;
   try {
     const endDrain = beginHoldDrain(under);
     try { await flushSaves(ws, under); await flushHandoff(); } finally { endDrain(); }
     // A failed queue stays put and is retargeted with the file. It cannot recreate the source.
     const before = ws.vault.fileRefs();
+    // A watcher can preserve the only link while linkSources, renamePath
+    // or followMove is pending. Bridge the gap to the updater's listeners.
+    const copies: BoardCopy[] = [];
+    stopCopies = watchBoardCopies(ws, (path, text) => copies.push({ path, text }));
     // Old-name links can stop resolving as soon as renamePath returns.
     const targets = before.filter((n) => under(n.path)).map((n) => n.path);
     const { rivals, movers } = moveReach(before, from, to, ws.vault.links, (path) => !!ws.editors.doc(path));
@@ -439,11 +447,13 @@ async function relocateHeld(ws: Workspace, from: string, to: string, vault: stri
     await step(() => ws.followMove(swap, epoch));
     listed?.();
     // Asks first; the link updates the user accepts are tracked on their own (links/update.ts).
-    await step(() => fileSettings.renamed(from, to, before, sources));
+    await step(() => fileSettings.renamed(from, to, before, sources, copies));
     return true;
   } catch (err) {
     if (!moved) releaseSaves(ws, under);
     throw err;
+  } finally {
+    stopCopies?.();
   }
 }
 
@@ -698,8 +708,13 @@ async function retargetBoard(ws: Workspace, path: string, change: (text: string)
       try { text = await api.readNote(path); } catch { return "done"; }
       if (change(text) === null) { fileCardsUnchanged(path, text); return "done"; }
     }
-    let disk;
+    // Even a no-op can adopt the returned text. It gets no checked
+    // write to reject a stale reply if a concurrent local save landed.
+    let disk, stale = false;
+    const stop = onSurfaceSave(saved => { if (saved === path) stale = true; });
     try { disk = await api.noteVersion(vault, path); } catch { return "failed"; }
+    finally { stop(); }
+    if (stale) continue;
     if (!disk) return stage ? "failed" : "done"; // deleted meanwhile
     if (disk.text === null) return "too large";
     const next = change(disk.text);

@@ -5,6 +5,6 @@ export const {
   hold: holdDrawings, release: releaseDrawings, retarget: retargetDrawings, discard: discardDrawings,
   pending: drawingsPending, snapshot: snapshotDrawings, save: saveDrawings,
   useCopies: useDrawingCopies, check: checkDrawing,
-  onCopy: onDrawingCopy,
+  onCopy: onDrawingCopy, liveTexts: liveDrawingTexts, sending: sendingDrawing,
   commitScene: commitDrawing, move: moveOpenDrawing, stageLinks: stageDrawingLinks,
 } = createSurfaceSaves();

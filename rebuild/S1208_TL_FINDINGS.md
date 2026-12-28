@@ -12,6 +12,16 @@ None. The log has Enchant spell-check warnings (aspell, hspell, nuspell and voik
 
 None observed during the original app day. Unsaved typing in a text card survived the rename, and undo of that typing kept the new link. A declined update left the note's wikilink as it was. Quit and start restored the typed line.
 
+### Restoring the old card text with one paste — fixed in r6
+
+Keep the text card editor open while its link changes from Kept to Again. Select all, paste the exact pre-rename text and leave the editor. On `cd538420` the paste disappeared on redraw because the card still compared edits with its old text. The comparison now follows the external rewrite. The paste saves, and the rename still adds no typing history step.
+
+### Links missed between the file list and the last write — fixed in r6
+
+- Put the only board link in an unsaved edit. Let the save finish after Grove reads that board but before another read in the batch returns. Previously, accepting the update for another file left the old link on disk without warning. The board now appears in the question and follows the rename. A save overtaking the later versioned read also forces a retry.
+- Deliver an outside change after the file list is captured but before the rename finishes. The watcher can move the pending link into a new conflict copy. Grove now warns about the copy even if it is still waiting to appear in the file list. Its original bytes remain intact and it adds nothing to the applied count.
+- Type the first link in a live drawing text box, during the question, or while another file is being updated. The accepted rename now reaches that link. If someone puts the old name back after their board has already been updated, Grove keeps that edit and reports the path.
+
 ### Closing a split before its save — fixed in r5
 
 Save an edit in split A. Edit B, switch tabs before the debounce fires, accept a rename and drag in A. On `15cad080` A could miss B's saved edit and write stale canvas content over it. In a drawing this could send the drag to a separate copy. Both now adopt the saved snapshot even after B detaches. The next drag keeps both edits and the renamed link in the original file.

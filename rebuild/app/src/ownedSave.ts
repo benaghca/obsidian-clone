@@ -52,6 +52,7 @@ export interface CheckedSaves {
   /** A new split read the disk while siblings already had a base. */
   loaded?(path: string, disk: string): void;
   settled?(path: string): void;
+  written?(path: string, text: string): void;
   postpone?(path: string): boolean;
   conflict(path: string, disk: string, text: string): string | null;
 }
@@ -194,6 +195,7 @@ export function createOwnedSaves(delay: number, checked?: CheckedSaves): OwnedSa
       // Evidence for the handoff: a record of an edit in this span is on disk (review r7).
       if (since !== null && since === owner.since) markLanded(slot.path, since, textGen);
       owner.published++;
+      checked?.written?.(slot.path, text);
       owner.echoing = true;
       try {
         // Clean siblings take the saved model. A newer dirty sibling keeps its own.

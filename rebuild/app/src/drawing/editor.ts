@@ -1505,6 +1505,7 @@ export function drawingEditor(host: EditorHost) {
     },
     /** Cancel a drag or a live style change, and keep text being typed. The tab calls this before it saves or closes. */
     endLive,
+    liveText: () => editing?.area.value,
     /** A gesture, a live style change or text editing is under way; the scene holds unstamped frames. */
     get busy() { return !!gesture || !!styleTx || !!editing; },
     /**
