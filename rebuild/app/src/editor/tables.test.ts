@@ -383,3 +383,49 @@ it("never rewrites a table in a quote, a callout or a list", () => {
     expect(sent).toBe(0);
   }
 });
+
+// S1208 TN (TH item E): typing right after a table command (within history's 500 ms group delay)
+// must be its own undo step, and a table command right after typing must not merge with the typing.
+it("isolates table commands from adjacent typing in undo history", () => {
+  const start = "| A | B |\n| - | - |\n| 1 | 2 |\n";
+  let state = EditorState.create({ doc: start, selection: { anchor: start.indexOf("1") + 1 }, extensions: [markdownSyntax, history()] });
+  ensureSyntaxTree(state, state.doc.length, 1000);
+  const view = {
+    get state() { return state; },
+    dispatch(spec: Parameters<EditorState["update"]>[0]) {
+      state = state.update(spec).state;
+      ensureSyntaxTree(state, state.doc.length, 1000);
+    },
+  } as unknown as EditorView;
+  const type = (insert: string) => {
+    const sel = state.selection.main;
+    view.dispatch({ changes: { from: sel.from, to: sel.to, insert }, selection: { anchor: sel.from + insert.length }, userEvent: "input.type" });
+  };
+  const target = { get state() { return state; }, dispatch: (tr: Transaction) => { state = tr.state; } };
+
+  // Add column, immediately type in the new cell: 1st undo removes only the typed text, 2nd removes the column.
+  editTable(view, tableOps.colRight);
+  const afterCol = state.doc.toString();
+  type("xyz");
+  expect(state.doc.toString()).toContain("xyz");
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterCol);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(start);
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterCol);
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toContain("xyz");
+
+  // Typing immediately before a table command stays its own undo step too.
+  state = EditorState.create({ doc: start, selection: { anchor: start.indexOf("1") + 1 }, extensions: [markdownSyntax, history()] });
+  ensureSyntaxTree(state, state.doc.length, 1000);
+  type("9");
+  const afterType = state.doc.toString();
+  editTable(view, tableOps.rowBelow);
+  expect(state.doc.toString()).not.toBe(afterType);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterType);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(start);
+});

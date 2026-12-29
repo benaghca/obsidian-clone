@@ -319,6 +319,7 @@ function widgetDom(p: Painted, widget: WidgetType, pos: number): HTMLElement {
     dom.addEventListener(
       "mousedown",
       (e) => {
+        if (e.button !== 0) return;
         e.preventDefault();
         e.stopImmediatePropagation();
         onTask(p.state.doc.lineAt(pos).number - 1);
