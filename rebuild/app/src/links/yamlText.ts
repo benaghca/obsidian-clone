@@ -12,11 +12,20 @@ import { readProperties, splitFrontmatter } from "../editor/frontmatter";
 export type YamlText = "single" | "double" | "plain" | "flow" | "free" | "unsure";
 type Span = { from: number; kind: YamlText };
 
+/** Last line index of a note's YAML frontmatter (the closing `---`), or -1 when there is none. */
+export function frontmatterClose(note: readonly string[]): number {
+  if (note[0]?.trim() !== "---") return -1;
+  // Grove ends the properties at the first "---" (`trim`, as `splitFrontmatter` does), YAML only at one that is not
+  // indented: in a `|` block another is text.
+  const loose = note.findIndex((line, i) => i > 0 && line.trim() === "---");
+  const strict = note.findIndex((line, i) => i > 0 && /^---[ \t\r]*$/.test(line));
+  return Math.max(loose, strict);
+}
+
 /** Tells what the text at `column` of a line is part of, or null outside the note's properties. */
 export function yamlTexts(note: readonly string[]): (line: number, column: number) => YamlText | null {
   if (note[0]?.trim() !== "---") return () => null;
-  // Grove ends the properties at the first "---" (`trim`, as `splitFrontmatter` does), YAML only at one that is not
-  // indented: in a `|` block another is text. A Unicode space there is not a name. Where the two ends disagree, or the
+  // A Unicode space there is not a name. Where the two ends disagree, or the
   // first line starts with one, nothing is written.
   const loose = note.findIndex((line, i) => i > 0 && line.trim() === "---");
   const strict = note.findIndex((line, i) => i > 0 && /^---[ \t\r]*$/.test(line));

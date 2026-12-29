@@ -4,7 +4,7 @@
 // ("Automatically update internal links"). Free of the DOM.
 
 import { fileName, isNoteFile, parentDir } from "../paths";
-import { fromYaml, toYaml, yamlTexts } from "./yamlText";
+import { fromYaml, frontmatterClose, toYaml, yamlTexts } from "./yamlText";
 
 export interface NoteLike {
   name: string;
@@ -276,21 +276,55 @@ function linkText(line: string, close: number): "link" | "embed" | null {
 }
 /** CommonMark fence: 3+ backticks or tildes, at most three spaces of indent from the quote or list item it is in. */
 const FENCE = /^(`{3,}|~{3,})(.*)$/;
-const LIST_MARK = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
 const ATX = /^#{1,6}(?:[ \t]|$)/;
 /** A setext underline: one or more `-` or `=` and nothing else but trailing space. */
 const SETEXT = /^(-+|=+)[ \t]*$/;
+/** Single-line CommonMark link reference definition (ends before indented code instead of starting a paragraph). */
+const LINK_REF = /^\[(?:\\.|[^\\[\]])+\]:[ \t]*(?:<[^<>\n]*>|[^\s<>]+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$/;
+/**
+ * CommonMark 0.31.2 HTML block start and end conditions (types 1–7). `end === null` marks types 6 and 7,
+ * which run until a blank line. Type 7 (index 6) cannot interrupt a paragraph.
+ */
+const HTML_BLOCKS: readonly [RegExp, RegExp | null][] = [
+  [/^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i, /<\/(?:pre|script|style|textarea)>/i],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [/^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|\/?>|$)/i, null],
+  [/^(?:<\/[a-z][a-z0-9-]*[ \t]*>|<(?!(?:pre|script|style|textarea)(?:[ \t/>]|$))[a-z][a-z0-9-]*(?:[ \t]+[a-z_:][a-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>)[ \t]*$/i, null],
+];
+
+function matchHtmlBlock(text: string, breaking: boolean): { end: RegExp | null } | null {
+  if (text[0] !== "<") return null;
+  const limit = breaking ? HTML_BLOCKS.length - 1 : HTML_BLOCKS.length;
+  for (let i = 0; i < limit; i++) {
+    if (HTML_BLOCKS[i][0].test(text)) return { end: HTML_BLOCKS[i][1] };
+  }
+  return null;
+}
+
+/**
+ * Whether `line.slice(start)` is a thematic break (3+ of the same `-`, `*` or `_` with only
+ * spaces/tabs between). Returns `true` if so, or the index in `line` of the first disqualifying
+ * character (or `line.length` if fewer than 3 markers remain) so nested bullet scanning avoids
+ * rescanning the same suffix.
+ */
+function thematicEnd(line: string, start: number): number | true {
+  const ch = line[start];
+  if (ch !== "-" && ch !== "*" && ch !== "_") return start;
+  let count = 0;
+  for (let i = start; i < line.length; i++) {
+    const c = line[i];
+    if (c === ch) count++;
+    else if (c !== " " && c !== "\t") return i;
+  }
+  return count >= 3 ? true : line.length;
+}
 
 /** A thematic break: three or more of the same `-`, `*` or `_`, with only spaces between. */
 function isThematic(text: string): boolean {
-  const ch = text[0];
-  if (ch !== "-" && ch !== "*" && ch !== "_") return false;
-  let count = 0;
-  for (const c of text) {
-    if (c === ch) count++;
-    else if (c !== " " && c !== "\t") return false;
-  }
-  return count >= 3;
+  return thematicEnd(text, 0) === true;
 }
 
 function isFence(text: string): boolean {
@@ -303,72 +337,98 @@ function skipSpaceFrom(text: string, i: number): number {
   return i;
 }
 
-/**
- * A bullet that ends a paragraph. An empty marker (`-` or `- `) does that only inside a bullet
- * list; one with text after it does it anywhere, as the editor's parser interrupts.
- */
-function breakingBullet(text: string, inBullet: boolean): boolean {
-  const ch = text[0];
-  if (ch !== "-" && ch !== "+" && ch !== "*") return false;
-  const next = text[1];
-  if (next !== undefined && next !== " " && next !== "\t") return false;
-  return inBullet || skipSpaceFrom(text, 2) < text.length;
+interface ListMarker {
+  len: number;
+  marker: string;
+  startOne: boolean;
+  empty: boolean;
 }
 
-/**
- * An ordered marker that ends a paragraph. Outside an ordered list only `1.` or `1)` with text
- * after it does; inside one, any marker does.
- */
-function breakingOrdered(text: string, inOrdered: boolean): boolean {
+/** Parse a CommonMark bullet (`-`, `+`, `*`) or ordered (`1.`, `1)`) list marker at index 0. */
+function parseListMarker(text: string): ListMarker | null {
+  const ch = text[0];
+  if (ch === "-" || ch === "+" || ch === "*") {
+    const next = text[1];
+    if (next !== undefined && next !== " " && next !== "\t") return null;
+    return { len: 1, marker: ch, startOne: false, empty: skipSpaceFrom(text, 2) >= text.length };
+  }
   let i = 0;
   while (i < text.length && text[i] >= "0" && text[i] <= "9") i++;
-  if (i === 0 || i > 9) return false;
-  if (text[i] !== "." && text[i] !== ")") return false;
+  if (i === 0 || i > 9) return null;
+  const delim = text[i];
+  if (delim !== "." && delim !== ")") return null;
   const after = i + 1;
-  if (after < text.length && text[after] !== " " && text[after] !== "\t") return false;
-  if (inOrdered) return true;
-  return i === 1 && text[0] === "1" && skipSpaceFrom(text, after) < text.length;
-}
-
-/** The columns of white space `text` starts with (a tab goes to the next multiple of four), and the text after it. */
-function indentOf(text: string, column = 0): { indent: number; rest: string } {
-  let i = 0;
-  for (; text[i] === " " || text[i] === "\t"; i++) column += text[i] === "\t" ? 4 - (column % 4) : 1;
-  return { indent: column, rest: text.slice(i) };
+  if (after < text.length && text[after] !== " " && text[after] !== "\t") return null;
+  let nz = 0;
+  while (nz < i && text[nz] === "0") nz++;
+  const startOne = i - nz === 1 && text[nz] === "1";
+  return { len: after, marker: delim, startOne, empty: skipSpaceFrom(text, after) >= text.length };
 }
 
 /**
- * Tells, line by line, which lines of a note are fenced code (the fences included). A fence lives in the
- * quotes and list items around it, and ends when one of them ends. Those containers are read outside in,
- * so a quote marker is checked against the list that encloses it before the fence is allowed to continue:
- * a marker that has stepped out of the item ends the item and the fence, and the line is read again, so
- * it can open a fence of its own (S1208 TK r3). A quotation nested in a list item does not drop that item,
- * so a fence after the quotation, still indented with the item, stays code (S1208 TK r2).
+ * CommonMark 5.2–5.3 list interruption: a sibling item matching the failed list container's marker
+ * always starts a new item; otherwise empty items and ordered lists not starting at 1 cannot
+ * interrupt a paragraph.
+ */
+function canInterruptList(m: ListMarker, siblingMarker: string | null): boolean {
+  if (siblingMarker === m.marker) return true;
+  if (m.empty) return false;
+  return m.marker === "-" || m.marker === "+" || m.marker === "*" || m.startOne;
+}
+
+/** Advance across spaces and tabs starting at `(pos, col)` in `line` (tabs advance to multiples of four). */
+function scanSpace(line: string, pos: number, col: number): { end: number; col: number } {
+  while (pos < line.length) {
+    const ch = line[pos];
+    if (ch === " ") col += 1;
+    else if (ch === "\t") col += 4 - (col % 4);
+    else break;
+    pos++;
+  }
+  return { end: pos, col };
+}
+
+/**
+ * Tells, line by line, which lines of a note are non-link blocks: fenced code (the fences included),
+ * and optionally indented code blocks and CommonMark HTML blocks (types 1–7). A fence or HTML block
+ * lives in the quotes and list items around it, and ends when one of them ends. Those containers are
+ * read outside in, so a quote marker is checked against the list that encloses it before the block is
+ * allowed to continue: a marker that has stepped out of the item ends the item and the block, and the
+ * line is read again, so it can open a block of its own (S1208 TK r3). A quotation nested in a list
+ * item does not drop that item, so a fence after the quotation, still indented with the item, stays
+ * code (S1208 TK r2).
  *
- * A new quote, list or fence marker is at most three columns from the edge of the container it is opening
- * in. A quote that is already open continues when `>` is the first non-space, however far in, which is how
- * the editor's Markdown parser keeps the block. A list item's content column is measured from that edge,
- * so it follows a quote marker that does or doesn't take its optional space.
+ * Per CommonMark 0.31.2, every quote, list, fence or HTML block marker — both when opening and when
+ * continuing an open blockquote — must sit at most three columns past the edge of its enclosing
+ * container (S1208 TM r3). Four or more columns past the edge starts an indented code block when no
+ * paragraph is open at that edge (CommonMark 4.4, S1208 TM); when a paragraph is open it continues
+ * the paragraph instead. A list item's content column is measured from that edge, so it follows a
+ * quote marker that does or doesn't take its optional space. An empty list item ends if the line
+ * right after it is blank (CommonMark 5.2).
  *
  * A tab advances to the next multiple of four. A list, quote or fence that needs only some of those
  * columns leaves the rest for whatever is nested in it: the cursor stays on the tab (S1208 TK r4).
  * Obsidian indents a nested list with a tab, and one tab can be enough for two items. The optional
- * space after `>` may be a tab. A quote that is opening leaves that tab as indent; a quote that is
- * already open takes every column of it.
+ * space after `>` takes at most one column, so a tab after `>` preserves its remaining columns for
+ * content indentation or nested containers per CommonMark 0.31.2 (S1208 TM r2).
  *
  * A paragraph continues on a line that drops its quote or list markers, and those containers stay
  * open, which is how the editor keeps a fence indented under the item after a lazy line (S1208 TL).
  * The line ends the paragraph, and the containers that did not continue, when it is blank or starts
- * a block within three columns of where the match failed: a heading, a fence, a quote, a list or a
- * thematic break. A setext underline that still sits in the item ends the paragraph and leaves the
- * item. A line indented four or more columns does not end a paragraph that is already open, so it
- * is not a fence of its own.
+ * a block within three columns of where the match failed: a heading, a fence, an HTML block of types
+ * 1–6, a quote, a breaking list marker (matching the failed list's delimiter or non-empty bullet /
+ * `1.` ordered), or a thematic break. A setext underline that still sits in the item ends the
+ * paragraph and leaves the item. A line indented four or more columns does not end a paragraph that
+ * is already open, so it is neither a fence nor indented code.
  */
-function fenceReader(): (line: string) => boolean {
+export function markdownBlockReader(options: { indented?: boolean; html?: boolean } = {}): (line: string) => boolean {
+  const skipIndented = options.indented ?? true;
+  const skipHtml = options.html ?? true;
   // `extra` is how far the item's text sits past the parent edge. The edge is column 0, or just after
   // the quote markers and outer items matched on this line.
-  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number; ordered: boolean })[] = [];
+  const boxes: ({ kind: "quote" } | { kind: "item"; extra: number; marker: string; blankFirst?: boolean })[] = [];
   let fence: { marker: string; len: number; depth: number } | null = null;
+  let html: { end: RegExp | null; depth: number } | null = null;
   /** A paragraph is open, so the next line may continue it without repeating list or quote markers. */
   let paragraph = false;
 
@@ -385,36 +445,25 @@ function fenceReader(): (line: string) => boolean {
     }
     return { pos, col };
   };
-  // `opening` stops at three columns, and takes one real space after `>`. A tab there stays indent
-  // in front of the next marker. A quote already open takes the next tab as its optional space and
-  // keeps every column of that tab, as the editor's parser does. A tab an outer list has already
-  // partly used contributes only the columns left, counted from the column where the list stopped.
-  const takeQuote = (line: string, pos: number, col: number, opening: boolean) => {
-    let i = pos, c = col, used = 0;
-    while (i < line.length && (line[i] === " " || line[i] === "\t")) {
-      const w = line[i] === "\t" ? 4 - (c % 4) : 1;
-      if (opening && used + w > 3) return null;
-      used += w;
-      c += w;
-      i++;
-    }
-    if (line[i] !== ">") return null;
-    i++;
-    c++;
-    if (line[i] === " " || (!opening && line[i] === "\t")) {
-      c += line[i] === "\t" ? 4 - (c % 4) : 1;
-      i++;
-    }
-    return { pos: i, col: c };
-  };
-  /** How far `line` stays inside `boxes`, and the cursor at the edge of the last one that continued. */
+  /**
+   * How far `line` stays inside `boxes`, and the cursor at the edge of the last one that continued.
+   * Leading whitespace is scanned once per quote segment so deep list continuations stay O(n).
+   */
   const matchPrefix = (line: string) => {
     let pos = 0, col = 0, n = 0;
+    let ws = scanSpace(line, 0, 0);
     for (const box of boxes) {
       if (box.kind === "item") {
         const need = col + box.extra;
-        const here = indentOf(line.slice(pos), col);
-        if (!here.rest || here.indent >= need) {
+        if (ws.end === line.length) {
+          if (box.blankFirst) break;
+          n++;
+          const at = advanceTo(line, pos, col, need);
+          pos = at.pos;
+          col = Math.max(at.col, need);
+          continue;
+        }
+        if (ws.col >= need) {
           n++;
           const at = advanceTo(line, pos, col, need);
           pos = at.pos;
@@ -423,74 +472,99 @@ function fenceReader(): (line: string) => boolean {
         }
         break;
       }
-      const quote = takeQuote(line, pos, col, false);
-      if (!quote) break;
-      pos = quote.pos;
-      col = quote.col;
+      // CommonMark 5.1: 0–3 columns before `>`, plus at most one column of optional space/tab padding.
+      if (ws.end >= line.length || line[ws.end] !== ">" || ws.col - col > 3) break;
+      const after = advanceTo(line, ws.end + 1, ws.col + 1, ws.col + 2);
+      pos = after.pos;
+      col = after.col;
+      ws = scanSpace(line, pos, col);
       n++;
     }
-    const rest = indentOf(line.slice(pos), col);
-    return { n, pos, col, indent: rest.indent, text: rest.rest };
+    const blank = ws.end === line.length;
+    return { n, pos, col, indent: blank ? Math.max(ws.col, col) : ws.col, text: blank ? "" : line.slice(ws.end) };
   };
   /**
-   * From the parent edge, open quotes and list items, and a fence if the line starts one.
-   * `carried` is true while the paragraph open before this line still reaches the edge: a setext
-   * underline ends it, and four columns of indent continues it instead of starting indented code.
+   * From the parent edge, open quotes and list items, and a fence, indented code or HTML block if the
+   * line starts one. `carried` is true while the paragraph open before this line still reaches the
+   * edge: a setext underline ends it, four columns of indent continues it instead of starting indented
+   * code, and a type 7 HTML block cannot interrupt it.
    */
   const open = (line: string, pos: number, col: number, carried: boolean): boolean => {
+    let failCh = "", failAt = -1;
     for (;;) {
       const edge = col;
-      const here = indentOf(line.slice(pos), col);
-      if (!here.rest) { paragraph = false; return false; }
-      if (here.indent - edge > 3) { paragraph = carried; return false; }
-      if (isFence(here.rest)) {
-        const f = FENCE.exec(here.rest)!;
+      const ws = scanSpace(line, pos, col);
+      if (ws.end === line.length) { paragraph = false; return false; }
+      if (ws.col - edge > 3) {
+        paragraph = carried;
+        return skipIndented && !carried;
+      }
+      const rest = line.slice(ws.end);
+      if (isFence(rest)) {
+        const f = FENCE.exec(rest)!;
         fence = { marker: f[1][0], len: f[1].length, depth: boxes.length };
         paragraph = false;
         return true;
       }
-      if (ATX.test(here.rest)) { paragraph = false; return false; }
-      const quote = takeQuote(line, pos, col, true);
-      if (quote) {
+      if (skipHtml) {
+        const htmlBlock = matchHtmlBlock(rest, carried);
+        if (htmlBlock) {
+          if (htmlBlock.end === null || !htmlBlock.end.test(rest)) {
+            html = { end: htmlBlock.end, depth: boxes.length };
+          }
+          paragraph = false;
+          return true;
+        }
+      }
+      if (ATX.test(rest)) { paragraph = false; return false; }
+      if (rest[0] === ">") {
         boxes.push({ kind: "quote" });
-        pos = quote.pos;
-        col = quote.col;
+        const after = advanceTo(line, ws.end + 1, ws.col + 1, ws.col + 2);
+        pos = after.pos;
+        col = after.col;
         carried = false;
         continue;
       }
-      const marker = LIST_MARK.exec(here.rest);
-      if (!marker) {
-        // A setext underline ends the paragraph it continues. A thematic break ends it too,
-        // unless that underline takes the break (the editor prefers the heading).
-        if ((carried && SETEXT.test(here.rest)) || isThematic(here.rest)) paragraph = false;
-        else paragraph = true;
+      // A setext underline ends the paragraph it continues. A thematic break takes precedence over a
+      // bullet list marker (`- - -`) and ends any paragraph.
+      if (carried && SETEXT.test(rest)) { paragraph = false; return false; }
+      const thematicCh = rest[0];
+      if (thematicCh === "-" || thematicCh === "*" || thematicCh === "_") {
+        if (!(thematicCh === failCh && ws.end < failAt)) {
+          const res = thematicEnd(line, ws.end);
+          if (res === true) { paragraph = false; return false; }
+          failCh = thematicCh;
+          failAt = res;
+        }
+      }
+      const marker = parseListMarker(rest);
+      if (!marker || (carried && !canInterruptList(marker, null))) {
+        paragraph = !carried && LINK_REF.test(rest) ? false : true;
         return false;
       }
-      let at = pos;
-      while (at < line.length && (line[at] === " " || line[at] === "\t")) at++;
-      const afterCol = here.indent + marker[0].length;
-      const after = indentOf(line.slice(at + marker[0].length), afterCol);
+      const afterCol = ws.col + marker.len;
+      const after = scanSpace(line, ws.end + marker.len, afterCol);
       const basic = afterCol + 1;
-      const content = !after.rest || after.indent >= afterCol + 5 ? basic : after.indent;
-      const head = marker[0][0];
-      const ordered = head >= "0" && head <= "9";
-      boxes.push({ kind: "item", extra: content - edge, ordered });
-      if (!after.rest) { paragraph = false; return false; }
-      const next = advanceTo(line, at + marker[0].length, afterCol, content);
+      const blank = after.end === line.length;
+      const content = blank || after.col >= afterCol + 5 ? basic : after.col;
+      boxes.push({ kind: "item", extra: content - edge, marker: marker.marker, blankFirst: blank });
+      if (blank) { paragraph = false; return false; }
+      const next = advanceTo(line, ws.end + marker.len, afterCol, content);
       pos = next.pos;
       col = Math.max(next.col, content);
       carried = false;
     }
   };
   /** A lazy line ends the paragraph when a block starts within three columns of the failed container. */
-  const interrupts = (matched: { col: number; indent: number; text: string }) => {
+  const interrupts = (matched: { n: number; col: number; indent: number; text: string }) => {
     if (!matched.text) return true;
     if (matched.indent - matched.col >= 4) return false;
     const text = matched.text;
-    if (ATX.test(text) || isFence(text) || text[0] === ">") return true;
-    const inBullet = boxes.some((box) => box.kind === "item" && !box.ordered);
-    const inOrdered = boxes.some((box) => box.kind === "item" && box.ordered);
-    return breakingBullet(text, inBullet) || breakingOrdered(text, inOrdered) || isThematic(text);
+    if (ATX.test(text) || isFence(text) || text[0] === ">" || (skipHtml && matchHtmlBlock(text, true) !== null)) return true;
+    const failed = boxes[matched.n];
+    const siblingMarker = failed?.kind === "item" ? failed.marker : null;
+    const marker = parseListMarker(text);
+    return (marker !== null && canInterruptList(marker, siblingMarker)) || isThematic(text);
   };
 
   return (line) => {
@@ -498,7 +572,7 @@ function fenceReader(): (line: string) => boolean {
     if (fence) {
       if (matched.n === fence.depth) {
         const f = FENCE.exec(matched.text);
-        if (f && matched.indent - matched.col <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && !f[2].trim()) {
+        if (f && matched.indent - matched.col <= 3 && f[1][0] === fence.marker && f[1].length >= fence.len && /^[ \t]*$/.test(f[2])) {
           fence = null;
           paragraph = false;
         }
@@ -507,10 +581,36 @@ function fenceReader(): (line: string) => boolean {
       fence = null; // a quote or list item around it ended; read this line as its own blocks
       paragraph = false;
     }
+    if (html) {
+      if (matched.n === html.depth) {
+        if (html.end === null) {
+          if (!matched.text) {
+            html = null;
+            paragraph = false;
+            boxes.length = matched.n;
+            return false;
+          }
+          return true;
+        }
+        if (html.end.test(line.slice(matched.pos))) {
+          html = null;
+          paragraph = false;
+        }
+        return true;
+      }
+      html = null; // a quote or list item around it ended; read this line as its own blocks
+      paragraph = false;
+    }
     // The paragraph keeps every container the line dropped, until a block interrupts it.
     if (paragraph && matched.n < boxes.length && !interrupts(matched)) return false;
-    const carried = paragraph;
+    const carried = paragraph && matched.n === boxes.length;
     boxes.length = matched.n;
+    if (matched.text) {
+      for (let i = 0; i < matched.n; i++) {
+        const box = boxes[i];
+        if (box.kind === "item") box.blankFirst = false;
+      }
+    }
     return open(line, matched.pos, matched.col, carried);
   };
 }
@@ -674,7 +774,8 @@ export function rewriteLinks(
   };
   let count = 0;
   const lines = text.split("\n");
-  const fenced = fenceReader();
+  const skip = markdownBlockReader();
+  const frontEnd = frontmatterClose(lines);
   const yaml = yamlTexts(lines);
   let lineAt = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -682,7 +783,7 @@ export function rewriteLinks(
     const line = raw.replace(/\r$/, "");
     const atLine = lineAt;
     lineAt += raw.length + 1;
-    if (fenced(line)) continue;
+    if (i > frontEnd && skip(line)) continue;
     if (!line.includes("[[") && !line.includes("](")) continue;
     // Skip inline code spans by blanking them while matching.
     const masked = maskInlineCode(line);
