@@ -201,7 +201,7 @@ async function saveAttachments(ws: Workspace, view: EditorView, files: Incoming 
     // A caret the user has moved or typed with since stays where they are writing.
     ...(to.touched ? {} : { selection: { anchor: (target ?? to.from) + caret }, scrollIntoView: true }),
     userEvent: "input.paste",
-    annotations: isolateHistory.of("full"),
+    annotations: [isolateHistory.of("full"), place.annotation],
   });
   return true;
 }

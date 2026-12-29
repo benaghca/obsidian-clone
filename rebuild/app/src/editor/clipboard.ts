@@ -61,22 +61,50 @@ export interface ClipboardSnapshot {
   copied?: Promise<Incoming>;
 }
 
-// GTK supplies an exact, single-use action before forwarding the paste key.
-let pendingPaste = 0, pasteAction = 0;
-globalThis.window?.addEventListener?.("grove-paste", (event) => { pendingPaste = (event as CustomEvent<number>).detail; });
+// GTK supplies an exact, single-use action before forwarding each paste key (S1208 TJ, TS).
+// Rapid Ctrl+V presses can queue several native actions and interleaved modifier keydowns
+// before their paste events run, so keep bounded FIFO queues (matching outside.rs MOST = 16).
+const PASTE_QUEUE_MAX = 16;
+const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
+const pendingPastes: number[] = [];
+const pasteActions: number[] = [];
+let currentPasteAction = 0;
+const enqueue = (queue: number[], id: number) => {
+  if (queue.length >= PASTE_QUEUE_MAX) queue.shift();
+  queue.push(id);
+};
+const clearPasteQueues = () => {
+  pendingPastes.length = 0;
+  pasteActions.length = 0;
+  currentPasteAction = 0;
+};
+globalThis.window?.addEventListener?.("grove-paste", (event) => {
+  const id = (event as CustomEvent<number>).detail;
+  if (id > 0) enqueue(pendingPastes, id);
+});
 globalThis.window?.addEventListener?.("keydown", (event) => {
-  if (!event.isTrusted) return;
+  if (!event.isTrusted || MODIFIER_KEYS.has(event.key)) return;
   const paste = !event.altKey && !event.metaKey && (
     event.key === "Paste" || event.shiftKey && !event.ctrlKey && event.key === "Insert" ||
     event.ctrlKey && !event.shiftKey && (event.code === "KeyV" || event.key.toLowerCase() === "v")
   );
-  pasteAction = paste ? pendingPaste : 0;
-  pendingPaste = 0;
+  if (paste) enqueue(pasteActions, pendingPastes.shift() ?? 0);
+  else clearPasteQueues();
+}, true);
+globalThis.window?.addEventListener?.("mousedown", (event) => {
+  if (event.isTrusted) clearPasteQueues();
+}, true);
+// Consume one queued action per paste event on document capture (after any window-level test
+// filter and before target paste handlers). A microtask clears it so plain-text pastes cannot
+// leave a stale action ID behind for a later copied-file paste.
+globalThis.document?.addEventListener?.("paste", () => {
+  currentPasteAction = pasteActions.shift() ?? 0;
+  queueMicrotask(() => { currentPasteAction = 0; });
 }, true);
 
 function copiedFiles(): Promise<Incoming> {
-  const at = pasteAction;
-  pasteAction = 0;
+  const at = currentPasteAction;
+  currentPasteAction = 0;
   // Zero is never issued by GTK. The backend rejects it without touching another action.
   return import("./outsideFiles").then((m) => m.copiedFiles(at)).catch((err) => {
     console.warn("Grove could not read the copied files", err);

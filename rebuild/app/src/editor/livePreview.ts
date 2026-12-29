@@ -394,7 +394,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
           case "CodeMark": {
             const parent = node.parent!;
             if (!(parent.name in INLINE_FORMATS)) {
-              mark("cm-formatting cm-formatting-code-fence", node.from, node.to);
+              if (touchesLines(parent.from, parent.to)) mark("cm-formatting cm-formatting-code-fence", node.from, node.to);
               return;
             }
             if (touches(parent.from, parent.to)) mark("cm-formatting", node.from, node.to);
@@ -409,7 +409,7 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
             decorateCodeBlock(node);
             return;
           case "CodeInfo":
-            mark("cm-formatting cm-formatting-code-fence", node.from, node.to);
+            if (touchesLines(node.parent!.from, node.parent!.to)) mark("cm-formatting cm-formatting-code-fence", node.from, node.to);
             return;
 
           case "Link":
@@ -634,11 +634,25 @@ function decorate(state: EditorState, ranges: readonly { from: number; to: numbe
     const first = doc.lineAt(node.from);
     const last = doc.lineAt(node.to);
     const info = node.getChild("CodeInfo");
+    const marks = node.getChildren("CodeMark");
+    const close = marks.length > 1 ? marks[marks.length - 1] : null;
     // In a quote or a list each line's code is its own CodeText (between the "> " or the indents).
     const code = node.getChildren("CodeText").map((t) => doc.sliceString(t.from, t.to)).join("");
     const lang = info ? doc.sliceString(info.from, info.to) : "";
-    hide(first.from, first.to);
-    if (last.number > first.number && /^\s*(```|~~~)/.test(last.text)) hide(last.from, last.to);
+    // Hide a fence's leading indentation while leaving container markers ("> " hidden by QuoteMark,
+    // "- " drawn as a bullet by ListMark) intact with no overlapping replace ranges.
+    const fenceStart = (lineFrom: number, markFrom: number) => {
+      let pos = markFrom;
+      while (pos > lineFrom) {
+        const ch = doc.sliceString(pos - 1, pos);
+        if (ch !== " " && ch !== "\t") break;
+        if (ch === " " && pos - 2 >= lineFrom && doc.sliceString(pos - 2, pos - 1) === ">") break;
+        pos--;
+      }
+      return pos;
+    };
+    hide(fenceStart(first.from, node.from), first.to);
+    if (close && last.number > first.number) hide(fenceStart(last.from, close.from), last.to);
     if (lang || reading) {
       const widget = new CodeFlairWidget(lang, code, reading);
       decos.push(Decoration.widget({ widget, side: 1 }).range(first.to));

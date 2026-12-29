@@ -248,3 +248,53 @@ test("a press at bold's hidden left marks moves inside, while raw marks and drag
   release();
   expect(view.state.selection.main.head).toBe(7); // same position, but previously unfocused and hidden
 });
+
+// S1208 TS (from TM): closing fences inside blockquotes (single, tilde, nested, trailing spaces,
+// list-in-quote, quote-in-list) hide in both Live Preview and Reading view, unclosed fences keep
+// their code line visible, and a fence on a list item's first line preserves the bullet.
+test("fenced code blocks inside blockquotes hide their closing fence and preserve list bullets", () => {
+  /** Visible text on each line after removing Decoration.replace({}) ranges. */
+  const visibleLines = (text: string, caret: number, reading = false) => {
+    const { lp, view } = editor(text, caret, reading);
+    const hidden: [number, number][] = [];
+    lp.decorations.between(0, text.length, (from, to, d) => {
+      if (to > from && d.spec.class === undefined && !d.spec.widget) hidden.push([from, to]);
+    });
+    const out: string[] = [];
+    for (let n = 1; n <= view.state.doc.lines; n++) {
+      const line = view.state.doc.line(n);
+      let s = "";
+      for (let i = line.from; i < line.to; i++) {
+        if (!hidden.some(([f, t]) => i >= f && i < t)) s += text[i];
+      }
+      out.push(s);
+    }
+    return out;
+  };
+
+  for (const reading of [false, true]) {
+    expect(visibleLines("Top\n\n> ```js\n> const a = 1;\n> ```", 0, reading)).toEqual(["Top", "", "", "const a = 1;", ""]);
+    expect(visibleLines("Top\n\n> ~~~ts\n> const b = 2;\n> ~~~", 0, reading)).toEqual(["Top", "", "", "const b = 2;", ""]);
+    expect(visibleLines("Top\n\n> > ```\n> > deep();\n> > ```", 0, reading)).toEqual(["Top", "", "", "deep();", ""]);
+    expect(visibleLines("Top\n\n> ```\n> x\n> ```   ", 0, reading)).toEqual(["Top", "", "", "x", ""]);
+    expect(visibleLines("Top\n\n> - item\n>   ```\n>   hi\n>   ```", 0, reading)).toEqual(["Top", "", "- item", "", "  hi", ""]);
+    expect(visibleLines("Top\n\n- > ```\n  > hi\n  > ```", 0, reading)).toEqual(["Top", "", "- ", "  hi", "  "]);
+    // Unclosed fence in a quote keeps its code line visible.
+    expect(visibleLines("Top\n\n> ```js\n> still here", 0, reading)).toEqual(["Top", "", "", "still here"]);
+  }
+
+  // With the caret inside the quoted code block in Live Preview, both fences reveal for editing.
+  const quoted = "Top\n\n> ```js\n> const a = 1;\n> ```";
+  const inBlock = editor(quoted, quoted.indexOf("const"));
+  expect(inBlock.shown()).toContain("```");
+  expect(visibleLines(quoted, quoted.indexOf("const"), false)).toEqual(["Top", "", "```js", "> const a = 1;", "```"]);
+
+  // A fence starting on the same line as a list marker keeps the bullet decoration instead of hiding it.
+  const sameLine = "Top\n\n- ```py\n  x = 1\n  ```";
+  const { lp } = editor(sameLine, 0, false);
+  let hasBullet = false;
+  lp.decorations.between(sameLine.indexOf("-"), sameLine.indexOf("-") + 1, (_f, _t, d) => {
+    if ((d.spec.widget as { cls?: string } | undefined)?.cls === "cm-list-bullet") hasBullet = true;
+  });
+  expect(hasBullet).toBe(true);
+});
