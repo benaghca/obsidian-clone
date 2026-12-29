@@ -123,7 +123,13 @@ fn skips_fenced_code_inside_lists_and_quotes_for_backlinks() {
 
 #[test]
 fn blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast() {
-    let deep = format!("{}[[Target]]\n", "- ".repeat(4000));
+    // Include a separate fenced block so `has_fence` is true and `FenceReader` actually processes
+    // the 4,000 nested bullets and the deep list continuation line below them.
+    let deep = format!(
+        "{}[[Target]]\n{}[[Target]]\n```\n[[Target]]\n```\n",
+        "- ".repeat(4000),
+        "  ".repeat(4000),
+    );
     let started = Instant::now();
     let idx = Index::from_notes(&[
         ("Target.md", "target\n"),
@@ -151,7 +157,10 @@ fn blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast() {
     );
     let backs = &idx.backlinks(&["Target.md".into()])["Target.md"];
     let found: Vec<(&str, u32)> = backs.iter().map(|b| (b.from.as_str(), b.line)).collect();
-    assert_eq!(found, vec![("Deep.md", 1), ("Tabs.md", 5), ("Tabs.md", 9)]);
+    assert_eq!(
+        found,
+        vec![("Deep.md", 1), ("Deep.md", 2), ("Tabs.md", 5), ("Tabs.md", 9)]
+    );
 }
 
 #[test]

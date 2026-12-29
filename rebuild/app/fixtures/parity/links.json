@@ -122,6 +122,12 @@
     { "name": "lazy continuation fence inside a list item is skipped", "input": ["- item", "lazy", "    ```", "    [[No]]", "    ```", "[[Yes]]"], "expected": ["Yes"] },
     { "name": "blockquote tab preserves unused columns for nested list fence", "input": ["> - item", ">\t```", ">\t[[No]]", "> [[Yes]]"], "expected": ["Yes"] },
     { "name": "blockquote tab plus two spaces is too indented to close fence", "input": ["> ```", ">\t  ```", "> [[No]]", ">\t```", "> [[Yes]]"], "expected": ["Yes"] },
-    { "name": "link reference definition in list item does not open a lazy paragraph", "input": ["- [ref]: /url", "lazy", "    ```", "    [[Yes1]]", "    ```", "[[Yes2]]"], "expected": ["Yes1", "Yes2"] }
+    { "name": "link reference definition in list item does not open a lazy paragraph", "input": ["- [ref]: /url", "lazy", "    ```", "    [[Yes1]]", "    ```", "[[Yes2]]"], "expected": ["Yes1", "Yes2"] },
+    { "name": "four spaces before quote marker ends open quote and its fence", "input": ["> ```", "> [[No]]", "    > not quote", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "tab before quote marker ends open quote and its fence", "input": ["> ```", "> [[No]]", "\t> not quote", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "nested quote fence ends when inner quote marker is indented four columns", "input": ["> > ```", "> > [[No]]", ">     > not inner quote", "> > [[Yes1]]", "> > ```", "> > [[No]]", ">\t  > not inner quote", "> > [[Yes2]]"], "expected": ["Yes1", "Yes2"] },
+    { "name": "list-nested quote fence ends when quote marker is indented four columns past item", "input": ["- item", "  > ```", "  > [[No]]", "      > not quote", "  > [[Yes1]]", "- item", "  > ```", "  > [[No]]", "\t  > not quote", "  > [[Yes2]]"], "expected": ["Yes1", "Yes2"] },
+    { "name": "three spaces before quote marker continues open quote and its fence", "input": ["> ```", "   > [[No]]", "   > ```", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "non-interrupting list markers across dropped quote or mismatched list stay lazy", "input": ["> 1. item", "2. lazy", "    ```", "    [[Yes1]]", "    ```", "", "> - item", "-", "    ```", "    [[Yes2]]", "    ```", "", "-   item", "+", "       ```", "       [[No1]]", "       ```", "[[Yes3]]", "", "10. item", "2) lazy", "       ```", "       [[No2]]", "       ```", "[[Yes4]]"], "expected": ["Yes1", "Yes2", "Yes3", "Yes4"] }
   ]
 }

@@ -559,27 +559,36 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
   };
   const vary = (lines: string[], mixed: boolean) => {
     let out = lines.map((line) => retab(line, mixed));
-    if (!out.some((line) => line.includes("\t"))) out = lines.map((line) => bump(line, mixed));
+    let bumped = false;
+    if (!out.some((line) => line.includes("\t"))) {
+      out = lines.map((line) => bump(line, mixed));
+      bumped = true;
+    }
     if (mixed) {
       const split = out.map(splitTab);
-      out = split.some((line, i) => line !== out[i]) ? split : out.map((line) => bump(line, true));
+      if (split.some((line, i) => line !== out[i])) out = split;
+      else {
+        out = out.map((line) => bump(line, true));
+        bumped = true;
+      }
     }
-    return out;
+    return { lines: out, bumped };
   };
+  // @lezer/markdown mishandles tabs immediately after `>` (its `isBlockquote` skips spaces only and
+  // its `DefaultSkipMarkup` consumes the full tab), so variants with `>\t` before a list marker or
+  // column-preserving retabs containing `>\t` check CommonMark column-equivalence instead of Lezer.
+  const lezerQuoteTab = (v: { lines: string[]; bumped: boolean }) =>
+    v.lines.some((line) => />\t[ \t]*([-+*]|\d+[.)])(?=[ \t]|$)/.test(line)) ||
+    (!v.bumped && v.lines.some((line) => />\t/.test(line)));
   for (const c of cases) {
     expect(rewrite(c.lines), c.name).toEqual(c.want);
     expect(keptByEditor(c.lines), `${c.name} (editor)`).toEqual(c.want);
-    if (!c.lines.some((line) => /^[ \t]/.test(line))) continue;
     const tab = vary(c.lines, false), mixed = vary(c.lines, true);
-    expect(tab.some((line) => line.includes("\t")), `${c.name} (tabs)`).toBe(true);
-    expect(mixed.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
-    expect(mixed.join("\n"), `${c.name} (mixed differs)`).not.toBe(tab.join("\n"));
-    // @lezer/markdown ignores a tab after `>` when opening a quote (`isBlockquote`), so a list
-    // opened right after `>\t` shifts its required indent on continuation lines in Lezer; check
-    // those variations for CommonMark column-equivalence instead.
-    const lezerQuoteTabList = (ls: string[]) => ls.some((line) => />\t[ \t]*([-+*]|\d+[.)])(?=[ \t]|$)/.test(line));
-    expect(rewrite(tab), `${c.name} (tabs)`).toEqual(lezerQuoteTabList(tab) ? vary(c.want, false) : keptByEditor(tab));
-    expect(rewrite(mixed), `${c.name} (mixed)`).toEqual(lezerQuoteTabList(mixed) ? vary(c.want, true) : keptByEditor(mixed));
+    if (!tab.lines.some((line) => line.includes("\t"))) continue;
+    expect(mixed.lines.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
+    expect(mixed.lines.join("\n"), `${c.name} (mixed differs)`).not.toBe(tab.lines.join("\n"));
+    expect(rewrite(tab.lines), `${c.name} (tabs)`).toEqual(lezerQuoteTab(tab) ? vary(c.want, false).lines : keptByEditor(tab.lines));
+    expect(rewrite(mixed.lines), `${c.name} (mixed)`).toEqual(lezerQuoteTab(mixed) ? vary(c.want, true).lines : keptByEditor(mixed.lines));
   }
 });
 
@@ -716,10 +725,11 @@ test("blockquote tabs preserve unused columns and repeated bullets stay linear (
     expect(rewrite(lines).text.split("\n"), name).toEqual(want);
   }
 
-  // Repeated bullet markers followed by ordinary text must not trigger quadratic thematic-break rescanning.
+  // Repeated bullet markers and deep list continuation must stay linear (no quadratic rescanning).
   const deepBullets = "- ".repeat(4000) + "[[Old]]";
+  const deepIndent = "  ".repeat(4000) + "[[Old]]";
   const start = performance.now();
-  const deepResult = rewrite([deepBullets]);
-  expect(deepResult).toEqual({ text: "- ".repeat(4000) + "[[New]]", count: 1 });
+  const deepResult = rewrite([deepBullets, deepIndent]);
+  expect(deepResult).toEqual({ text: `${"- ".repeat(4000)}[[New]]\n${"  ".repeat(4000)}[[New]]`, count: 2 });
   expect(performance.now() - start).toBeLessThan(500);
 });

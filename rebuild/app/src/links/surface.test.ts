@@ -163,3 +163,188 @@ test("canvas text cards and drawing text leave indented code and HTML blocks alo
     .replace("[[Old|shown]]", "[[New|shown]]");
   expect(renamed("drawing", drawing).next).toBe(`{"elements":[{"id":"t","type":"text","text":"${wantText}","originalText":"${wantText}"}]}`);
 });
+
+test("CommonMark quote, list, lazy-continuation and indented-code boundaries share parity across notes, canvas cards and drawing text (S1208 TM r3)", () => {
+  const before = files("Home.md", "Old.md", "Board.canvas", "Sketch.excalidraw");
+  const after = files("Home.md", "New.md", "Board.canvas", "Sketch.excalidraw");
+  const mdBefore = before.filter((n) => n.path.endsWith(".md"));
+  const mdAfter = after.filter((n) => n.path.endsWith(".md"));
+  const at = new Map(before.map((n) => [n.path, n.path === "Old.md" ? "New.md" : n.path]));
+  const moves = [{ moved: new Map([["Old.md", { to: "New.md", order: 0 }]]), before: mdBefore, after: mdAfter }];
+
+  const cases: { name: string; lines: string[]; want: string[] }[] = [
+    {
+      name: "four spaces before quote marker on continuation is indented code",
+      lines: ["> Introduction", ">", "    > [[Old]]", "[[Old#Part|shown]]"],
+      want: ["> Introduction", ">", "    > [[Old]]", "[[New#Part|shown]]"],
+    },
+    {
+      name: "tab and space+tab before quote marker end quote while three spaces continue it",
+      lines: ["> Introduction", ">", "\t> [[Old]]", " \t> ![[Old#^blk]]", ">", "   > [[Old]]", "   >", "   >     [[Old]]", "[[Old]]"],
+      want: ["> Introduction", ">", "\t> [[Old]]", " \t> ![[Old#^blk]]", ">", "   > [[New]]", "   >", "   >     [[Old]]", "[[New]]"],
+    },
+    {
+      name: "spaces and tabs before and after quote markers on opening and continuation lines",
+      lines: [
+        ">\t  [[Old]]",
+        ">\t [[Old]]",
+        "",
+        " >\t   [[Old]]",
+        " >\t  [[Old]]",
+        "",
+        "  >\t    [[Old]]",
+        "  >\t   [[Old]]",
+        "",
+        "   >\t [[Old]]",
+        "   >\t[[Old]]",
+        "",
+        "> Intro",
+        ">",
+        "   >\t [[Old]]",
+        "   >\t[[Old]]",
+      ],
+      want: [
+        ">\t  [[Old]]",
+        ">\t [[New]]",
+        "",
+        " >\t   [[Old]]",
+        " >\t  [[New]]",
+        "",
+        "  >\t    [[Old]]",
+        "  >\t   [[New]]",
+        "",
+        "   >\t [[Old]]",
+        "   >\t[[New]]",
+        "",
+        "> Intro",
+        ">",
+        "   >\t [[Old]]",
+        "   >\t[[New]]",
+      ],
+    },
+    {
+      name: "nested quotes enforce three-column continuation boundary with spaces and tabs",
+      lines: ["> > intro", "> >", ">     > [[Old]]", ">\t  > [[Old]]", "> >", ">\t > [[Old]]", "> [[Old]]"],
+      want: ["> > intro", "> >", ">     > [[Old]]", ">\t  > [[Old]]", "> >", ">\t > [[New]]", "> [[New]]"],
+    },
+    {
+      name: "nested quotes and lists enforce three-column boundary and end enclosed fences",
+      lines: [
+        "- item",
+        "  > intro",
+        "  >",
+        "      > [[Old]]",
+        "\t  > [[Old]]",
+        "  >",
+        "\t > [[Old]]",
+        "  [[Old]]",
+        "",
+        "> - item",
+        ">   ```",
+        ">   [[Old]]",
+        "    > still",
+        "> [[Old]]",
+      ],
+      want: [
+        "- item",
+        "  > intro",
+        "  >",
+        "      > [[Old]]",
+        "\t  > [[Old]]",
+        "  >",
+        "\t > [[New]]",
+        "  [[New]]",
+        "",
+        "> - item",
+        ">   ```",
+        ">   [[Old]]",
+        "    > still",
+        "> [[New]]",
+      ],
+    },
+    {
+      name: "lazy continuation keeps open quote on four-space > and rejects non-interrupting list markers",
+      lines: [
+        "> intro",
+        "    > [[Old]]",
+        ">",
+        ">     [[Old]]",
+        "",
+        "> 1. item",
+        "2. lazy",
+        "    ```",
+        "    [[Old]]",
+        "    ```",
+        "",
+        "> - item",
+        "-",
+        "    ```",
+        "    [[Old]]",
+        "    ```",
+        "",
+        "- item",
+        "+",
+        "      [[Old]]",
+        "",
+        "10. item",
+        "2) lazy",
+        "       ```",
+        "       [[Old]]",
+        "       ```",
+        "[[Old]]",
+      ],
+      want: [
+        "> intro",
+        "    > [[New]]",
+        ">",
+        ">     [[Old]]",
+        "",
+        "> 1. item",
+        "2. lazy",
+        "    ```",
+        "    [[New]]",
+        "    ```",
+        "",
+        "> - item",
+        "-",
+        "    ```",
+        "    [[New]]",
+        "    ```",
+        "",
+        "- item",
+        "+",
+        "      [[New]]",
+        "",
+        "10. item",
+        "2) lazy",
+        "       ```",
+        "       [[Old]]",
+        "       ```",
+        "[[New]]",
+      ],
+    },
+    {
+      name: "four spaces or tab before quote marker closes quote fence so following quote link updates",
+      lines: ["> ```", "> [[Old]]", "    > not quote", "> [[Old]]", "", "> ```", "> [[Old]]", "\t> not quote", "> [[Old]]"],
+      want: ["> ```", "> [[Old]]", "    > not quote", "> [[New]]", "", "> ```", "> [[Old]]", "\t> not quote", "> [[New]]"],
+    },
+  ];
+
+  const noteChange = surfaceChange("canvas", "Board.canvas", "Board.canvas", moves, shortest, { before, after, at });
+  for (const c of cases) {
+    const input = c.lines.join("\n");
+    const want = c.want.join("\n");
+    // 1. Markdown note (shared rewriter used by note rename)
+    expect(noteChange.markdown!(input), `${c.name} (note)`).toBe(want);
+    // 2. Canvas text card
+    const board = JSON.stringify({ nodes: [{ id: "t", type: "text", text: input }] });
+    const boardNext = renamed("canvas", board).next;
+    expect(boardNext && JSON.parse(boardNext).nodes[0].text, `${c.name} (canvas)`).toBe(want);
+    // 3. Drawing text element (both text and originalText)
+    const drawing = JSON.stringify({ elements: [{ id: "t", type: "text", text: input, originalText: input }] });
+    const drawingNext = renamed("drawing", drawing).next;
+    const el = drawingNext ? JSON.parse(drawingNext).elements[0] : null;
+    expect(el?.text, `${c.name} (drawing text)`).toBe(want);
+    expect(el?.originalText, `${c.name} (drawing originalText)`).toBe(want);
+  }
+});

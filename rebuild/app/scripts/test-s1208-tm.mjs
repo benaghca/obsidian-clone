@@ -83,11 +83,20 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '>\t  [[Target]]',
     '>\t [[Target]]',
     '',
+    '> QuoteGap',
+    '>',
+    '    > [[Target]]',
+    '[[Target]]',
+    '',
     '    [[Renamed]] ![[Renamed]] [md](Renamed.md)',
     '',
     '> MoveCheck',
     '>',
     '>\t  [[Renamed]]',
+    '',
+    '> MoveGap',
+    '>',
+    '    > [[Renamed]]',
     '',
     '<div>',
     '[[Renamed]]',
@@ -133,9 +142,18 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '>\t  [[Target]]',
     '>\t [[Target|q]]',
     '',
+    '> QuoteGap',
+    '>',
+    '    > [[Target]]',
+    '[[Target|gap]]',
+    '',
     '> MoveCheck',
     '>',
     '>\t  [[Renamed]]',
+    '',
+    '> MoveGap',
+    '>',
+    '    > [[Renamed]]',
     '<div>',
     '[[Target#Part|a]]',
     '[[Renamed]]',
@@ -161,9 +179,18 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '>\t  [[Target]]',
     '>\t [[Target|q]]',
     '',
+    '> QuoteGap',
+    '>',
+    '    > [[Target]]',
+    '[[Target|gap]]',
+    '',
     '> MoveCheck',
     '>',
     '>\t  [[Renamed]]',
+    '',
+    '> MoveGap',
+    '>',
+    '    > [[Renamed]]',
     '<pre>',
     '![[Target]]',
     '![[Renamed]]',
@@ -250,13 +277,13 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
   await press('Enter');
 
   // Count:
-  // Notes.md: 1 (frontmatter) + 3 (See line) + 1 (Para 4sp) + 1 (list 5sp) + 1 (quote 4sp) + 1 (quote tab+1sp) + 1 (div blank) + 1 (Para2 span) + 1 (Inline span) = 11
-  // Board.canvas: 3 (quote tab+1sp + live [[Target#Part|shown]] and ![[Target#^blk]])
-  // Sketch.excalidraw: 4 (text + originalText: quote tab+1sp + live [[Target|card]])
-  // Total = 18 links in 3 files.
+  // Notes.md: 1 (frontmatter) + 3 (See line) + 1 (Para 4sp) + 1 (list 5sp) + 1 (quote 4sp) + 1 (quote tab+1sp) + 1 (QuoteGap tail) + 1 (div blank) + 1 (Para2 span) + 1 (Inline span) = 12
+  // Board.canvas: 4 (quote tab+1sp + QuoteGap tail + live [[Target#Part|shown]] and ![[Target#^blk]])
+  // Sketch.excalidraw: 6 (text + originalText: quote tab+1sp + QuoteGap tail + live [[Target|card]])
+  // Total = 22 links in 3 files.
   const asked = await until(() => run(() => document.querySelector('.modal-content')?.textContent?.includes('Update ')));
   const question = await run(() => document.querySelector('.modal-content')?.textContent ?? '');
-  check(asked && question.includes('Update 18 links in 3 files'), `dialog counts only live links outside indented code and HTML blocks (${question})`);
+  check(asked && question.includes('Update 22 links in 3 files'), `dialog counts only live links outside indented code and HTML blocks (${question})`);
   await button('Update');
 
   const expectedNote = [
@@ -292,11 +319,20 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '>\t  [[Target]]',
     '>\t [[Renamed]]',
     '',
+    '> QuoteGap',
+    '>',
+    '    > [[Target]]',
+    '[[Renamed]]',
+    '',
     '    [[Renamed]] ![[Renamed]] [md](Renamed.md)',
     '',
     '> MoveCheck',
     '>',
     '>\t  [[Renamed]]',
+    '',
+    '> MoveGap',
+    '>',
+    '    > [[Renamed]]',
     '',
     '<div>',
     '[[Renamed]]',
@@ -335,6 +371,7 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
 
   const expectedCard = cardText
     .replace('>\t [[Target|q]]', '>\t [[Renamed|q]]')
+    .replace('[[Target|gap]]', '[[Renamed|gap]]')
     .replace('live [[Target#Part|shown]] ![[Target#^blk]]', 'live [[Renamed#Part|shown]] ![[Renamed#^blk]]');
   check(await until(async () => {
     const raw = await read('TM/Board.canvas');
@@ -345,6 +382,7 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
 
   const expectedDraw = drawText
     .replace('>\t [[Target|q]]', '>\t [[Renamed|q]]')
+    .replace('[[Target|gap]]', '[[Renamed|gap]]')
     .replace('[[Target|card]]', '[[Renamed|card]]');
   check(await until(async () => {
     const raw = await read('TM/Sketch.excalidraw');
@@ -384,6 +422,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
       && text.includes('>\t  [[Target]]\n>\t [[Archive/Renamed]]')
       && text.includes('    [[Renamed]] ![[Renamed]] [md](Renamed.md)')
       && text.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && text.includes('> MoveGap\n>\n    > [[Renamed]]')
+      && text.includes('> QuoteGap\n>\n    > [[Target]]\n[[Archive/Renamed]]')
       && text.includes('<div>\n[[Renamed]]\n</div>')
       && text.includes('<div>\n\n[[Archive/Renamed]]\n\n</div>');
   }, 100), `move updated relative links in Notes.md and preserved protected Renamed links (${await read('TM/Notes.md')})`);
@@ -396,6 +436,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
       && text.includes('    [[Renamed]]')
       && text.includes('>\t  [[Target]]\n>\t [[Archive/Renamed|q]]')
       && text.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && text.includes('> MoveGap\n>\n    > [[Renamed]]')
+      && text.includes('> QuoteGap\n>\n    > [[Target]]\n[[Archive/Renamed|gap]]')
       && text.includes('<div>\n[[Target#Part|a]]\n[[Renamed]]\n</div>')
       && text.includes('live [[Archive/Renamed#Part|shown]] ![[Archive/Renamed#^blk]]');
   }, 100), `move updated live links in Board.canvas and preserved protected Renamed links (${await read('TM/Board.canvas')})`);
@@ -406,6 +448,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     const ok = (s) => s.includes('    [[Renamed]]')
       && s.includes('>\t  [[Target]]\n>\t [[Archive/Renamed|q]]')
       && s.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && s.includes('> MoveGap\n>\n    > [[Renamed]]')
+      && s.includes('> QuoteGap\n>\n    > [[Target]]\n[[Archive/Renamed|gap]]')
       && s.includes('<pre>\n![[Target]]\n![[Renamed]]\n</pre>')
       && s.includes('[[Archive/Renamed|card]]');
     return ok(el.text) && ok(el.originalText);

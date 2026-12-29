@@ -95,3 +95,45 @@ Addresses the independent review in `REVIEW_TM_r1.md` (1 SHOULD-FIX and all 3 NI
 
 - Fix r2 alone (against `858e8ad0`, excluding notes/findings): **7 files changed, 372 insertions, 54 deletions (net +318 lines)** (`internal.ts` +37/-20, `parse.rs` +140/-19, tests/fixtures/script +195/-15).
 - Cumulative against `2124a550` (excluding task brief, notes, and findings): **10 files changed, 1,306 insertions, 105 deletions (net +1,201 lines)**.
+
+## Fix r3
+
+Addresses the independent review in `REVIEW_TM_r2.md` (1 SHOULD-FIX swept across the whole CommonMark container/lazy/indented-code boundary class in both TS and Rust, plus all 3 NITs).
+
+### What changed
+
+| Item | Files | Details |
+|---|---|---|
+| SHOULD-FIX (class sweep): Enforce CommonMark 0.31.2 container, quote, list, lazy-continuation, and indented-code boundaries in both TS and Rust | `rebuild/app/src/links/internal.ts`, `rebuild/app/src-tauri/src/index/parse.rs` | Enforced the 0–3 column container boundary on **both** opening and continuing blockquotes (fixing `> Introduction\n>\n    > [[Old]]` and tab/nested-quote/list-nested-quote variants, as well as fenced blocks inside quotes closed by 4-column-indented `>`). Tightened lazy-continuation list interruption to check only the exact failed container `boxes[matched.n]` and require matching list delimiter (`-`/`+`/`*`/`.`/`)`) for sibling items (so non-interrupting markers like `2. lazy` or empty `-` after a dropped quote, or `+` / `2)` after a mismatched list, stay lazy per CommonMark 5.2–5.3; also handles leading-zero `01.` start=1). Tightened closing code fence trailing whitespace to ASCII spaces/tabs only per CommonMark 4.5. |
+| NIT 3: Linear `matchPrefix` whitespace scanning for deep list continuations | `rebuild/app/src/links/internal.ts`, `rebuild/app/src-tauri/src/index/parse.rs` | Replaced per-item `indentOf`/`indent_of` rescans in `matchPrefix`/`match_prefix` with single-pass `scanSpace`/`scan_space` cached per quote segment, making deep nested list continuations strictly O(n) in both TS and Rust. |
+| NIT 1: Exercise `FenceReader` in Rust deep-bullet performance test | `rebuild/app/src-tauri/src/index/tests.rs` | Added a fenced block and an 8,000-space deep list continuation line to `Deep.md` in `blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast` so `has_fence` is true and `FenceReader` actually scans both the 4,000 bullets and the deep continuation line (and added the same deep continuation line in `internal.test.ts`). |
+| NIT 2: Retain generated tab/mixed variations wherever `vary()` produces tabs | `rebuild/app/src/links/internal.test.ts` | Replaced the `/^[ \t]/` pre-guard with checking whether `vary()` actually produced tabs (restoring tab/mixed coverage for `quote then list`, `quote, list, quote`, and `indented code inside a blockquote`), tracking whether `bump()` ran so column-preserving `>\t` variants check CommonMark column-equivalence while bumped rows still cross-check `@lezer/markdown`. |
+| Shared parity regressions + Chromium end-to-end coverage | `rebuild/app/src/links/surface.test.ts`, `rebuild/app/fixtures/parity/links.json`, `rebuild/app/scripts/test-s1208-tm.mjs` | Added one shared CommonMark boundary parity regression in `surface.test.ts` exercising 7 variant groups (4-space/tab/space+tab before and after `>`, opening and continuation lines, nested quotes, nested quotes+lists, lazy continuations, and quote-fence closure) identically across notes (`rewriteLinks`), canvas text cards (`surfaceChange("canvas", ...)`), and drawing text (`surfaceChange("drawing", ...)`). Added 6 matching TS/Rust parity cases to `fixtures/parity/links.json`, and added `QuoteGap` / `MoveGap` (`    > [[Target]]`, `    > [[Renamed]]`) across all three surfaces in `scripts/test-s1208-tm.mjs`. |
+
+### Pre-fix reproduction on `2ab15a23` and post-fix verification
+
+- **Pre-fix on `2ab15a23` (before editing production code, run via `gheavy`):**
+  - Focused Vitest (`internal.test.ts`, `surface.test.ts`, `parity.test.ts`): **7 failed** — `surface.test.ts` rewrote `    > [[Old]]` to `    > [[New]]` after `> Introduction\n>`; `parity.test.ts` failed all 5 new `links.json` cases (`four spaces before quote marker...` got `[]` vs `["Yes"]`, `tab before quote marker...` got `[]` vs `["Yes"]`, `nested quote fence...` got `["No", "Yes2"]` vs `["Yes1", "Yes2"]`, `list-nested quote fence...` got `[]` vs `["Yes1", "Yes2"]`, `non-interrupting list markers...` got `[]` vs `["Yes1", "Yes2", "Yes3", "Yes4"]`).
+  - Rust tests (`cargo test --offline -- index::parity::corpus index::tests::blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast`): **1 failed** — `index::parity::corpus` failed the exact same 5 new `links.json` cases with identical mismatches.
+- **Post-fix (all run offline, one at a time, through `~/workspaces/remote/bc-share/grove-1208/gheavy`):**
+  - Focused Vitest (`internal.test.ts`, `surface.test.ts`, `parity.test.ts`): **3 files passed, 523 tests passed** (205ms).
+  - `npx tsc --noEmit`: PASS.
+  - Rust index tests (`CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tm cargo test --offline index::`): **94 passed, 0 failed** (4 ignored benchmarks, 17.29s), including `index::parity::corpus` and `blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast`.
+  - Full Vitest (`npx vitest run`): **178 files passed, 3,361 tests passed**.
+  - Full `npm test`: passed all unit tests (Vitest 178/178, 3,361/3,361) and early browser scripts up to the pre-existing `scripts/test-canvas-navigation.mjs` `Shift+1 fits the focused canvas` focus/timing failure (unrelated to links/parsing, as noted in `REVIEW_TM_r2.md`). Restored tracked `rebuild/round23-shots/grove-canvas.png` via `git checkout --`.
+  - Affected headless Chromium scripts (all PASS): `test-s1208-tm.mjs` (22 live links across Notes.md, Board.canvas, Sketch.excalidraw on rename + drag-move), `test-s1208-tl.mjs`, `test-s1208-tk.mjs`, `test-s1208-ti.mjs`, `test-s1208-sk.mjs`, `test-links-embeds-edge.mjs`, `test-links-embeds-edge-browser.mjs`, `test-table-links.mjs`, `test-relative-links.mjs`, `test-property-links.mjs`.
+  - `git diff --check 2124a550`: PASS.
+
+### Real Tauri app check (Fix r3)
+
+- Rebuilt `/mnt/build/cargo/grove-s1208-tm/debug/grove` (`cargo build --offline`, `CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tm`).
+- Ran inside a fresh private headless sway (`XDG_RUNTIME_DIR=/tmp/grove-s1208-tm-r3-run`, `WAYLAND_DISPLAY=wayland-1`, `VAULT=/tmp/grove-s1208-tm-r3-vault`, 1600×1000, never touching Chris's real display), driven with real Wayland virtual-pointer hover/clicks/right-clicks/drag (`zwlr_virtual_pointer_v1`) and real keyboard typing (`wtype`).
+- Verified Backlinks on `TM/Alpha.md` showed `10 backlinks` (skipping `> [[Alpha]]` inside the quote fence while including `> [[Alpha]]` after `    > not quote` closed that fence and `    [[Alpha]]` in the lazy continuation after `> 1. item` / `2. lazy`).
+- Opened `TM/Board.canvas` and `TM/Sketch.excalidraw` side by side (context menus opened instantly), renamed `TM/Alpha.md` → `Beta.md` (`"Update 13 links in 3 files to point at the new name?"`), clicked **Update**, and verified on disk and visually that live links updated across `Welcome.md`, `TM/Board.canvas`, and `TM/Sketch.excalidraw` while `    > [[Alpha]]`, `>\t  [[Alpha]]`, fenced `> [[Alpha]]`, and `<div>\n[[Alpha]]\n</div>` stayed untouched (preserving indent-2 `.canvas` JSON and single-line `.excalidraw` JSON).
+- Dragged `TM/Beta.md` onto `TM/Archive` with `newLinkFormat: "relative"`, verified live links updated to `TM/Archive/Beta` / `Archive/Beta` across all three files while `> MoveGap\n>\n    > [[Beta]]` stayed untouched.
+- Pressed `Ctrl+O` → `Welcome` (Quick Switcher), clicked the left split (`TM/Archive/Beta.md`), typed `Fix r3 verified.`, quit cleanly via `swaymsg kill`, restarted Grove to confirm `Fix r3 verified.` and open splits persisted (`8 backlinks`, `7 words / 47 characters`, zero crashes), and stopped sway, Vite, and the app.
+
+### Size (Fix r3)
+
+- Fix r3 alone (against `2ab15a23`, excluding notes/findings): **7 files changed, 464 insertions, 220 deletions (net +244 lines)** (`internal.ts` +100/-98 = +2 net, `parse.rs` +86/-98 = -12 net, tests/fixtures/script +278/-24).
+- Cumulative against `2124a550` (excluding task brief, notes, and findings): **10 files changed, 1,629 insertions, 184 deletions (net +1,445 lines)**.

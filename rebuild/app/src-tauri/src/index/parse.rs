@@ -99,14 +99,15 @@ enum Container {
     Quote,
     Item {
         extra: usize,
-        ordered: bool,
+        marker: u8,
         blank_first: bool,
     },
 }
 
 /// Container-aware CommonMark fenced-code reader matching `markdownBlockReader` in
-/// `src/links/internal.ts`: skips fences nested inside lists and blockquotes, including
-/// lazy paragraph continuations, and closes unclosed fences when their container ends.
+/// `src/links/internal.ts`: skips fences nested inside lists and blockquotes, enforces the
+/// CommonMark three-column container boundary on both opening and continuing blockquotes,
+/// tracks lazy paragraph continuations, and closes unclosed fences when their container ends.
 #[derive(Default)]
 struct FenceReader {
     boxes: Vec<Container>,
@@ -121,7 +122,8 @@ impl FenceReader {
             if matched.n == depth {
                 if matched.indent - matched.col <= 3 {
                     if let Some((m, n, rest)) = fence_marker(matched.text) {
-                        if m == marker && n >= len && rest.trim().is_empty() {
+                        if m == marker && n >= len && rest.bytes().all(|b| b == b' ' || b == b'\t')
+                        {
                             self.fence = None;
                             self.paragraph = false;
                         }
@@ -148,15 +150,16 @@ impl FenceReader {
     }
 
     fn match_prefix<'a>(&self, line: &'a str) -> PrefixMatch<'a> {
+        let bytes = line.as_bytes();
         let (mut pos, mut col, mut n) = (0usize, 0usize, 0usize);
+        let (mut ws_end, mut ws_col) = scan_space(line, 0, 0);
         for b in &self.boxes {
             match *b {
                 Container::Item {
                     extra, blank_first, ..
                 } => {
                     let need = col + extra;
-                    let (indent, rest) = indent_of(&line[pos..], col);
-                    if rest.is_empty() {
+                    if ws_end == bytes.len() {
                         if blank_first {
                             break;
                         }
@@ -166,7 +169,7 @@ impl FenceReader {
                         col = nc.max(need);
                         continue;
                     }
-                    if indent >= need {
+                    if ws_col >= need {
                         n += 1;
                         let (np, nc) = advance_to(line, pos, col, need);
                         pos = np;
@@ -176,22 +179,24 @@ impl FenceReader {
                     break;
                 }
                 Container::Quote => {
-                    let Some((np, nc)) = take_quote(line, pos, col, false) else {
+                    if bytes.get(ws_end) != Some(&b'>') || ws_col - col > 3 {
                         break;
-                    };
+                    }
+                    let (np, nc) = advance_to(line, ws_end + 1, ws_col + 1, ws_col + 2);
                     pos = np;
                     col = nc;
+                    (ws_end, ws_col) = scan_space(line, pos, col);
                     n += 1;
                 }
             }
         }
-        let (indent, text) = indent_of(&line[pos..], col);
+        let blank = ws_end == bytes.len();
         PrefixMatch {
             n,
             pos,
             col,
-            indent,
-            text,
+            indent: if blank { ws_col.max(col) } else { ws_col },
+            text: if blank { "" } else { &line[ws_end..] },
         }
     }
 
@@ -200,15 +205,16 @@ impl FenceReader {
         let mut fail_at = 0usize;
         loop {
             let edge = col;
-            let (indent, rest) = indent_of(&line[pos..], col);
-            if rest.is_empty() {
+            let (ws_end, ws_col) = scan_space(line, pos, col);
+            if ws_end == line.len() {
                 self.paragraph = false;
                 return false;
             }
-            if indent - edge > 3 {
+            if ws_col - edge > 3 {
                 self.paragraph = carried;
                 return false;
             }
+            let rest = &line[ws_end..];
             if let Some((marker, len, info)) = fence_marker(rest) {
                 if !(marker == b'`' && info.contains('`')) {
                     self.fence = Some((marker, len, self.boxes.len()));
@@ -220,8 +226,9 @@ impl FenceReader {
                 self.paragraph = false;
                 return false;
             }
-            if let Some((np, nc)) = take_quote(line, pos, col, true) {
+            if rest.starts_with('>') {
                 self.boxes.push(Container::Quote);
+                let (np, nc) = advance_to(line, ws_end + 1, ws_col + 1, ws_col + 2);
                 pos = np;
                 col = nc;
                 carried = false;
@@ -233,9 +240,8 @@ impl FenceReader {
             }
             if let Some(&ch) = rest.as_bytes().first() {
                 if matches!(ch, b'-' | b'*' | b'_') {
-                    let text_start = line.len() - rest.len();
-                    if !(ch == fail_ch && text_start < fail_at) {
-                        match thematic_end(line, text_start) {
+                    if !(ch == fail_ch && ws_end < fail_at) {
+                        match thematic_end(line, ws_end) {
                             Ok(()) => {
                                 self.paragraph = false;
                                 return false;
@@ -248,37 +254,33 @@ impl FenceReader {
                     }
                 }
             }
-            let Some((mlen, ordered)) = list_marker(rest) else {
+            let Some(m) = list_marker(rest) else {
                 self.paragraph = carried || !is_link_ref(rest);
                 return false;
             };
-            if carried && !breaking_bullet(rest, false) && !breaking_ordered(rest, false) {
+            if carried && !can_interrupt_list(&m, None) {
                 self.paragraph = true;
                 return false;
             }
-            let bytes = line.as_bytes();
-            let mut at = pos;
-            while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
-                at += 1;
-            }
-            let after_col = indent + mlen;
-            let (after_indent, after_rest) = indent_of(&line[at + mlen..], after_col);
+            let after_col = ws_col + m.len;
+            let (after_end, after_indent) = scan_space(line, ws_end + m.len, after_col);
             let basic = after_col + 1;
-            let content = if after_rest.is_empty() || after_indent >= after_col + 5 {
+            let blank = after_end == line.len();
+            let content = if blank || after_indent >= after_col + 5 {
                 basic
             } else {
                 after_indent
             };
             self.boxes.push(Container::Item {
                 extra: content - edge,
-                ordered,
-                blank_first: after_rest.is_empty(),
+                marker: m.marker,
+                blank_first: blank,
             });
-            if after_rest.is_empty() {
+            if blank {
                 self.paragraph = false;
                 return false;
             }
-            let (np, nc) = advance_to(line, at + mlen, after_col, content);
+            let (np, nc) = advance_to(line, ws_end + m.len, after_col, content);
             pos = np;
             col = nc.max(content);
             carried = false;
@@ -296,16 +298,11 @@ impl FenceReader {
         if is_atx(text) || is_fence(text) || text.starts_with('>') {
             return true;
         }
-        let in_bullet = self
-            .boxes
-            .iter()
-            .any(|b| matches!(b, Container::Item { ordered: false, .. }));
-        let in_ordered = self
-            .boxes
-            .iter()
-            .any(|b| matches!(b, Container::Item { ordered: true, .. }));
-        breaking_bullet(text, in_bullet)
-            || breaking_ordered(text, in_ordered)
+        let sibling_marker = match self.boxes.get(matched.n) {
+            Some(Container::Item { marker, .. }) => Some(*marker),
+            _ => None,
+        };
+        list_marker(text).is_some_and(|m| can_interrupt_list(&m, sibling_marker))
             || is_thematic(text)
     }
 }
@@ -318,18 +315,17 @@ struct PrefixMatch<'a> {
     text: &'a str,
 }
 
-fn indent_of(text: &str, mut col: usize) -> (usize, &str) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
+fn scan_space(line: &str, mut pos: usize, mut col: usize) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    while pos < bytes.len() {
+        match bytes[pos] {
             b' ' => col += 1,
             b'\t' => col += 4 - (col % 4),
             _ => break,
         }
-        i += 1;
+        pos += 1;
     }
-    (col, &text[i..])
+    (pos, col)
 }
 
 fn advance_to(line: &str, mut pos: usize, mut col: usize, goal: usize) -> (usize, usize) {
@@ -347,26 +343,6 @@ fn advance_to(line: &str, mut pos: usize, mut col: usize, goal: usize) -> (usize
         pos += 1;
     }
     (pos, col)
-}
-
-fn take_quote(line: &str, pos: usize, col: usize, opening: bool) -> Option<(usize, usize)> {
-    let bytes = line.as_bytes();
-    let (mut i, mut c, mut used) = (pos, col, 0usize);
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        let w = if bytes[i] == b'\t' { 4 - (c % 4) } else { 1 };
-        if opening && used + w > 3 {
-            return None;
-        }
-        used += w;
-        c += w;
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'>') {
-        return None;
-    }
-    i += 1;
-    c += 1;
-    Some(advance_to(line, i, c, c + 1))
 }
 
 fn fence_marker(text: &str) -> Option<(u8, usize, &str)> {
@@ -526,49 +502,61 @@ fn is_link_ref(text: &str) -> bool {
     inner[end + 1..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
-fn list_marker(text: &str) -> Option<(usize, bool)> {
+struct ListMarker {
+    len: usize,
+    marker: u8,
+    start_one: bool,
+    empty: bool,
+}
+
+fn list_marker(text: &str) -> Option<ListMarker> {
     let bytes = text.as_bytes();
     let &first = bytes.first()?;
     if matches!(first, b'-' | b'+' | b'*') {
-        return matches!(bytes.get(1), None | Some(b' ' | b'\t')).then_some((1, false));
+        if !matches!(bytes.get(1), None | Some(b' ' | b'\t')) {
+            return None;
+        }
+        let empty = bytes
+            .get(2..)
+            .is_none_or(|rest| rest.iter().all(|&b| b == b' ' || b == b'\t'));
+        return Some(ListMarker {
+            len: 1,
+            marker: first,
+            start_one: false,
+            empty,
+        });
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if !(1..=9).contains(&digits) {
         return None;
     }
-    if !matches!(bytes.get(digits), Some(b'.' | b')')) {
+    let &delim = bytes.get(digits)?;
+    if delim != b'.' && delim != b')' {
         return None;
-    }
-    matches!(bytes.get(digits + 1), None | Some(b' ' | b'\t')).then_some((digits + 1, true))
-}
-
-fn breaking_bullet(text: &str, in_bullet: bool) -> bool {
-    let bytes = text.as_bytes();
-    if !matches!(bytes.first(), Some(b'-' | b'+' | b'*')) {
-        return false;
-    }
-    if !matches!(bytes.get(1), None | Some(b' ' | b'\t')) {
-        return false;
-    }
-    in_bullet || bytes.get(2..).is_some_and(|rest| rest.iter().any(|&b| b != b' ' && b != b'\t'))
-}
-
-fn breaking_ordered(text: &str, in_ordered: bool) -> bool {
-    let bytes = text.as_bytes();
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    if !(1..=9).contains(&digits) || !matches!(bytes.get(digits), Some(b'.' | b')')) {
-        return false;
     }
     let after = digits + 1;
     if !matches!(bytes.get(after), None | Some(b' ' | b'\t')) {
-        return false;
+        return None;
     }
-    if in_ordered {
+    let nz = bytes[..digits].iter().take_while(|&&b| b == b'0').count();
+    let start_one = digits - nz == 1 && bytes[nz] == b'1';
+    let empty = bytes[after..].iter().all(|&b| b == b' ' || b == b'\t');
+    Some(ListMarker {
+        len: after,
+        marker: delim,
+        start_one,
+        empty,
+    })
+}
+
+fn can_interrupt_list(m: &ListMarker, sibling_marker: Option<u8>) -> bool {
+    if sibling_marker == Some(m.marker) {
         return true;
     }
-    digits == 1
-        && bytes[0] == b'1'
-        && bytes[after..].iter().any(|&b| b != b' ' && b != b'\t')
+    if m.empty {
+        return false;
+    }
+    matches!(m.marker, b'-' | b'+' | b'*') || m.start_one
 }
 
 fn blank_inline_code(line: &str) -> std::borrow::Cow<'_, str> {
