@@ -87,7 +87,7 @@ Addresses both SHOULD-FIX items and all four NITs from `REVIEW_TN_r1.md` (agains
 - Affected browser suites: `test-table-links.mjs`, `test-s1208-th.mjs`, `test-s1208-sy.mjs`, `test-s1208-su.mjs`, `test-s1208-tj.mjs`, `test-s1208-ta.mjs`, `test-links-embeds-edge-browser.mjs`, `test-reading-blocks.mjs`, `test-canvas-editing.mjs`, `test-canvas-cards.mjs`: **all passed**.
 - Note on full `npm test`: ran `vitest run` (3346/3346 passed) and all earlier browser scripts through `test-ribbon.mjs`, then stopped on `test-canvas-navigation.mjs` (`Shift+1 fits the focused canvas`, reproducible on its own; this branch touches none of `canvas/navigation.ts`, `pane.ts`, or `workspace.ts`). All modified tracked fixture screenshots (`rebuild/round23-shots/`, `rebuild/round24-shots/`) were restored cleanly.
 - Real Tauri app (`CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tn`, `npx vite build && cargo build --offline --features custom-protocol`) verified inside private headless sway (`/tmp/grove-s1208-tn-r2-vault`, `/tmp/grove-s1208-tn-run`, `/tmp/grove-s1208-tn-shots`) with real Wayland hover, clicks, right-clicks, and typing via `vinput.py`:
-  - Right-clicking embedded task checkbox on `- [ ] ![[SubTask]]` and inside `Embedded Callout` opens menu without toggling host or embedded task; right-clicking plain task checkbox opens menu while staying visually unchecked (catching and fixing a WebKitGTK visual `.checked` flip via `click`/`change` guards on `CheckboxWidget`); left-clicking embedded task toggles only `SubTask.md`.
+  - Right-clicking embedded task checkbox on `- [ ] ![[SubTask]]` lets `contextmenu` bubble without toggling host or embedded task (standalone `NoteEmbedWidget` has no editor context menu of its own), and inside `Embedded Callout` opens the callout menu without toggling either document; right-clicking plain task checkbox opens menu while staying visually unchecked (catching and fixing a WebKitGTK visual `.checked` flip via `click`/`change` guards on `CheckboxWidget`); left-clicking embedded task toggles only `SubTask.md`.
   - Externally creating and deleting `LinkTarget.md` on disk immediately updates `[[LinkTarget]]` and `[Target](LinkTarget.md)` in `TableLinks.md` (`r2-03` -> `r2-04` -> `r2-05`).
   - `Ctrl+A` -> click cell -> `Escape` -> click outside leaves zero stale WebKitGTK selection highlight (`r2-06-webkit-sel-clean.png`).
   - Double-clicking `WideBoard.canvas` wide table card, clicking `w0a`, tabbing 7x to `w0h`, and typing `Z` scrolls `Col8`/`w0h` horizontally into view without shifting the board and saves valid Obsidian JSON Canvas (`r2-10-wide-card-tab.png`).
@@ -97,3 +97,50 @@ Addresses both SHOULD-FIX items and all four NITs from `REVIEW_TN_r1.md` (agains
 
 - Fix r2 delta from `f144abbc` (code + tests): 6 files changed, +435 / -85 lines (production code in `src/editor/`: +50 / -10, net +40).
 - Total TN code + test changes from `05964233` (excluding findings and notes docs): 10 files changed, +1067 / -70 lines (production code in `src/editor/`: +283 / -66, net +217).
+
+## Fix r3
+
+Addresses the BLOCKER regression in `test-s1208-ss.mjs:75`, the SHOULD-FIX investigation in `test-table-links.mjs:280`, and both optional test-only NITs from `REVIEW_TN_r2.md` (starting from `9873d587`).
+
+### What changed in r3
+
+| Item | File(s) | Summary |
+|---|---|---|
+| BLOCKER: Restore table navigation undo while keeping command isolation | `rebuild/app/src/editor/tables.ts` | In `editTable`, apply `annotations: isolateHistory.of("full")` only when `done.table !== found.table` (structural/formatting table commands — row/column add/delete/move/duplicate, align, sort, clear cell, and `Tab`/`Enter` appending a new row). Pure cell-to-cell navigation (`done.table === found.table`, e.g. `Tab` between existing cells) no longer inserts an isolated whitespace-only re-pad undo step ahead of immediate typing, so `Insert table` -> `A` -> `Tab` -> `B` undoes cleanly in 3 steps (`B`, `A`, table) and redoes cleanly in 3 steps (empty table, `A`, `B`), while `Insert table`, `Insert callout`, and all table commands remain isolated from adjacent typing. No assertions in `test-s1208-ss.mjs` were changed. |
+| SHOULD-FIX: Prevent `cellInView` oversized-cell horizontal yank (root cause of intermittent `test-table-links.mjs:280`) | `rebuild/app/src/editor/tables.ts` | Investigation showed no typed text was ever lost on `Escape`: in `test-table-links.mjs`, after `Tab` moved into oversized col D (wider than `.cm-table-widget`), TN's faster incremental `Tab` allowed `openInC(3)` to set `scrollLeft` before `Tab`'s deferred rAF `cellInView` ran. Native `cell.scrollIntoView({ inline: "nearest" })` then scrolled `.cm-table-widget` right by 58 px to align oversized col D's left edge (`498` -> `440`), pushing col C (`392..440`) outside `.cm-table-widget` (`wLeft: 440`) so `click(rightEdge(cell(3, 3)))` missed col C and typed `[[` into the already-open cell, leaving row 3 col C empty (`""`). Unified `cellInView` across notes and canvas cards to use the oversized-cell-safe `scrollAxis` helper (on `.cm-table-widget` horizontally and `.view-content` / `.canvas-node-content` vertically, preserving `y === "center"`): off-screen oversized cells still scroll their start into view, while already-visible oversized cells are never yanked off-screen. |
+| Regression tests & r2 NITs | `rebuild/app/src/editor/tables.test.ts`, `rebuild/app/scripts/test-s1208-tn.mjs` | Added unit regressions in `tables.test.ts` covering `Insert table` + `A` + `Tab` + `B` (3 undos / 3 redos), `Tab` adding a new row + immediate typing, and `Insert callout` + immediate typing undo/redo. Added deterministic same-frame `Tab` + `cellInView` race and off-screen oversized-cell `Tab` regressions in `test-s1208-tn.mjs`. Removed unused `menuState` helper and asserted embedded-document preservation on the embedded-callout right-click check (`REVIEW_TN_r2.md` NITs). |
+
+### Before-fix proof on `9873d587`
+
+- `node scripts/test-s1208-ss.mjs`: **FAILED** at line 75 (`three Ctrl+Z take the table away ("|  |  |\n| --- | --- |\n|  |  |")`).
+- `npx vitest run src/editor/tables.test.ts` (with new regression test): **1 failed** (`expected '| A   |     |\n| --- | --- |\n|     |     |' to be '| A |  |\n| --- | --- |\n|  |  |'`), 24 passed.
+- `CHECK_SOFT=1 node scripts/test-s1208-tn.mjs` (with new deterministic race test): **2 checks failed**:
+  - `deferred cellInView after Tab into oversized col D does not yank col C off-screen ({"c3Left":392,"c3Right":440,"wLeft":440,"wRight":1172,"inView":false})`
+  - `clicking col C after Tab into oversized col D writes and preserves [[]] on Escape ("")`
+
+### Tests run for Fix r3 (all through `gheavy`, one at a time)
+
+- `git diff --check 434a098a`: clean.
+- `npx tsc --noEmit`: clean.
+- Full `npx vitest run`: **178 files, 3363 tests passed** (including focused undo tests in `tables.test.ts`).
+- `node scripts/test-s1208-ss.mjs`: **all passed** (`three Ctrl+Z take the table away ("")`, `Ctrl+Shift+Z brings the table back ("|  |  |\n| --- | --- |\n|  |  |")`, `two more Ctrl+Shift+Z bring the typing back ("| A   | B    |\n| --- | --- |\n|     |     |")`).
+- `node scripts/test-s1208-tn.mjs`: **39/39 passed** (including `deferred cellInView`: `c3Left: 450, c3Right: 498, wLeft: 440, inView: true`, `row3ColC === "[[]]"`, and `Tab into off-screen oversized col D`: `dLeft: 440, wLeft: 440, scrollLeft: 2362`).
+- `node scripts/test-table-links.mjs`: **5/5 consecutive runs passed** in one batched gated command (10/10 total runs including pre-fix repro batch).
+- Affected suites `node scripts/test-s1208-su.mjs` and `node scripts/test-s1208-th.mjs`: **all passed**.
+- Real Tauri app (`CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tn`, `npx vite build && cd src-tauri && cargo build --offline --features custom-protocol`) verified inside private headless sway (`/tmp/grove-s1208-tn-r3-vault`, `/tmp/grove-s1208-tn-run`, `/tmp/grove-s1208-tn-shots`) with real Wayland hover, clicks, right-clicks, and typing via `vinput.py`:
+  - `TableUndo.md`: `Insert table` -> `A` -> `Tab` -> `B` (`| A   | B    |\n| --- | --- |\n|     |     |`) -> 3x `Ctrl+Z` (`""`) -> 1x `Ctrl+Shift+Z` (`|  |  |\n| --- | --- |\n|  |  |`) -> 2x `Ctrl+Shift+Z` (`| A   | B    |\n| --- | --- |\n|     |     |`) (`r3-01`–`r3-05`).
+  - Right-click cell -> hover `Column` submenu -> click `Add column to the right` -> immediately type `NewCol` -> 1st `Ctrl+Z` undoes `NewCol` while keeping the new column -> 2nd `Ctrl+Z` undoes the new column (`r3-06`, `r3-06b`, `r3-06c`).
+  - `CalloutUndo.md`: `Insert callout` -> immediately type `Real body` -> 1st `Ctrl+Z` leaves `> [!NOTE]\n> ` -> 2nd `Ctrl+Z` leaves `""` -> 2x `Ctrl+Shift+Z` restores `> [!NOTE]\n> Real body` (`r3-07`).
+  - `WideTable.md`: click row 2 col A, `Tab` 3x into oversized col D -> aligns col D's start and caret cleanly at `.cm-table-widget`'s left edge (`r3-08-wide-tab-colD.png`), typing `OK` + `Escape` saves cleanly in Obsidian Markdown format.
+  - Private sway, `vinput.py`, and Grove exited cleanly with zero leftover processes.
+
+### Net line change (including Fix r3)
+
+- Fix r3 delta from `9873d587` (code + tests): 3 files changed, +174 / -43 lines (production code in `src/editor/tables.ts`: +28 / -29, net **-1**).
+- Total TN code + test changes from `434a098a` (excluding findings and notes docs): 10 files changed, +1198 / -70 lines (production code in `src/editor/`: +282 / -67, net +215).
+
+### Known gaps (out of scope for TN r3)
+
+- Full-suite baseline failures reproduced identically on `main` `434a098a` (TM): `scripts/test-canvas-navigation.mjs` (`"Shift+1 fits the focused canvas"`) and `scripts/test-ra-day.mjs` (`"a canvas opened in the active pane takes the keyboard"`).
+- Intermittent `src/editor/config.test.ts` (`Enter with several carets keeps a nonbreaking space at every one of them`) previously observed on TM; passed on full Vitest rerun here (178/178 files, 3363/3363 tests).
+- `scripts/test-tabs.mjs` timed out waiting on the shared `gheavy` queue during r2 verification, then passed on TN retry.
