@@ -55,3 +55,45 @@ Code + test changes from `05964233` (excluding findings and notes docs): 7 files
 
 - Closing an edited canvas text card directly with `Escape` or an outside `pointerdown` while a table cell is open saves the card's text cleanly but skips re-padding the table (documented in `S1208_TN_FINDINGS.md`, "Logged, not fixed", A).
 - WebKitGTK selection-paint clearing (TH-F) is verified visually in the real Tauri app; headless Chromium does not exhibit WebKitGTK's stale `RenderTableCell` paint bug directly, so `test-s1208-tn.mjs` asserts the DOM contract that fixes it (active `<td>` swapped, untouched cells kept intact, DOM selection collapsed).
+
+## Fix r2
+
+Addresses both SHOULD-FIX items and all four NITs from `REVIEW_TN_r1.md` (against `f144abbc`).
+
+### What changed in r2
+
+| Item | File(s) | Summary |
+|---|---|---|
+| SHOULD-FIX 1: Embedded & plain task right-click guard | `rebuild/app/src/editor/render.ts`, `rebuild/app/src/editor/livePreview.ts` | In `render.ts` `widgetDom`, call `e.stopImmediatePropagation()` before `if (e.button !== 0) return;` so non-primary presses on rendered task checkboxes never fall through to `CheckboxWidget`'s own `mousedown` handler (which called `tickLine` on the host note line, e.g. `- [ ] ![[Other]]`), while still letting the separate `contextmenu` event bubble through. In `livePreview.ts` `CheckboxWidget`, guard `mousedown` with `if (e.button !== 0) return;`, allow `contextmenu` through `ignoreEvent`, and prevent native `click`/`change` toggling so WebKitGTK never visually flips a checkbox green on right-click while the Markdown stays `- [ ]`. |
+| SHOULD-FIX 2: Table/callout link-resolution cache invalidation | `rebuild/app/src/editor/render.ts`, `rebuild/app/src/editor/blocks.ts`, `rebuild/app/src/editor/tables.ts` | Added `hasFileRef(text)` (`![`, `[[`, `](`) in `render.ts` and used it in `blocks.ts` (`scan` and `filesChanged` handling) so tables and callouts containing wikilinks or inline Markdown links bump `widget.files` on file creation/deletion/rename. In `tables.ts`, `sync` invalidates cached cells when `syncedFiles !== widget.files`; when only `files` changed (`filesOnly`), only cells matching `hasFileRef(cellText)` (plus any cell left) are repainted, preserving untouched plain cells' DOM nodes. |
+| NIT 1: Canvas wide-table horizontal scroll + zoom | `rebuild/app/src/editor/tables.ts` | Updated `cellInView` inside `.canvas-node-content` to scroll both horizontally (`.cm-table-widget` and `.canvas-node-content`) and vertically using border-box transform scale (`offsetWidth`/`offsetHeight`) and client bounds, while avoiding yanking oversized/multi-line cells out from under clicks or `[[` completion menus in short cards (`test-table-links.mjs`). |
+| NIT 2, 3, 4: Tighter regression coverage | `rebuild/app/src/editor/blocks.test.ts`, `rebuild/app/scripts/test-s1208-tn.mjs` | Added unit test in `blocks.test.ts` for `filesChanged` version bumping on link-bearing tables and callouts; expanded `test-s1208-tn.mjs` to 36 checks covering embedded & plain task right-click/left-click, external link-target create & delete, reference-style Markdown links and outside footnote-context renumbering in single-cell repaint, wide-table horizontal scroll at 1x and zoomed-out (`0.707x`) canvas scale, exact pasted callout line and inner-callout body bounds, and instant menu opening (checked immediately after `mouseReleased` with zero sleep and asserting zero CSS animation/transition duration). |
+
+### Before-fix proof on `f144abbc` (r2 regressions kept, production files at `f144abbc`)
+
+- `npx vitest run src/editor/blocks.test.ts`: **1 failed** (`filesChanged bumps the file version on tables and callouts with wikilinks or markdown links`: `expected 0 to be greater than 0`), 17 passed.
+- `CHECK_SOFT=1 node scripts/test-s1208-tn.mjs`: **8 checks failed** on `f144abbc`, confirming every new regression failed before the fix:
+  - Right-clicking embedded task checkbox toggled host `- [ ] ![[TN/SubTask]]` -> `- [x] ![[TN/SubTask]]`.
+  - Right-clicking plain task checkbox toggled `- [ ] Plain host task` -> `- [x] Plain host task` and opened no menu.
+  - Creating `TN/LinkTarget.md` left untouched `[[TN/LinkTarget]]` and `[Target](TN/LinkTarget.md)` unresolved (`true, true`), and `[Target](TN/LinkTarget.md)` stayed unresolved even after navigating another cell; deleting `TN/LinkTarget.md` left `[[TN/LinkTarget]]` falsely resolved (`false`).
+  - Tabbing to `w0h` in the wide canvas card left `widgetScrollLeft: 0, inViewX: false` at both `scaleX: 1` and `scaleX: 0.707`.
+
+### Tests run for Fix r2 (all through `gheavy`, one at a time)
+
+- `git diff --check 2124a550`: clean.
+- `npx tsc --noEmit`: clean.
+- Full `npx vitest run`: **178 files, 3346 tests passed**.
+- `node scripts/test-s1208-tn.mjs`: **36/36 passed** (300-row Tab median 5 ms; callout menu opened in 5 ms with `instant: true`).
+- Affected browser suites: `test-table-links.mjs`, `test-s1208-th.mjs`, `test-s1208-sy.mjs`, `test-s1208-su.mjs`, `test-s1208-tj.mjs`, `test-s1208-ta.mjs`, `test-links-embeds-edge-browser.mjs`, `test-reading-blocks.mjs`, `test-canvas-editing.mjs`, `test-canvas-cards.mjs`: **all passed**.
+- Note on full `npm test`: ran `vitest run` (3346/3346 passed) and all earlier browser scripts through `test-ribbon.mjs`, then stopped on `test-canvas-navigation.mjs` (`Shift+1 fits the focused canvas`, reproducible on its own; this branch touches none of `canvas/navigation.ts`, `pane.ts`, or `workspace.ts`). All modified tracked fixture screenshots (`rebuild/round23-shots/`, `rebuild/round24-shots/`) were restored cleanly.
+- Real Tauri app (`CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tn`, `npx vite build && cargo build --offline --features custom-protocol`) verified inside private headless sway (`/tmp/grove-s1208-tn-r2-vault`, `/tmp/grove-s1208-tn-run`, `/tmp/grove-s1208-tn-shots`) with real Wayland hover, clicks, right-clicks, and typing via `vinput.py`:
+  - Right-clicking embedded task checkbox on `- [ ] ![[SubTask]]` and inside `Embedded Callout` opens menu without toggling host or embedded task; right-clicking plain task checkbox opens menu while staying visually unchecked (catching and fixing a WebKitGTK visual `.checked` flip via `click`/`change` guards on `CheckboxWidget`); left-clicking embedded task toggles only `SubTask.md`.
+  - Externally creating and deleting `LinkTarget.md` on disk immediately updates `[[LinkTarget]]` and `[Target](LinkTarget.md)` in `TableLinks.md` (`r2-03` -> `r2-04` -> `r2-05`).
+  - `Ctrl+A` -> click cell -> `Escape` -> click outside leaves zero stale WebKitGTK selection highlight (`r2-06-webkit-sel-clean.png`).
+  - Double-clicking `WideBoard.canvas` wide table card, clicking `w0a`, tabbing 7x to `w0h`, and typing `Z` scrolls `Col8`/`w0h` horizontally into view without shifting the board and saves valid Obsidian JSON Canvas (`r2-10-wide-card-tab.png`).
+  - Private sway, `vinput.py`, and Grove exited cleanly on teardown.
+
+### Net line change (including Fix r2)
+
+- Fix r2 delta from `f144abbc` (code + tests): 6 files changed, +435 / -85 lines (production code in `src/editor/`: +50 / -10, net +40).
+- Total TN code + test changes from `05964233` (excluding findings and notes docs): 10 files changed, +1067 / -70 lines (production code in `src/editor/`: +283 / -66, net +217).

@@ -14,7 +14,7 @@ import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
 import { type FootnotePaint, footnotePaintOf, footnotesIn, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, embedChain, hostPos, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, sourceSpan, textPosAt } from "./render";
+import { BlockWidget, decorate, editAt, editButton, embedChain, hasFileRef, hostPos, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, sourceSpan, textPosAt } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -524,8 +524,10 @@ export class TableWidget extends BlockWidget {
         const paint = footnotePaintOf(widget);
         const matched = !paint && view.state.sliceDoc(origin, origin + text.length) === text;
         const chainKey = widget.chain.join("\n");
-        const forceAll = syncedFiles !== widget.files || syncedFnKey !== widget.fnKey || syncedChain !== chainKey;
-        if (!forceAll && syncedText === text) {
+        const filesChanged = syncedFiles !== widget.files;
+        const forceAll = syncedFnKey !== widget.fnKey || syncedChain !== chainKey;
+        const filesOnly = filesChanged && !forceAll && syncedText === text;
+        if (!filesChanged && !forceAll && syncedText === text) {
           // Table markdown is unchanged (e.g. Tab/arrow/click moving between cells): repaint only the cell we just left.
           if (leftCell && leftCell.isConnected && leftCell !== active) {
             const rec = cellRecord(leftCell);
@@ -568,7 +570,7 @@ export class TableWidget extends BlockWidget {
               rec.from = offset + cell.from;
               rec.to = offset + cell.to;
               const cellText = line.slice(cell.from, cell.to);
-              if ((td !== active || !inner) && (forceAll || rec.text !== cellText)) {
+              if ((td !== active || !inner) && (forceAll || (filesChanged && (!filesOnly || hasFileRef(cellText))) || rec.text !== cellText)) {
                 stale.push({ td, rec, cellText, from: rec.from, to: rec.to });
               }
             }
@@ -1440,17 +1442,38 @@ const belowTable = EditorState.transactionFilter.of((tr) => {
 const cellInView = Prec.low(EditorView.scrollHandler.of((view, range, { y }) => {
   const found = tableAt(view.state, range.head);
   if (!found?.top || view.state.field(tableSource, false) === found.from) return false;
-  const table = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-table-widget")].find((dom) => view.posAtDOM(dom) === found.from)?.querySelector("table");
+  const widget = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-table-widget")].find((dom) => view.posAtDOM(dom) === found.from);
+  const table = widget?.querySelector("table");
   // A row just added is not drawn yet: the last one is next to it.
   const row = table && (table.rows[found.cell.row] ?? table.rows[table.rows.length - 1]);
   const cell = row && (row.cells[found.cell.col] ?? row.cells[row.cells.length - 1]);
   if (!cell) return false;
   const card = view.dom.closest<HTMLElement>(".canvas-node-content");
   if (card) {
-    const c = cell.getBoundingClientRect(), s = card.getBoundingClientRect();
-    const scale = card.clientHeight ? s.height / card.clientHeight : 1;
-    if (c.top < s.top) card.scrollTop -= (s.top - c.top) / scale;
-    else if (c.bottom > s.bottom) card.scrollTop += (c.bottom - s.bottom) / scale;
+    const scrollAxis = (box: HTMLElement, axis: "x" | "y") => {
+      const c = cell.getBoundingClientRect(), s = box.getBoundingClientRect();
+      if (axis === "y") {
+        const scale = box.offsetHeight ? s.height / box.offsetHeight : 1;
+        const top = s.top + box.clientTop * scale, bottom = top + box.clientHeight * scale;
+        if (c.bottom - c.top > (bottom - top) / 2) {
+          if (c.bottom <= top) box.scrollTop -= (top - c.top) / scale;
+          else if (c.top >= bottom) box.scrollTop += (c.top - top) / scale;
+          else if (c.bottom > bottom && c.top > top) box.scrollTop += Math.min(c.bottom - bottom, c.top - top) / scale;
+        } else if (c.top < top) box.scrollTop -= (top - c.top) / scale;
+        else if (c.bottom > bottom) box.scrollTop += (c.bottom - bottom) / scale;
+      } else {
+        const scale = box.offsetWidth ? s.width / box.offsetWidth : 1;
+        const left = s.left + box.clientLeft * scale, right = left + box.clientWidth * scale;
+        if (c.right - c.left > right - left) {
+          if (c.right <= left) box.scrollLeft -= (left - c.left) / scale;
+          else if (c.left >= right) box.scrollLeft += (c.left - left) / scale;
+        } else if (c.left < left) box.scrollLeft -= (left - c.left) / scale;
+        else if (c.right > right) box.scrollLeft += (c.right - right) / scale;
+      }
+    };
+    if (widget && widget.scrollWidth > widget.clientWidth) scrollAxis(widget, "x");
+    if (card.scrollWidth > card.clientWidth) scrollAxis(card, "x");
+    scrollAxis(card, "y");
     return true;
   }
   cell.scrollIntoView({ block: y === "center" ? "center" : "nearest", inline: "nearest" });

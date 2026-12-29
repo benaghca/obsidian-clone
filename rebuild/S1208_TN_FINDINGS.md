@@ -6,10 +6,10 @@
 
 ## Fixed: broken daily flows
 
-### 1. Clicking or pressing Tab in a tall table inside a canvas card scrolls the active cell out of view
-- **Steps:** Open `Board.canvas` with a 25-row table in a 260 px-tall text card. Double-click the card, click `row0` at the top of the table, and press `Tab`.
-- **Was (`2124a550`):** The card jumped to `scrollTop: 659` (showing `row17`–`row24`), hiding `row0`/`val0` completely. `cellInView` in `editor/tables.ts` skipped `.canvas-node` from before TJ moved the `[[` completion menu out of the card to `.canvas-card-menus`.
-- **Now:** `cellInView` scrolls only `.canvas-node-content` (adjusting for board zoom scale so `.canvas-view` never shifts) and keeps the active cell in view (`scrollTop: 0`, `val0` visible). Verified in both the real Tauri app and headless Chromium (`test-s1208-tn.mjs`, plus `test-s1208-tj.mjs` and `test-s1208-ta.mjs` still pass).
+### 1. Clicking or pressing Tab in a tall or wide table inside a canvas card scrolls the active cell out of view
+- **Steps:** Open `Board.canvas` with a 25-row tall table or an 8-column wide table in a 320x220–260 px text card. Double-click the card, click `row0` or `w0a`, and press `Tab` (at default 1x zoom and zoomed out to 0.707x).
+- **Was (`2124a550` / `f144abbc`):** On `2124a550`, a tall table jumped to `scrollTop: 659` (hiding `row0`/`val0`). On `f144abbc`, vertical scrolling was fixed but tabbing into an off-screen column of a wide table left `.cm-table-widget` at `scrollLeft: 0` with `w0h` clipped off-screen.
+- **Now:** `cellInView` scrolls `.cm-table-widget` and `.canvas-node-content` on both horizontal and vertical axes using border-box transform scale and client bounds (without shifting `.canvas-view` or yanking multi-line cells out from under clicks/`[[` menus in short cards). Verified in both the real Tauri app (`r2-10-wide-card-tab.png`) and headless Chromium (`test-s1208-tn.mjs`, `test-table-links.mjs`, `test-s1208-tj.mjs`, `test-s1208-ta.mjs`).
 
 ### 2. Right-clicking the title or text of a drawn callout in Live Preview opens no menu (TH item J)
 - **Steps:** In Live Preview, right-click a drawn callout's title, icon, body text, `[[wikilink]]`, `$math$`, nested callout, or collapsed `> [!tip]-` title; or right-click a callout link in Reading view.
@@ -26,24 +26,29 @@
 - **Was (`2124a550`):** `TableWidget`'s `contextmenu` handler called `e.preventDefault(); e.stopPropagation();` even when `editorHost.contextMenu` was `undefined` (as on canvas cards), swallowing the event so the canvas card context menu never opened.
 - **Now:** Both `TableWidget` and `CalloutWidget` check `const menu = view.state.facet(editorHost)?.contextMenu; if (!menu) return;` before preventing default or stopping propagation, so right-clicking a table or callout on an unedited canvas card opens `.canvas-context-menu`.
 
-### 5. Right-clicking a task checkbox inside a drawn callout toggles the task
-- **Steps:** In `Callouts Lab.md`, right-click the checkbox of `> - [ ] Unchecked task` inside a drawn callout.
-- **Was (`2124a550`):** `widgetDom` in `editor/render.ts` handled `mousedown` on task checkboxes without checking `e.button !== 0`, so right-clicking checked the box and opened no menu.
-- **Now:** `if (e.button !== 0) return;` restricts toggling to primary clicks; right-clicking leaves `- [ ]` untouched and opens the callout context menu.
+### 5. Right-clicking a task checkbox inside a drawn callout, embedded note, or editor line toggles a task
+- **Steps:** Right-click a checkbox inside a drawn callout (`> - [ ] Unchecked task`), inside an embedded note on a host task line (`- [ ] ![[SubTask]]`), or on a plain task line (`- [ ] Plain host task`).
+- **Was (`2124a550` / `f144abbc`):** On `2124a550`, `widgetDom` in `editor/render.ts` toggled on any mouse button. On `f144abbc`, returning before `stopImmediatePropagation()` let `CheckboxWidget`'s original `mousedown` handler toggle the host task line `- [ ] ![[SubTask]]`, right-clicking a plain task toggled it with no menu, and WebKitGTK visually checked `<input type="checkbox">` on right-click.
+- **Now:** `widgetDom` calls `e.stopImmediatePropagation()` ahead of the primary-button guard (letting `contextmenu` bubble through), and `CheckboxWidget` ignores non-primary `mousedown`, lets `contextmenu` through `ignoreEvent`, and prevents native `click`/`change` flipping so right-clicking never toggles the document or visual state while left-clicking still toggles the intended task (`editor/render.ts`, `editor/livePreview.ts`). Verified in both the real Tauri app (`r2-08-plain-task-clean.png`, `r2-09-callout-embed-menu.png`) and headless Chromium (`test-s1208-tn.mjs`).
+
+### 6. Unchanged table cells retain stale unresolved-link styling when link targets are created or deleted (Fix r2)
+- **Steps:** Open a note with a table containing `[[LinkTarget]]` and `[Target](LinkTarget.md)` when `LinkTarget.md` does not exist; create `LinkTarget.md` externally (and edit/navigate another cell), then delete `LinkTarget.md` externally.
+- **Was (`f144abbc`):** `blocks.ts` only bumped `widget.files` on `filesChanged` for blocks containing `![`, so `widget.files` stayed `0` on tables and callouts with ordinary wikilinks or Markdown links. Untouched cells stayed faded after target creation and stayed resolved after target deletion.
+- **Now:** `blocks.ts` uses `hasFileRef` (`![`, `[[`, `](`) for `version` and `filesChanged` rescans, and `tables.ts` invalidates link-bearing cells whenever `widget.files` changes while keeping untouched plain cells' DOM nodes intact (`editor/render.ts`, `editor/blocks.ts`, `editor/tables.ts`). Verified in both the real Tauri app (`r2-03`–`r2-05`) and headless Chromium (`test-s1208-tn.mjs`, `blocks.test.ts`).
 
 ## Fixed: rough spots
 
-### 6. After `Ctrl+A`, clicking a table cell, pressing Escape and clicking outside, the table stays painted as selected (TH item F)
+### 7. After `Ctrl+A`, clicking a table cell, pressing Escape and clicking outside, the table stays painted as selected (TH item F)
 - **Steps (real Tauri app / WebKitGTK):** Open a note with a table, press `Ctrl+A`, click a table cell (`Alpha`), press `Escape`, and click text outside the table.
 - **Was (`2124a550`):** In WebKitGTK, the entire `.cm-table-widget` box and all its cells stayed painted with `--text-selection` while editing the cell and remained stuck painted green even after pressing `Escape` and clicking outside. Cause: `td.replaceChildren()` destroyed the selected text nodes inside `.cm-table-widget` before WebKit's paint pass cleared `RenderObject::selectionState()`, leaving stale `SelectionInside` on `.cm-table-widget` and every modified `<td>`.
 - **Now:** Untouched cells are never mutated when opening a cell (from incremental per-cell painting), `window.getSelection()?.removeAllRanges()` clears the native selection before `editAt`, and the single opened `<td>`/`<th>` is swapped with a fresh element when a non-collapsed selection touched the table so its new `RenderTableCell` starts with `SelectionState::None` (`editor/tables.ts`). Verified clean in WebKitGTK screenshots (`19-cell-clean.png`, `20-outside-clean.png`, `day-18-drag-header-clean.png`).
 
-### 7. Tab in a very long table is slow because the whole table repaints (TH item D)
+### 8. Tab in a very long table is slow because the whole table repaints (TH item D)
 - **Steps:** Open a 300-row, 6-column table (`Long Table.md`), click `r0a`, and press `Tab` repeatedly (both plain navigation and after editing a cell).
 - **Was (`2124a550`):** Every active-cell change set `dirty = true`, destroying all 1,800 cells' widgets, re-running `decorate(entireTable)`, and repainting all 1,800 `<td>`s (~54 ms median JS/DOM sync in headless Chromium, ~83 ms including 2 rAFs).
 - **Now:** `TableWidget` tracks per-cell `CellPaint` records and widgets (`editor/tables.ts`). When table markdown is unchanged, only the cell being left is repainted via a 1-row mini-table (`| ${cellText} |\n| --- |`), preserving every untouched cell's DOM nodes and widgets. When table markdown changes (e.g. re-pad after typing or appending a row), only cells whose trimmed text changed (up to 16) use single-cell repaint; bulk changes (initial mount, sort, column delete) still use a single batch `decorate`. Tab median dropped from **54 ms -> 4 ms** (steady-state 3–7 ms) in headless Chromium, and feels instant in the real Tauri app.
 
-### 8. Typing right after a table command joins that command's undo step (TH item E)
+### 9. Typing right after a table command joins that command's undo step (TH item E)
 - **Steps:** Right-click a cell -> Column -> Add column to the right (or Row -> Add row below, Tab adding a row, `Ctrl+D` clear cell, or palette `Insert table`), immediately type text within 500 ms, then press `Ctrl+Z`.
 - **Was (`2124a550`):** One `Ctrl+Z` undid both the typed text and the table command because `editTable` (and `insertBlock`) dispatched without `isolateHistory`, letting CodeMirror's `history()` merge adjacent `input.type` edits within `newGroupDelay` (500 ms).
 - **Now:** `editTable`, missing-cell insertion, `moveInSource` edits, `belowTable`, and `insertBlock` (`editor/tables.ts`, `editor/format.ts`) annotate transactions with `isolateHistory.of("full")`. First `Ctrl+Z` undoes only the typed text; second `Ctrl+Z` undoes the table command; `Ctrl+Shift+Z` redoes them in order.

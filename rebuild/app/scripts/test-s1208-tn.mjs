@@ -48,14 +48,37 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   }, selector, text);
   const menuState = () => run(() => {
     const m = document.querySelector('.menu');
-    if (!m) return { open: false, items: [], enabled: [] };
+    if (!m) return { open: false, instant: false, items: [], enabled: [] };
+    const cs = getComputedStyle(m);
     const items = [...m.querySelectorAll('.menu-item')];
     return {
       open: true,
+      instant: cs.animationName === 'none' && parseFloat(cs.animationDuration) === 0 && parseFloat(cs.transitionDuration) === 0,
       items: items.map((e) => e.textContent?.trim() ?? ''),
       enabled: items.filter((e) => !e.classList.contains('is-disabled')).map((e) => e.textContent?.trim() ?? ''),
     };
   });
+  const rightClickInstant = async (target) => {
+    if (!target) return { open: false, instant: false, items: [], enabled: [], ms: Infinity };
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...target });
+    await run(() => { window.__tnMenuT0 = performance.now(); });
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...target, button: 'right', clickCount: 1 });
+    const state = await run(() => {
+      const ms = performance.now() - window.__tnMenuT0;
+      const m = document.querySelector('.menu');
+      if (!m) return { open: false, instant: false, items: [], enabled: [], ms };
+      const cs = getComputedStyle(m);
+      const items = [...m.querySelectorAll('.menu-item')];
+      return {
+        open: true,
+        instant: cs.animationName === 'none' && parseFloat(cs.animationDuration) === 0 && parseFloat(cs.transitionDuration) === 0,
+        items: items.map((e) => e.textContent?.trim() ?? ''),
+        enabled: items.filter((e) => !e.classList.contains('is-disabled')).map((e) => e.textContent?.trim() ?? ''),
+        ms,
+      };
+    });
+    return state;
+  };
   const choose = async (title) => {
     const p = await point('.menu .menu-item', title);
     if (p) await click(p);
@@ -96,98 +119,184 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Title right-click opens menu and puts caret on the title.
-  await click(await point('.callout-title-inner', 'Title with'), 'right');
-  await sleep(150);
-  let m = await menuState();
+  // Title right-click opens menu instantly (no sleep/animation) and puts caret on the title.
+  let m = await rightClickInstant(await point('.callout-title-inner', 'Title with'));
   let ed = await editor();
-  check(m.open && m.items.includes('Paste') && ed.from >= CALLOUT_NOTE.indexOf('Title with') && ed.from <= CALLOUT_NOTE.indexOf('\n> Body'), `right-clicking drawn callout title opens menu on title (${JSON.stringify({ open: m.open, from: ed.from })})`);
+  check(m.open && m.instant && m.items.includes('Paste') && ed.from >= CALLOUT_NOTE.indexOf('Title with') && ed.from <= CALLOUT_NOTE.indexOf('\n> Body'), `right-clicking drawn callout title opens menu instantly on title (${JSON.stringify({ open: m.open, instant: m.instant, ms: Math.round(m.ms), from: ed.from })})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Link in callout title right-click shows link items.
-  await click(await point('.callout-title-inner [data-href]', 'Welcome'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open && m.items.includes('Open in new tab') && m.items.includes('Edit link'), `right-clicking wikilink in callout title shows link items (${JSON.stringify(m.items)})`);
+  // Link in callout title right-click shows link items instantly.
+  m = await rightClickInstant(await point('.callout-title-inner [data-href]', 'Welcome'));
+  check(m.open && m.instant && m.items.includes('Open in new tab') && m.items.includes('Edit link'), `right-clicking wikilink in callout title shows link items instantly (${JSON.stringify(m.items)})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Body right-click opens menu and Paste inserts into the callout body.
+  // Body right-click opens menu instantly and Paste inserts into the exact body line.
   await run(() => navigator.clipboard.writeText('PASTED'));
-  await click(await point('.callout-content .cm-line', 'Body line'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open && m.items.includes('Paste'), 'right-clicking drawn callout body opens menu');
+  m = await rightClickInstant(await point('.callout-content .cm-line', 'Body line'));
+  check(m.open && m.instant && m.items.includes('Paste'), 'right-clicking drawn callout body opens menu instantly');
   await choose('Paste');
-  check((await doc()).includes('PASTED') && (await doc()).startsWith('Intro line.\n\n> [!note]'), `Paste from callout menu inserts into callout body (${JSON.stringify(await doc())})`);
+  const pastedLines = (await doc()).split('\n');
+  check(
+    pastedLines[2] === '> [!note] Title with [[Welcome]]' &&
+    pastedLines[3]?.includes('PASTED') &&
+    pastedLines[3]?.includes('Body line') &&
+    pastedLines[4] === '> - [ ] Unchecked callout task',
+    `Paste from callout menu inserts into the exact callout body line (${JSON.stringify(pastedLines.slice(2, 5))})`,
+  );
   await chord('z');
   await sleep(120);
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Inline math inside drawn callout shows "Copy as LaTeX".
-  await click(await point('.callout-content [data-math]'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open && m.items.includes('Copy as LaTeX'), `right-clicking math in drawn callout offers Copy as LaTeX (${JSON.stringify(m.items)})`);
+  // Inline math inside drawn callout shows "Copy as LaTeX" instantly.
+  m = await rightClickInstant(await point('.callout-content [data-math]'));
+  check(m.open && m.instant && m.items.includes('Copy as LaTeX'), `right-clicking math in drawn callout offers Copy as LaTeX instantly (${JSON.stringify(m.items)})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Right-clicking a task checkbox inside a drawn callout does NOT toggle the task, and opens the menu.
-  await click(await point('.callout-content input[type="checkbox"]'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open && (await doc()).includes('> - [ ] Unchecked callout task'), `right-clicking callout task checkbox opens menu without toggling task (${JSON.stringify({ open: m.open })})`);
+  // Right-clicking a task checkbox inside a drawn callout does NOT toggle the task, and opens the menu instantly.
+  m = await rightClickInstant(await point('.callout-content input[type="checkbox"]'));
+  check(m.open && m.instant && (await doc()).includes('> - [ ] Unchecked callout task'), `right-clicking callout task checkbox opens menu instantly without toggling task (${JSON.stringify({ open: m.open })})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Nested callout right-click places caret inside the inner callout.
-  await click(await point('.callout .callout .callout-content .cm-line', 'Inner body words.'), 'right');
-  await sleep(150);
-  m = await menuState();
+  // Nested callout right-click places caret inside the inner callout's exact body bounds.
+  m = await rightClickInstant(await point('.callout .callout .callout-content .cm-line', 'Inner body words.'));
   ed = await editor();
-  check(m.open && ed.from >= CALLOUT_NOTE.indexOf('Inner body words.'), `right-clicking nested callout body opens menu inside inner callout (${JSON.stringify({ open: m.open, from: ed.from })})`);
+  const innerStart = CALLOUT_NOTE.indexOf('Inner body words.');
+  const innerEnd = innerStart + 'Inner body words.'.length;
+  check(m.open && m.instant && ed.from >= innerStart && ed.from <= innerEnd, `right-clicking nested callout body opens menu inside inner callout (${JSON.stringify({ open: m.open, from: ed.from, innerStart, innerEnd })})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Collapsed callout title right-click opens menu and leaving keeps it collapsed.
-  await click(await point('.callout.is-collapsed .callout-title-inner', 'Folded Tip'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open, 'right-clicking collapsed callout title opens menu');
+  // Collapsed callout title right-click opens menu instantly and leaving keeps it collapsed.
+  m = await rightClickInstant(await point('.callout.is-collapsed .callout-title-inner', 'Folded Tip'));
+  check(m.open && m.instant, 'right-clicking collapsed callout title opens menu instantly');
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(120);
   check(await run(() => !!document.querySelector('.callout[data-callout="tip"].is-collapsed')), 'collapsed callout stays collapsed after right-click');
 
-  // Ctrl+A -> right-click callout keeps selection and enables Copy/Cut.
+  // Ctrl+A -> right-click callout keeps selection and enables Copy/Cut instantly.
   await chord('a');
   await sleep(100);
-  await click(await point('.cm-line', 'Body line'), 'right');
-  await sleep(150);
-  m = await menuState();
+  m = await rightClickInstant(await point('.cm-line', 'Body line'));
   ed = await editor();
-  check(m.open && ed.from === 0 && ed.to === ed.doc.length && m.enabled.includes('Copy') && m.enabled.includes('Cut'), `Ctrl+A then right-clicking callout keeps selection (${JSON.stringify({ from: ed.from, to: ed.to, enabled: m.enabled })})`);
+  check(m.open && m.instant && ed.from === 0 && ed.to === ed.doc.length && m.enabled.includes('Copy') && m.enabled.includes('Cut'), `Ctrl+A then right-clicking callout keeps selection (${JSON.stringify({ from: ed.from, to: ed.to, enabled: m.enabled })})`);
   await press('Escape');
   await click(await point('.cm-line', 'Intro line.'));
   await sleep(100);
 
-  // Reading view: right-clicking callout opens Reading view menu without switching to source.
+  // Reading view: right-clicking callout opens Reading view menu instantly without switching to source.
   await chord('e');
   await sleep(200);
-  await click(await point('.callout-title-inner [data-href]', 'Welcome'), 'right');
-  await sleep(150);
-  m = await menuState();
-  check(m.open && m.items.includes('Open in new tab') && !m.items.includes('Paste'), `Reading view right-click on callout link opens Reading menu (${JSON.stringify(m.items)})`);
+  m = await rightClickInstant(await point('.callout-title-inner [data-href]', 'Welcome'));
+  check(m.open && m.instant && m.items.includes('Open in new tab') && !m.items.includes('Paste'), `Reading view right-click on callout link opens Reading menu instantly (${JSON.stringify(m.items)})`);
   await press('Escape');
   await chord('e');
   await sleep(150);
+
+  // ---- 1b. Fix r2 SHOULD-FIX 1: right-clicking an embedded task on a host task line (or a plain task) does not toggle any task
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('TN/SubTask.md', '- [ ] Embedded sub task\n');
+    await ws.vault.refreshFiles();
+  });
+  const HOST_TASK_NOTE = 'Intro.\n\n- [ ] Plain host task\n- [ ] ![[TN/SubTask]]\n\n> [!note] Embedded Box\n> ![[TN/SubTask]]\n';
+  await open('TN/HostTask.md', HOST_TASK_NOTE, 400);
+  await click(await point('.cm-line', 'Intro.'));
+  await sleep(100);
+
+  // Right-click the embedded task checkbox on the host task line: neither host task nor embedded task toggles, and contextmenu bubbles.
+  await run(() => {
+    window.__tnEmbedCtx = false;
+    const emb = document.querySelector('.cm-line .markdown-embed');
+    emb?.addEventListener('contextmenu', () => { window.__tnEmbedCtx = true; }, { once: true });
+  });
+  const embeddedBox = await run(() => {
+    const box = document.querySelector('.cm-line .markdown-embed input[type="checkbox"]');
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  await rightClickInstant(embeddedBox);
+  const subAfterRight = await run(async () => {
+    const { api } = await import('/src/api.ts');
+    return api.readNote('TN/SubTask.md');
+  });
+  const embedCtxReached = await run(() => !!window.__tnEmbedCtx);
+  const hostAfterRight = await doc();
+  check(
+    embedCtxReached && hostAfterRight.includes('- [ ] ![[TN/SubTask]]') && subAfterRight.includes('- [ ] Embedded sub task'),
+    `right-clicking embedded task checkbox lets contextmenu through without toggling host or embedded task (${JSON.stringify({ embedCtxReached, host: hostAfterRight, sub: subAfterRight })})`,
+  );
+  await press('Escape');
+  await sleep(80);
+
+  // Right-click an embedded task checkbox inside a drawn callout: opens the callout menu instantly without toggling.
+  const calloutEmbedBox = await run(() => {
+    const box = document.querySelector('.cm-callout .markdown-embed input[type="checkbox"]');
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  m = await rightClickInstant(calloutEmbedBox);
+  check(
+    m.open && m.instant && (await doc()).includes('- [ ] ![[TN/SubTask]]'),
+    `right-clicking embedded task checkbox in callout opens menu instantly without toggling (${JSON.stringify({ open: m.open, instant: m.instant })})`,
+  );
+  await press('Escape');
+  await sleep(80);
+
+  // Right-click the plain host task checkbox: must not toggle it and opens the editor menu instantly.
+  const plainBox = await run(() => {
+    const line = [...document.querySelectorAll('.cm-line')].find((el) => el.textContent.includes('Plain host task'));
+    const box = line?.querySelector('input[type="checkbox"]');
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  m = await rightClickInstant(plainBox);
+  const plainChecked = await run(() => {
+    const line = [...document.querySelectorAll('.cm-line')].find((el) => el.textContent.includes('Plain host task'));
+    return !!line?.querySelector('input[type="checkbox"]')?.checked;
+  });
+  check(
+    m.open && m.instant && !plainChecked && (await doc()).includes('- [ ] Plain host task'),
+    `right-clicking plain task checkbox opens menu instantly without toggling task (${JSON.stringify({ open: m.open, instant: m.instant, plainChecked, doc: await doc() })})`,
+  );
+  await press('Escape');
+  await sleep(80);
+
+  // Left-clicking the embedded task checkbox still toggles only the embedded note (not the host task).
+  const embeddedBoxNow = await run(() => {
+    const box = document.querySelector('.cm-line .markdown-embed input[type="checkbox"]');
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  await click(embeddedBoxNow);
+  await sleep(150);
+  const subAfterLeft = await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await ws.editors.flush();
+    return {
+      doc: ws.editors.doc('TN/SubTask.md')?.toString() ?? null,
+      disk: await api.readNote('TN/SubTask.md'),
+      checked: !!document.querySelector('.cm-line .markdown-embed input[type="checkbox"]')?.checked,
+    };
+  });
+  check(
+    (await doc()).includes('- [ ] ![[TN/SubTask]]') && subAfterLeft.disk.includes('- [x] Embedded sub task') && subAfterLeft.checked,
+    `left-clicking embedded task checkbox still toggles only the embedded note (${JSON.stringify({ host: await doc(), sub: subAfterLeft })})`,
+  );
 
   // ---- 2. TH-E: Typing immediately after table commands & Insert table is its own undo step
   const UNDO_TABLE = '| A | B |\n| - | - |\n| 1 | 2 |\n';
@@ -295,22 +404,124 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   check(kept.notHeading, `single-cell repaint keeps "# not heading" as plain cell text, not a heading`);
   check(medianMs < 30, `Tab in 300-row table stays fast (median ${medianMs} ms, runs: ${JSON.stringify(syncMs)})`);
 
-  // Verify footnotes & escaped wikilinks inside a single-cell repaint render properly after leaving cell.
-  await open('TN/CellRich.md', '| Col | Notes |\n| --- | ----- |\n| one | [[Welcome\\|Home]] [^f1] |\n\n[^f1]: Note text.\n', 300);
+  // Verify footnotes, escaped wikilinks, reference-style Markdown links, and context changes inside single-cell repaint.
+  await open(
+    'TN/CellRich.md',
+    'Lead.\n\n| Col | Notes | Ref |\n| --- | ----- | --- |\n| one | [[Welcome\\|Home]] [^f1] | [Ref Label][ref] [draft] |\n\n[ref]: https://example.com\n[^f1]: Note text.\n',
+    300,
+  );
   await click(await point('td', 'one'));
+  await sleep(100);
+  await press('Tab');
   await sleep(100);
   await press('Tab');
   await sleep(100);
   await press('Escape');
   await sleep(120);
   const rich = await run(() => {
-    const td = [...document.querySelectorAll('.cm-table-widget td')].find((el) => el.textContent.includes('Home'));
+    const tds = [...document.querySelectorAll('.cm-table-widget td')];
+    const notesTd = tds.find((el) => el.textContent.includes('Home'));
+    const refTd = tds.find((el) => el.textContent.includes('Ref Label'));
     return {
-      link: td?.querySelector('[data-href]')?.textContent ?? null,
-      fn: td?.querySelector('.cm-footnote-ref')?.textContent ?? null,
+      link: notesTd?.querySelector('[data-href]')?.textContent ?? null,
+      fn: notesTd?.querySelector('.cm-footnote-ref')?.textContent ?? null,
+      refLinks: [...(refTd?.querySelectorAll('.cm-link') ?? [])].map((el) => el.textContent),
+      draftText: refTd?.textContent ?? null,
     };
   });
-  check(rich.link === 'Home' && rich.fn === '1', `single-cell repaint preserves aliased wikilinks and footnote refs (${JSON.stringify(rich)})`);
+  check(
+    rich.link === 'Home' && rich.fn === '1' && rich.refLinks.length === 1 && rich.refLinks[0] === 'Ref Label' && rich.draftText?.includes('[draft]'),
+    `single-cell repaint preserves aliased wikilinks, footnote refs, and reference-style links (${JSON.stringify(rich)})`,
+  );
+
+  // Context change outside the table: adding an earlier footnote renumbers [^f1] from 1 -> 2, and single-cell repaint keeps 2.
+  await click(await point('.cm-line', 'Lead.'));
+  await press('End');
+  await typeKeys(' [^f0]');
+  await click(await point('.cm-line', '[^f1]: Note text.'));
+  await press('End');
+  await press('Enter');
+  await typeKeys('[^f0]: Earlier.');
+  await sleep(150);
+  const fnAfterContext = await run(() => document.querySelector('.cm-table-widget .cm-footnote-ref')?.textContent ?? null);
+  await click(await point('td', 'one'));
+  await sleep(80);
+  await press('Tab');
+  await sleep(80);
+  await press('Escape');
+  await sleep(100);
+  const fnAfterSingleRepaint = await run(() => document.querySelector('.cm-table-widget .cm-footnote-ref')?.textContent ?? null);
+  check(
+    fnAfterContext === '2' && fnAfterSingleRepaint === '2',
+    `table footnote ref updates on outside context change and stays accurate after single-cell repaint (${JSON.stringify({ fnAfterContext, fnAfterSingleRepaint })})`,
+  );
+
+  // ---- 3b. Fix r2 SHOULD-FIX 2: unchanged table cells update unresolved-link styling on external target create & delete
+  await open(
+    'TN/TableLinks.md',
+    '| Item | Wiki | Markdown |\n| ---- | ---- | -------- |\n| one  | [[TN/LinkTarget]] | [Target](TN/LinkTarget.md) |\n| two  | stay | plain |\n',
+    300,
+  );
+  const linkStates = () => run(() => {
+    const links = [...document.querySelectorAll('.cm-table-widget [data-href]')];
+    const wiki = links.find((el) => el.getAttribute('data-href') === 'TN/LinkTarget');
+    const md = links.find((el) => el.getAttribute('data-href') === 'TN/LinkTarget.md');
+    return {
+      wikiUnresolved: wiki?.classList.contains('is-unresolved') ?? null,
+      mdUnresolved: md?.classList.contains('is-unresolved') ?? null,
+    };
+  });
+  const beforeCreate = await linkStates();
+  check(beforeCreate.wikiUnresolved === true && beforeCreate.mdUnresolved === true, `table wikilink and markdown link start unresolved (${JSON.stringify(beforeCreate)})`);
+  await run(() => {
+    const stayTd = [...document.querySelectorAll('.cm-table-widget td')].find((td) => td.textContent === 'stay');
+    window.__tnStayNode = stayTd?.firstChild ?? null;
+  });
+
+  // External target creation without touching the link cells.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('TN/LinkTarget.md', '# Link Target\n');
+    await ws.vault.refreshFiles();
+  });
+  await sleep(150);
+  const afterCreate = await linkStates();
+  // Also edit and navigate through an unrelated cell to ensure untouched link cells stay resolved.
+  await click(await point('td', 'one'));
+  await sleep(80);
+  await typeKeys('X');
+  await press('Tab');
+  await sleep(80);
+  await press('Escape');
+  await sleep(100);
+  const afterCreateNav = await linkStates();
+  const stayIntact = await run(() => !!window.__tnStayNode?.isConnected);
+  check(
+    afterCreate.wikiUnresolved === false && afterCreate.mdUnresolved === false &&
+    afterCreateNav.wikiUnresolved === false && afterCreateNav.mdUnresolved === false && stayIntact,
+    `creating link target externally resolves untouched table cells without full unrelated-cell rebuild (${JSON.stringify({ afterCreate, afterCreateNav, stayIntact })})`,
+  );
+
+  // External target deletion without touching the link cells.
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.deletePath('TN/LinkTarget.md', true);
+    await ws.vault.refreshFiles();
+  });
+  await sleep(150);
+  const afterDelete = await linkStates();
+  await click(await point('td', 'two'));
+  await sleep(80);
+  await press('Tab');
+  await sleep(80);
+  await press('Escape');
+  await sleep(100);
+  const afterDeleteNav = await linkStates();
+  check(
+    afterDelete.wikiUnresolved === true && afterDelete.mdUnresolved === true &&
+    afterDeleteNav.wikiUnresolved === true && afterDeleteNav.mdUnresolved === true,
+    `deleting link target externally restores unresolved styling on untouched table cells (${JSON.stringify({ afterDelete, afterDeleteNav })})`,
+  );
 
   // ---- 4. TH-F + New-3: Selection paint cleared on cell click after Ctrl+A, and Ctrl+A + right-click preserves selection
   const SEL_NOTE = 'Before table\n\n| Name | Value |\n| ---- | ----- |\n| Alpha | 10 |\n| Beta | 20 |\n\nAfter table\n';
@@ -319,12 +530,10 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   await chord('a');
   await sleep(100);
 
-  // New-3: Ctrl+A -> right-click table keeps the whole-note selection and Copy works.
-  await click(await point('td', 'Alpha'), 'right');
-  await sleep(150);
-  m = await menuState();
+  // New-3: Ctrl+A -> right-click table keeps the whole-note selection and opens menu instantly; Copy works.
+  m = await rightClickInstant(await point('td', 'Alpha'));
   ed = await editor();
-  check(m.open && ed.from === 0 && ed.to === SEL_NOTE.length && m.enabled.includes('Copy') && m.enabled.includes('Cut'), `Ctrl+A then right-clicking table preserves whole-note selection (${JSON.stringify({ from: ed.from, to: ed.to, enabled: m.enabled })})`);
+  check(m.open && m.instant && ed.from === 0 && ed.to === SEL_NOTE.length && m.enabled.includes('Copy') && m.enabled.includes('Cut'), `Ctrl+A then right-clicking table preserves whole-note selection (${JSON.stringify({ from: ed.from, to: ed.to, enabled: m.enabled })})`);
   await choose('Copy');
   const copiedAll = await run(() => navigator.clipboard.readText());
   check(copiedAll === SEL_NOTE, 'Copy from table menu after Ctrl+A copies the entire note');
@@ -362,29 +571,43 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   }));
   check(afterOutside.alphaText && afterOutside.domCollapsed && !afterOutside.inCell, `Escape -> outside click leaves table clean and repainted (${JSON.stringify(afterOutside)})`);
 
-  // ---- 5. New-1 & New-2: Canvas cards with tables and callouts
+  // ---- 5. New-1 & New-2 + Fix r2 NIT 1: Canvas cards with tables (tall + wide + zoomed) and callouts
   const tallRows = ['| H1 | H2 |', '| -- | -- |', ...Array.from({ length: 25 }, (_, i) => `| row${i} | val${i} |`)].join('\n');
+  const wideTable = [
+    '| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 | Col7 | Col8 |',
+    '| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |',
+    '| w0a  | w0b  | w0c  | w0d  | w0e  | w0f  | w0g  | w0h  |',
+    '| w1a  | w1b  | w1c  | w1d  | w1e  | w1f  | w1g  | w1h  |',
+  ].join('\n');
   const CANVAS = {
     nodes: [
       { id: 'tbl', type: 'text', x: 40, y: 40, width: 320, height: 220, text: 'Tall card\n\n' + tallRows },
       { id: 'cal', type: 'text', x: 400, y: 40, width: 320, height: 220, text: '> [!note] Card Callout\n> Body inside card.' },
+      { id: 'wide', type: 'text', x: 40, y: 300, width: 320, height: 220, text: 'Wide card\n\n' + wideTable },
     ],
     edges: [],
   };
   await open('TN/Board.canvas', CANVAS, 600);
 
-  // New-2: right-clicking a table or callout on an unedited canvas card opens the canvas card menu.
-  await click(await point('[data-node-id="tbl"] td', 'row0'), 'right');
-  await sleep(150);
-  const tblCanvasMenu = await run(() => !!document.querySelector('.canvas-context-menu'));
-  check(tblCanvasMenu, 'right-clicking a table on an unedited canvas card opens the canvas card menu');
+  // New-2: right-clicking a table or callout on an unedited canvas card opens the canvas card menu instantly.
+  const rightClickCanvasMenu = async (target) => {
+    if (!target) return { open: false, instant: false };
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...target });
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...target, button: 'right', clickCount: 1 });
+    return run(() => {
+      const m = document.querySelector('.canvas-context-menu');
+      if (!m) return { open: false, instant: false };
+      const cs = getComputedStyle(m);
+      return { open: true, instant: cs.animationName === 'none' && parseFloat(cs.animationDuration) === 0 && parseFloat(cs.transitionDuration) === 0 };
+    });
+  };
+  const tblCanvasMenu = await rightClickCanvasMenu(await point('[data-node-id="tbl"] td', 'row0'));
+  check(tblCanvasMenu.open && tblCanvasMenu.instant, 'right-clicking a table on an unedited canvas card opens the canvas card menu instantly');
   await press('Escape');
   await sleep(100);
 
-  await click(await point('[data-node-id="cal"] .callout-title-inner', 'Card Callout'), 'right');
-  await sleep(150);
-  const calCanvasMenu = await run(() => !!document.querySelector('.canvas-context-menu'));
-  check(calCanvasMenu, 'right-clicking a callout on an unedited canvas card opens the canvas card menu');
+  const calCanvasMenu = await rightClickCanvasMenu(await point('[data-node-id="cal"] .callout-title-inner', 'Card Callout'));
+  check(calCanvasMenu.open && calCanvasMenu.instant, 'right-clicking a callout on an unedited canvas card opens the canvas card menu instantly');
   await press('Escape');
   await sleep(100);
 
@@ -411,6 +634,56 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   check(
     tallScroll.cellText === 'val0' && tallScroll.inView && tallScroll.scrollTop < 80 && tallScroll.boardScrollTop === 0 && tallScroll.boardScrollLeft === 0,
     `Tab in a tall table inside a canvas card keeps the active cell in view (${JSON.stringify(tallScroll)})`,
+  );
+  await press('Escape');
+  await sleep(120);
+
+  // Fix r2 NIT 1: tabbing into an off-screen column in a wide table inside a canvas card scrolls horizontally, including at non-default zoom.
+  const wideMetrics = () => run(() => {
+    const content = document.querySelector('[data-node-id="wide"] > .canvas-node-content');
+    const widget = document.querySelector('[data-node-id="wide"] .cm-table-widget');
+    const view = document.querySelector('.canvas-view');
+    const cell = document.activeElement?.closest('td, th');
+    const cr = cell?.getBoundingClientRect(), wr = widget?.getBoundingClientRect(), sr = content?.getBoundingClientRect();
+    const scaleX = content && content.offsetWidth ? sr.width / content.offsetWidth : 1;
+    const visRight = wr && sr ? Math.min(wr.left + (widget.clientLeft + widget.clientWidth) * scaleX, sr.left + (content.clientLeft + content.clientWidth) * scaleX) : 0;
+    const visLeft = wr && sr ? Math.max(wr.left + widget.clientLeft * scaleX, sr.left + content.clientLeft * scaleX) : 0;
+    return {
+      scaleX: Number(scaleX.toFixed(3)),
+      widgetScrollLeft: widget?.scrollLeft ?? -1,
+      boardScrollTop: view?.scrollTop ?? -1,
+      boardScrollLeft: view?.scrollLeft ?? -1,
+      cellText: cell?.textContent?.trim() ?? null,
+      inViewX: !!(cr && cr.left >= visLeft - 2 && cr.right <= visRight + 2),
+    };
+  });
+  await double(await point('[data-node-id="wide"] .canvas-node-content'));
+  await sleep(300);
+  await click(await point('[data-node-id="wide"] td', 'w0a'));
+  await sleep(120);
+  for (let i = 0; i < 7; i++) await press('Tab');
+  await sleep(120);
+  const wideAt1 = await wideMetrics();
+  check(
+    wideAt1.cellText === 'w0h' && wideAt1.inViewX && wideAt1.widgetScrollLeft > 0 && wideAt1.boardScrollLeft === 0 && wideAt1.boardScrollTop === 0,
+    `Tab into off-screen column in wide canvas table scrolls horizontally (${JSON.stringify(wideAt1)})`,
+  );
+  await press('Escape');
+  await sleep(120);
+
+  // Zoom canvas out (non-default zoom) and verify wide-table horizontal scroll still keeps off-screen column in view.
+  await click(await point('[aria-label="Zoom out"]'));
+  await sleep(150);
+  await double(await point('[data-node-id="wide"] .canvas-node-content'));
+  await sleep(300);
+  await click(await point('[data-node-id="wide"] td', 'w0a'));
+  await sleep(120);
+  for (let i = 0; i < 7; i++) await press('Tab');
+  await sleep(120);
+  const wideZoomed = await wideMetrics();
+  check(
+    Math.abs(wideZoomed.scaleX - 1) > 0.1 && wideZoomed.cellText === 'w0h' && wideZoomed.inViewX && wideZoomed.widgetScrollLeft > 0 && wideZoomed.boardScrollLeft === 0 && wideZoomed.boardScrollTop === 0,
+    `Tab into off-screen column in wide canvas table scrolls horizontally at non-default zoom (${JSON.stringify(wideZoomed)})`,
   );
   await press('Escape');
 });
