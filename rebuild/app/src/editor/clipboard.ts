@@ -69,6 +69,7 @@ const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
 const pendingPastes: number[] = [];
 const pasteActions: number[] = [];
 let currentPasteAction = 0;
+let pasteClearTimer: ReturnType<typeof setTimeout> | undefined;
 const enqueue = (queue: number[], id: number) => {
   if (queue.length >= PASTE_QUEUE_MAX) queue.shift();
   queue.push(id);
@@ -77,6 +78,7 @@ const clearPasteQueues = () => {
   pendingPastes.length = 0;
   pasteActions.length = 0;
   currentPasteAction = 0;
+  clearTimeout(pasteClearTimer);
 };
 globalThis.window?.addEventListener?.("grove-paste", (event) => {
   const id = (event as CustomEvent<number>).detail;
@@ -95,11 +97,12 @@ globalThis.window?.addEventListener?.("mousedown", (event) => {
   if (event.isTrusted) clearPasteQueues();
 }, true);
 // Consume one queued action per paste event on document capture (after any window-level test
-// filter and before target paste handlers). A microtask clears it so plain-text pastes cannot
-// leave a stale action ID behind for a later copied-file paste.
+// filter and before target paste handlers). Clear it in a macrotask (not a microtask, which
+// browsers run between native event listeners) so plain-text pastes cannot leave a stale ID.
 globalThis.document?.addEventListener?.("paste", () => {
   currentPasteAction = pasteActions.shift() ?? 0;
-  queueMicrotask(() => { currentPasteAction = 0; });
+  clearTimeout(pasteClearTimer);
+  pasteClearTimer = setTimeout(() => { currentPasteAction = 0; }, 0);
 }, true);
 
 function copiedFiles(): Promise<Incoming> {
