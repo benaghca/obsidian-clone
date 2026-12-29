@@ -293,7 +293,7 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   const medianMs = sortedMs[Math.floor(sortedMs.length / 2)];
   check(kept.connected, `Tab and cell edit in 300-row table preserve untouched cell DOM nodes without full repaint`);
   check(kept.notHeading, `single-cell repaint keeps "# not heading" as plain cell text, not a heading`);
-  check(medianMs < 55, `Tab in 300-row table stays fast (median ${medianMs} ms, runs: ${JSON.stringify(syncMs)})`);
+  check(medianMs < 30, `Tab in 300-row table stays fast (median ${medianMs} ms, runs: ${JSON.stringify(syncMs)})`);
 
   // Verify footnotes & escaped wikilinks inside a single-cell repaint render properly after leaving cell.
   await open('TN/CellRich.md', '| Col | Notes |\n| --- | ----- |\n| one | [[Welcome\\|Home]] [^f1] |\n\n[^f1]: Note text.\n', 300);
