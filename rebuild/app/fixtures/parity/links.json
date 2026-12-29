@@ -119,6 +119,9 @@
     { "name": "fenced code inside a list item is skipped", "input": ["- item", "    ```", "    [[No]]", "    ```", "- [[Yes]]"], "expected": ["Yes"] },
     { "name": "fenced code inside a blockquote is skipped", "input": ["> ```", "> [[No]]", "> ```", "> [[Yes]]"], "expected": ["Yes"] },
     { "name": "unclosed fence in a list or quote ends with its container", "input": ["- ```", "  [[No]]", "- [[Yes1]]", "> ```", "> [[No]]", "[[Yes2]]"], "expected": ["Yes1", "Yes2"] },
-    { "name": "lazy continuation fence inside a list item is skipped", "input": ["- item", "lazy", "    ```", "    [[No]]", "    ```", "[[Yes]]"], "expected": ["Yes"] }
+    { "name": "lazy continuation fence inside a list item is skipped", "input": ["- item", "lazy", "    ```", "    [[No]]", "    ```", "[[Yes]]"], "expected": ["Yes"] },
+    { "name": "blockquote tab preserves unused columns for nested list fence", "input": ["> - item", ">\t```", ">\t[[No]]", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "blockquote tab plus two spaces is too indented to close fence", "input": ["> ```", ">\t  ```", "> [[No]]", ">\t```", "> [[Yes]]"], "expected": ["Yes"] },
+    { "name": "link reference definition in list item does not open a lazy paragraph", "input": ["- [ref]: /url", "lazy", "    ```", "    [[Yes1]]", "    ```", "[[Yes2]]"], "expected": ["Yes1", "Yes2"] }
   ]
 }

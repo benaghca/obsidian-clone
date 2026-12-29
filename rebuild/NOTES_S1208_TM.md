@@ -49,6 +49,49 @@ No new crates or npm packages. Files stay in Obsidian formats (Markdown, YAML fr
 
 ## Known gaps
 
-- `src-tauri/src/index/parse.rs` (and `wikilinkTargets`) now skip fenced code in lists and quotes, but still index links inside indented code blocks and HTML blocks (documented in `fixtures/parity/links.json`).
+- `src-tauri/src/index/parse.rs` (and `wikilinkTargets`) now skip fenced code in lists and quotes (including blockquote tabs and single-line link reference definitions), but still index links inside indented code blocks and HTML blocks (documented in `fixtures/parity/links.json`).
 - In Live Preview (`src/editor/livePreview.ts`), the closing fence line of a fenced code block inside a blockquote (`> \`\`\``) stays faintly visible because `decorateCodeBlock` does not strip leading `> ` markers before testing for the closing fence.
+- `@lezer/markdown` ignores a tab after `>` when opening a blockquote (`isBlockquote`) and consumes all columns of a tab after `>` when continuing one (`DefaultSkipMarkup[Type.Blockquote]`), so Live Preview can still style `> Introduction\n>\n>\t  [[Note]]` as a link even though CommonMark 0.31.2 treats it as indented code and our rewriter preserves it.
 - Multi-line CommonMark link reference definitions (split across multiple lines before an indented code block) are not tracked; single-line link reference definitions are.
+
+## Fix r2
+
+Addresses the independent review in `REVIEW_TM_r1.md` (1 SHOULD-FIX and all 3 NITs).
+
+### What changed
+
+| Item | Files | Details |
+|---|---|---|
+| SHOULD-FIX: Preserve unused tab columns after blockquote `>` padding | `rebuild/app/src/links/internal.ts`, `rebuild/app/src-tauri/src/index/parse.rs` | Replaced `takeQuote` / `take_quote`'s full-tab consumption with `advanceTo(line, i, c, c + 1)` / `advance_to(line, i, c, c + 1)` for both opening and continuing blockquotes. After `>`, at most one column of optional space is consumed, leaving remaining tab columns in place for content indentation (e.g. `>\t  [[Old]]` = 2 leftover tab columns + 2 spaces = 4 columns of indented code) and nested list/fence alignment per CommonMark 0.31.2. |
+| NIT 1: Challenge protected links on move across all three surfaces | `rebuild/app/scripts/test-s1208-tm.mjs` | Added the reviewer's blockquote-tab continuation case (`> Introduction`, `>`, `>\t  [[Target]]`, `>\t [[Target]]`) to `Notes.md`, `Board.canvas`, and `Sketch.excalidraw`, and seeded protected references to `Renamed` (4-space indented code, `> MoveCheck\n>\n>\t  [[Renamed]]`, and `<div>`/`<pre>` HTML blocks) across all three surfaces before dragging `TM/Renamed.md` into `TM/Archive`, verifying all three afterward. |
+| NIT 2: Rust/TS fence parity after link reference definitions | `rebuild/app/src-tauri/src/index/parse.rs`, `rebuild/app/fixtures/parity/links.json` | Added `is_link_ref` in `parse.rs` matching TS `LINK_REF` so single-line link reference definitions do not open a lazy paragraph before a list-indented fence. Added 3 shared parity cases to `fixtures/parity/links.json` (blockquote-tab list fence, 4-column blockquote-tab closing fence, and link-ref before lazy line + fence). |
+| NIT 3: Bound repeated bullet thematic-break scanning to O(n) | `rebuild/app/src/links/internal.ts`, `rebuild/app/src-tauri/src/index/parse.rs` | Replaced per-iteration suffix rescans with `thematicEnd` / `thematic_end` plus `(failCh, failAt)` memoization inside `open`, so repeated bullet markers like `"- ".repeat(4000) + "[[Old]]"` inspect each byte at most once. |
+| Regressions | `rebuild/app/src/links/internal.test.ts`, `rebuild/app/src/links/surface.test.ts`, `rebuild/app/src-tauri/src/index/tests.rs` | Added regressions for the reviewer's blockquote-tab continuation case in notes, canvas cards, and drawing text, column-offset blockquote tabs, 4-column closing fences, link-ref parity, and 4,000-deep bullet lines. Moved the two TK r4 `>\t` list-fence cases from the Lezer-cross-checked table to the CommonMark 0.31.2 block (updating expected line 4 from `> [[Old]]` to `> [[New]]` to match CommonMark rather than Lezer's tab bug), and checked `>\t-` tab variations for CommonMark column-equivalence. |
+
+### Pre-fix reproduction on `858e8ad0` and post-fix verification
+
+- **Pre-fix on `858e8ad0` (before editing production code, run via `gheavy`):**
+  - Focused Vitest (`internal.test.ts`, `surface.test.ts`, `parity.test.ts`): **4 failed** — `internal.test.ts` rewrote `>\t  [[Old]] ![[Old#^blk]] [md](Dir/Old.md)` (`count: 5` instead of `2`); `surface.test.ts` rewrote `>\t  [[Old]]` inside canvas card and drawing text; `parity.test.ts` failed both blockquote-tab `links.json` cases (`[]` vs `["Yes"]`, `["No"]` vs `["Yes"]`).
+  - Rust tests (`cargo test --offline -- blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast parity`): **2 failed** — `blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast` got `[("Deep.md", 1), ("Tabs.md", 3)]` instead of `[("Deep.md", 1), ("Tabs.md", 5), ("Tabs.md", 9)]`; `index::parity::corpus` failed all 3 new `links.json` cases.
+- **Post-fix (all run offline, one at a time, through `~/workspaces/remote/bc-share/grove-1208/gheavy`):**
+  - Focused Vitest (`internal.test.ts`, `surface.test.ts`, `parity.test.ts`): **3 files passed, 516 tests passed** (199ms).
+  - `npx tsc --noEmit`: PASS.
+  - Rust index tests (`CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tm cargo test --offline index::`): **94 passed, 0 failed** (4 ignored benchmarks, 17.19s), including `index::parity::corpus` and `blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast`.
+  - Full Vitest (`npx vitest run`): **178 files passed, 3,354 tests passed**.
+  - Full `npm test`: passed all unit tests (Vitest 178/178, 3,354/3,354) and early browser scripts up to `scripts/test-canvas-navigation.mjs`, which failed on a pre-existing `Shift+1 fits the focused canvas` focus/timing assertion (also reproduced when rerun alone; unrelated to links/parsing). Tracked `rebuild/round23-shots/grove-canvas.png` restored via `git checkout --`.
+  - Affected headless Chromium scripts (all PASS): `test-s1208-tm.mjs`, `test-s1208-tl.mjs`, `test-s1208-tk.mjs`, `test-s1208-ti.mjs`, `test-s1208-sk.mjs`, `test-links-embeds-edge.mjs`, `test-links-embeds-edge-browser.mjs`, `test-table-links.mjs`, `test-relative-links.mjs`, `test-property-links.mjs`.
+  - `git diff --check 2124a550`: PASS.
+
+### Real Tauri app check (Fix r2)
+
+- Rebuilt `/mnt/build/cargo/grove-s1208-tm/debug/grove` (`cargo build --offline`, `CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tm`).
+- Ran inside a fresh private headless sway (`WAYLAND_DISPLAY=/tmp/grove-s1208-tm-r2-run/wayland-1`, `VAULT=/tmp/grove-s1208-tm-r2-vault`, 1600×1000, never touching Chris's real display).
+- Verified Backlinks on `TM/Alpha.md` showed `5 backlinks` (skipping list fence and `>\t[[Alpha]]` in `> - item` tab fence, while including `> [[Alpha]]` after that fence exits and `    [[Alpha]]` after `- [ref]: /url` + `lazy`).
+- Opened `TM/Board.canvas` and `TM/Sketch.excalidraw` side by side (context menus opened instantly), renamed `TM/Alpha.md` → `Beta.md` (`"Update 11 links in 3 files to point at the new name?"`), accepted **Update**, and verified all 11 live links updated while `>\t  [[Alpha]]`, 4-space indented code, and HTML blocks stayed untouched across all three files (keeping indent-2 canvas JSON and single-line drawing JSON).
+- Dragged `TM/Beta.md` into `TM/Archive` with `newLinkFormat: "relative"`, verifying live links updated to `TM/Archive/Beta` / `Archive/Beta` across `Welcome.md`, `TM/Board.canvas`, and `TM/Sketch.excalidraw` while protected `[[Beta]]` in `    [[Beta]]`, `> MoveCheck\n>\n>\t  [[Beta]]`, and `<div>`/`<pre>` stayed unchanged.
+- Switched to `Welcome` via `Ctrl+O`, typed `Fix r2 verified.`, confirmed disk save, closed cleanly via `swaymsg kill` (no crashes), and stopped sway, Vite, `vinput`, and the app.
+
+### Size (Fix r2)
+
+- Fix r2 alone (against `858e8ad0`, excluding notes/findings): **7 files changed, 372 insertions, 54 deletions (net +318 lines)** (`internal.ts` +37/-20, `parse.rs` +140/-19, tests/fixtures/script +195/-15).
+- Cumulative against `2124a550` (excluding task brief, notes, and findings): **10 files changed, 1,306 insertions, 105 deletions (net +1,201 lines)**.

@@ -196,6 +196,8 @@ impl FenceReader {
     }
 
     fn open(&mut self, line: &str, mut pos: usize, mut col: usize, mut carried: bool) -> bool {
+        let mut fail_ch = 0u8;
+        let mut fail_at = 0usize;
         loop {
             let edge = col;
             let (indent, rest) = indent_of(&line[pos..], col);
@@ -225,12 +227,29 @@ impl FenceReader {
                 carried = false;
                 continue;
             }
-            if (carried && is_setext(rest)) || is_thematic(rest) {
+            if carried && is_setext(rest) {
                 self.paragraph = false;
                 return false;
             }
+            if let Some(&ch) = rest.as_bytes().first() {
+                if matches!(ch, b'-' | b'*' | b'_') {
+                    let text_start = line.len() - rest.len();
+                    if !(ch == fail_ch && text_start < fail_at) {
+                        match thematic_end(line, text_start) {
+                            Ok(()) => {
+                                self.paragraph = false;
+                                return false;
+                            }
+                            Err(at) => {
+                                fail_ch = ch;
+                                fail_at = at;
+                            }
+                        }
+                    }
+                }
+            }
             let Some((mlen, ordered)) = list_marker(rest) else {
-                self.paragraph = true;
+                self.paragraph = carried || !is_link_ref(rest);
                 return false;
             };
             if carried && !breaking_bullet(rest, false) && !breaking_ordered(rest, false) {
@@ -347,11 +366,7 @@ fn take_quote(line: &str, pos: usize, col: usize, opening: bool) -> Option<(usiz
     }
     i += 1;
     c += 1;
-    if bytes.get(i) == Some(&b' ') || (!opening && bytes.get(i) == Some(&b'\t')) {
-        c += if bytes[i] == b'\t' { 4 - (c % 4) } else { 1 };
-        i += 1;
-    }
-    Some((i, c))
+    Some(advance_to(line, i, c, c + 1))
 }
 
 fn fence_marker(text: &str) -> Option<(u8, usize, &str)> {
@@ -386,23 +401,129 @@ fn is_setext(text: &str) -> bool {
     bytes[n..].iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-fn is_thematic(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let Some(&ch) = bytes.first() else {
-        return false;
+fn thematic_end(line: &str, start: usize) -> Result<(), usize> {
+    let bytes = line.as_bytes();
+    let Some(&ch) = bytes.get(start) else {
+        return Err(start);
     };
     if !matches!(ch, b'-' | b'*' | b'_') {
-        return false;
+        return Err(start);
     }
     let mut count = 0;
-    for &b in bytes {
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
         if b == ch {
             count += 1;
         } else if b != b' ' && b != b'\t' {
+            return Err(i);
+        }
+    }
+    if count >= 3 {
+        Ok(())
+    } else {
+        Err(bytes.len())
+    }
+}
+
+fn is_thematic(text: &str) -> bool {
+    thematic_end(text, 0).is_ok()
+}
+
+/// Single-line CommonMark link reference definition (ends before indented code or lazy
+/// continuations instead of starting a paragraph), matching `LINK_REF` in `src/links/internal.ts`.
+fn is_link_ref(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('[') else {
+        return false;
+    };
+    let mut chars = rest.char_indices();
+    let mut label_len = 0usize;
+    let mut after_label = None;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if chars.next().is_none() {
+                    return false;
+                }
+                label_len += 1;
+            }
+            '[' => return false,
+            ']' => {
+                after_label = Some(&rest[i + 1..]);
+                break;
+            }
+            _ => label_len += 1,
+        }
+    }
+    if label_len == 0 {
+        return false;
+    }
+    let Some(rest) = after_label.and_then(|s| s.strip_prefix(':')) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        return false;
+    }
+    let rest = if let Some(inner) = rest.strip_prefix('<') {
+        let mut end = None;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '>' => {
+                    end = Some(i);
+                    break;
+                }
+                '<' | '\n' => return false,
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return false;
+        };
+        &inner[end + 1..]
+    } else {
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            if c.is_whitespace() {
+                end = i;
+                break;
+            }
+            if c == '<' || c == '>' {
+                return false;
+            }
+        }
+        if end == 0 {
+            return false;
+        }
+        &rest[end..]
+    };
+    let after_ws = rest.trim_start_matches([' ', '\t']);
+    if after_ws.is_empty() {
+        return true;
+    }
+    if after_ws.len() == rest.len() {
+        return false;
+    }
+    let mut chars = after_ws.chars();
+    let close = match chars.next() {
+        Some('"') => '"',
+        Some('\'') => '\'',
+        Some('(') => ')',
+        _ => return false,
+    };
+    let inner = &after_ws[1..];
+    let mut end = None;
+    for (i, c) in inner.char_indices() {
+        if c == close {
+            end = Some(i);
+            break;
+        }
+        if c == '\n' || (close == ')' && c == '(') {
             return false;
         }
     }
-    count >= 3
+    let Some(end) = end else {
+        return false;
+    };
+    inner[end + 1..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
 fn list_marker(text: &str) -> Option<(usize, bool)> {

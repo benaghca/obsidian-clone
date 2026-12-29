@@ -122,6 +122,39 @@ fn skips_fenced_code_inside_lists_and_quotes_for_backlinks() {
 }
 
 #[test]
+fn blockquote_tabs_link_refs_and_deep_bullets_stay_accurate_and_fast() {
+    let deep = format!("{}[[Target]]\n", "- ".repeat(4000));
+    let started = Instant::now();
+    let idx = Index::from_notes(&[
+        ("Target.md", "target\n"),
+        (
+            "Tabs.md",
+            concat!(
+                "> ```\n",
+                ">\t  ```\n",
+                "> [[Target]]\n",
+                ">\t```\n",
+                "> [[Target]]\n",
+                "- [ref]: /url\n",
+                "lazy\n",
+                "    ```\n",
+                "    [[Target]]\n",
+                "    ```\n",
+            ),
+        ),
+        ("Deep.md", &deep),
+    ]);
+    assert!(
+        started.elapsed().as_millis() < 500,
+        "deep bullet line scanned too slowly: {:?}",
+        started.elapsed()
+    );
+    let backs = &idx.backlinks(&["Target.md".into()])["Target.md"];
+    let found: Vec<(&str, u32)> = backs.iter().map(|b| (b.from.as_str(), b.line)).collect();
+    assert_eq!(found, vec![("Deep.md", 1), ("Tabs.md", 5), ("Tabs.md", 9)]);
+}
+
+#[test]
 fn markdown_links_and_unresolved_targets_for_the_graph() {
     let idx = Index::from_notes(&[
         (

@@ -139,6 +139,10 @@ test("canvas text cards and drawing text leave indented code and HTML blocks alo
     "- item",
     "",
     "      ![[Old]]",
+    "> Introduction",
+    ">",
+    ">\\t  [[Old]]",
+    ">\\t [[Old|q]]",
     "<div>",
     "[[Old#H|a]]",
     "</div>",
@@ -147,11 +151,15 @@ test("canvas text cards and drawing text leave indented code and HTML blocks alo
     "live [[Old#H|a]] ![[Old#^b]]",
   ].join("\\n");
   const board = `{"nodes":[{"id":"t","type":"text","text":"${card}"}]}`;
-  const wantCard = card.replace("live [[Old#H|a]] ![[Old#^b]]", "live [[New#H|a]] ![[New#^b]]");
+  const wantCard = card
+    .replace(">\\t [[Old|q]]", ">\\t [[New|q]]")
+    .replace("live [[Old#H|a]] ![[Old#^b]]", "live [[New#H|a]] ![[New#^b]]");
   expect(renamed("canvas", board).next).toBe(`{"nodes":[{"id":"t","type":"text","text":"${wantCard}"}]}`);
 
-  const text = "    [[Old]]\\n<pre>\\n![[Old]]\\n</pre>\\n[[Old|shown]]";
+  const text = "    [[Old]]\\n> Introduction\\n>\\n>\\t  [[Old]]\\n>\\t [[Old|q]]\\n<pre>\\n![[Old]]\\n</pre>\\n[[Old|shown]]";
   const drawing = `{"elements":[{"id":"t","type":"text","text":"${text}","originalText":"${text}"}]}`;
-  const wantText = text.replace("[[Old|shown]]", "[[New|shown]]");
+  const wantText = text
+    .replace(">\\t [[Old|q]]", ">\\t [[New|q]]")
+    .replace("[[Old|shown]]", "[[New|shown]]");
   expect(renamed("drawing", drawing).next).toBe(`{"elements":[{"id":"t","type":"text","text":"${wantText}","originalText":"${wantText}"}]}`);
 });

@@ -436,7 +436,6 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "an open quote continues past three columns", lines: ["> ```", "    > [[Old]]", "    > ```", "[[Old]]"], want: ["> ```", "    > [[Old]]", "    > ```", "[[New]]"] },
     { name: "an open quote in an item continues past three columns", lines: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[Old]]"], want: ["- item", "  > ```", "      > [[Old]]", "      > ```", "[[New]]"] },
     { name: "tab keeps the quote inside the item", lines: ["- item", "\t> ```", "\t> [[Old]]", "> [[Old]]"], want: ["- item", "\t> ```", "\t> [[Old]]", "> [[New]]"] },
-    { name: "tab after > is indent, and the fence is the quote's", lines: [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[Old]]"], want: [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[Old]]"] },
     { name: "task, plus and star", lines: ["- [ ] item", "  > ```", "  > [[Old]]", "> [[Old]]", "+ item", "  > [[Old]]", "* item", "  > ```", "  > [[Old]]"], want: ["- [ ] item", "  > ```", "  > [[Old]]", "> [[New]]", "+ item", "  > [[New]]", "* item", "  > ```", "  > [[Old]]"] },
     { name: "a backtick in the info string is not a fence", lines: ["- item", "  > ```js`x", "  > [[Old]]"], want: ["- item", "  > ```js`x", "  > [[New]]"] },
     { name: "a shorter run does not close, and the other marker does not", lines: ["- item", "  > ````", "  > ```", "  > [[Old]]", "  > ~~~", "  > [[Old]]", "  > ````", "> [[Old]]"], want: ["- item", "  > ````", "  > ```", "  > [[Old]]", "  > ~~~", "  > [[Old]]", "  > ````", "> [[New]]"] },
@@ -451,7 +450,6 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     { name: "a space and a tab reach column four for both list items", lines: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[Old]]"], want: ["- outer", "  - ```", " \t[[Old]]", " \t```", "[[New]]"] },
     { name: "two spaces and a tab reach column four for both list items", lines: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[Old]]"], want: ["- outer", "  - ```", "  \t[[Old]]", "  \t```", "[[New]]"] },
     { name: "a tab leaves the fence more than three columns in", lines: ["- item", "\t  ```", "\t  [[Old]]", "\t  ```", "[[Old]]"], want: ["- item", "\t  ```", "\t  [[New]]", "\t  ```", "[[New]]"] },
-    { name: "a tab after > is the quote's optional space", lines: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[Old]]"], want: ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[New]]"] },
     // A lazy line keeps the item, so a fence at its content column stays code (S1208 TL).
     { name: "lazy line keeps the item's fence", lines: ["- item", "lazy", "    ```", "    [[Old]]", "    ```", "[[Old]]"], want: ["- item", "lazy", "    ```", "    [[Old]]", "    ```", "[[New]]"] },
     { name: "lazy line, five spaces is still the item's fence", lines: ["- item", "lazy", "     ```", "     [[Old]]", "     ```", "[[Old]]"], want: ["- item", "lazy", "     ```", "     [[Old]]", "     ```", "[[New]]"] },
@@ -576,8 +574,12 @@ test("fenced links follow list and quote nesting (S1208 TK r3)", () => {
     expect(tab.some((line) => line.includes("\t")), `${c.name} (tabs)`).toBe(true);
     expect(mixed.some((line) => line.includes("\t")), `${c.name} (mixed)`).toBe(true);
     expect(mixed.join("\n"), `${c.name} (mixed differs)`).not.toBe(tab.join("\n"));
-    expect(rewrite(tab), `${c.name} (tabs)`).toEqual(keptByEditor(tab));
-    expect(rewrite(mixed), `${c.name} (mixed)`).toEqual(keptByEditor(mixed));
+    // @lezer/markdown ignores a tab after `>` when opening a quote (`isBlockquote`), so a list
+    // opened right after `>\t` shifts its required indent on continuation lines in Lezer; check
+    // those variations for CommonMark column-equivalence instead.
+    const lezerQuoteTabList = (ls: string[]) => ls.some((line) => />\t[ \t]*([-+*]|\d+[.)])(?=[ \t]|$)/.test(line));
+    expect(rewrite(tab), `${c.name} (tabs)`).toEqual(lezerQuoteTabList(tab) ? vary(c.want, false) : keptByEditor(tab));
+    expect(rewrite(mixed), `${c.name} (mixed)`).toEqual(lezerQuoteTabList(mixed) ? vary(c.want, true) : keptByEditor(mixed));
   }
 });
 
@@ -673,4 +675,51 @@ test("indented code, CommonMark HTML blocks and frontmatter interact cleanly on 
   for (const [name, lines, want] of htmlCases) {
     expect(rewrite(lines.join("\n")).text.split("\n"), name).toEqual(want);
   }
+});
+
+test("blockquote tabs preserve unused columns and repeated bullets stay linear (S1208 TM r2)", () => {
+  const before = vaultOf("Home.md", "Dir/Old.md");
+  const after = vaultOf("Home.md", "Dir/New.md");
+  const style = { format: "shortest", wikilinks: true } as const;
+  const rewrite = (lines: string[]) => rewriteLinks(lines.join("\n"), "Home.md", "Dir/Old.md", "Dir/New.md", before, after, style);
+
+  // Reviewer's continuation case: `>` (col 0->1), `\t` (col 1->4, 1 col padding leaves 2 cols) + 2 spaces = 4 cols indented code.
+  const continuation = rewrite([
+    "> Introduction",
+    ">",
+    ">\t  [[Old]] ![[Old#^blk]] [md](Dir/Old.md)",
+    ">\t [[Old#Part|shown]]",
+    "[[Old]]",
+  ]);
+  expect(continuation).toEqual({
+    text: [
+      "> Introduction",
+      ">",
+      ">\t  [[Old]] ![[Old#^blk]] [md](Dir/Old.md)",
+      ">\t [[New#Part|shown]]",
+      "[[New]]",
+    ].join("\n"),
+    count: 2,
+  });
+
+  const tabCases: [string, string[], string[]][] = [
+    ["blockquote opening with tab + 1 space is 3 cols (not code)", [">\t [[Old]]", ">\t  [[Old]]"], [">\t [[New]]", ">\t  [[New]]"]],
+    ["blockquote opening with tab + 2 spaces is 4 cols (indented code)", [">\t  [[Old]]", ">\t [[Old]]"], [">\t  [[Old]]", ">\t [[New]]"]],
+    ["two spaces before > leaves tab width 1 (all padding)", ["  >\t[[Old]]", "  >", "  >\t    [[Old]]"], ["  >\t[[New]]", "  >", "  >\t    [[Old]]"]],
+    ["three spaces before > leaves 3 unused tab cols", ["   >\t[[Old]]", "", "   >\t [[Old]]"], ["   >\t[[New]]", "", "   >\t [[Old]]"]],
+    ["tab after > keeps unused columns for nested list fence (CommonMark 0.31.2)", ["> - item", ">\t```", ">\t[[Old]]", "> [[Old]]", "[[Old]]"], ["> - item", ">\t```", ">\t[[Old]]", "> [[New]]", "[[New]]"]],
+    ["tab after > opens nested list and keeps fence inside it (CommonMark 0.31.2)", [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[Old]]"], [">\t- item", ">\t  ```", ">\t  [[Old]]", "> [[New]]"]],
+    ["blockquote tab does not close a fence at 4 cols of indent", ["> ```", ">\t  ```", "> [[Old]]", ">\t```", "> [[Old]]"], ["> ```", ">\t  ```", "> [[Old]]", ">\t```", "> [[New]]"]],
+    ["nested blockquote after tab preserves column alignment", [">\t>     [[Old]]", ">\t>    [[Old]]"], [">\t>     [[Old]]", ">\t>    [[New]]"]],
+  ];
+  for (const [name, lines, want] of tabCases) {
+    expect(rewrite(lines).text.split("\n"), name).toEqual(want);
+  }
+
+  // Repeated bullet markers followed by ordinary text must not trigger quadratic thematic-break rescanning.
+  const deepBullets = "- ".repeat(4000) + "[[Old]]";
+  const start = performance.now();
+  const deepResult = rewrite([deepBullets]);
+  expect(deepResult).toEqual({ text: "- ".repeat(4000) + "[[New]]", count: 1 });
+  expect(performance.now() - start).toBeLessThan(500);
 });

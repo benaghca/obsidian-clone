@@ -305,16 +305,27 @@ function matchHtmlBlock(text: string, breaking: boolean): { end: RegExp | null }
   return null;
 }
 
+/**
+ * Whether `line.slice(start)` is a thematic break (3+ of the same `-`, `*` or `_` with only
+ * spaces/tabs between). Returns `true` if so, or the index in `line` of the first disqualifying
+ * character (or `line.length` if fewer than 3 markers remain) so nested bullet scanning avoids
+ * rescanning the same suffix.
+ */
+function thematicEnd(line: string, start: number): number | true {
+  const ch = line[start];
+  if (ch !== "-" && ch !== "*" && ch !== "_") return start;
+  let count = 0;
+  for (let i = start; i < line.length; i++) {
+    const c = line[i];
+    if (c === ch) count++;
+    else if (c !== " " && c !== "\t") return i;
+  }
+  return count >= 3 ? true : line.length;
+}
+
 /** A thematic break: three or more of the same `-`, `*` or `_`, with only spaces between. */
 function isThematic(text: string): boolean {
-  const ch = text[0];
-  if (ch !== "-" && ch !== "*" && ch !== "_") return false;
-  let count = 0;
-  for (const c of text) {
-    if (c === ch) count++;
-    else if (c !== " " && c !== "\t") return false;
-  }
-  return count >= 3;
+  return thematicEnd(text, 0) === true;
 }
 
 function isFence(text: string): boolean {
@@ -382,8 +393,8 @@ function indentOf(text: string, column = 0): { indent: number; rest: string } {
  * A tab advances to the next multiple of four. A list, quote or fence that needs only some of those
  * columns leaves the rest for whatever is nested in it: the cursor stays on the tab (S1208 TK r4).
  * Obsidian indents a nested list with a tab, and one tab can be enough for two items. The optional
- * space after `>` may be a tab. A quote that is opening leaves that tab as indent; a quote that is
- * already open takes every column of it.
+ * space after `>` takes at most one column, so a tab after `>` preserves its remaining columns for
+ * content indentation or nested containers per CommonMark 0.31.2 (S1208 TM r2).
  *
  * A paragraph continues on a line that drops its quote or list markers, and those containers stay
  * open, which is how the editor keeps a fence indented under the item after a lazy line (S1208 TL).
@@ -417,10 +428,10 @@ export function markdownBlockReader(options: { indented?: boolean; html?: boolea
     }
     return { pos, col };
   };
-  // `opening` stops at three columns, and takes one real space after `>`. A tab there stays indent
-  // in front of the next marker. A quote already open takes the next tab as its optional space and
-  // keeps every column of that tab, as the editor's parser does. A tab an outer list has already
-  // partly used contributes only the columns left, counted from the column where the list stopped.
+  // `opening` stops at three columns before `>`. After `>`, at most one column of optional padding
+  // is consumed (`advanceTo(..., c + 1)`), so a tab preserves its unused columns for content
+  // indentation or nested containers. A tab an outer list or quote has already partly used
+  // contributes only the columns left, counted from the column where the outer container stopped.
   const takeQuote = (line: string, pos: number, col: number, opening: boolean) => {
     let i = pos, c = col, used = 0;
     while (i < line.length && (line[i] === " " || line[i] === "\t")) {
@@ -433,11 +444,7 @@ export function markdownBlockReader(options: { indented?: boolean; html?: boolea
     if (line[i] !== ">") return null;
     i++;
     c++;
-    if (line[i] === " " || (!opening && line[i] === "\t")) {
-      c += line[i] === "\t" ? 4 - (c % 4) : 1;
-      i++;
-    }
-    return { pos: i, col: c };
+    return advanceTo(line, i, c, c + 1);
   };
   /** How far `line` stays inside `boxes`, and the cursor at the edge of the last one that continued. */
   const matchPrefix = (line: string) => {
@@ -479,6 +486,7 @@ export function markdownBlockReader(options: { indented?: boolean; html?: boolea
    * code, and a type 7 HTML block cannot interrupt it.
    */
   const open = (line: string, pos: number, col: number, carried: boolean): boolean => {
+    let failCh = "", failAt = -1;
     for (;;) {
       const edge = col;
       const here = indentOf(line.slice(pos), col);
@@ -515,7 +523,16 @@ export function markdownBlockReader(options: { indented?: boolean; html?: boolea
       // A setext underline ends the paragraph it continues. A thematic break takes precedence over a
       // bullet list marker (`- - -`) and ends any paragraph.
       if (carried && SETEXT.test(here.rest)) { paragraph = false; return false; }
-      if (isThematic(here.rest)) { paragraph = false; return false; }
+      const thematicCh = here.rest[0];
+      if (thematicCh === "-" || thematicCh === "*" || thematicCh === "_") {
+        const textStart = line.length - here.rest.length;
+        if (!(thematicCh === failCh && textStart < failAt)) {
+          const res = thematicEnd(line, textStart);
+          if (res === true) { paragraph = false; return false; }
+          failCh = thematicCh;
+          failAt = res;
+        }
+      }
       const marker = LIST_MARK.exec(here.rest);
       if (!marker || (carried && !breakingBullet(here.rest, false) && !breakingOrdered(here.rest, false))) {
         paragraph = !carried && LINK_REF.test(here.rest) ? false : true;

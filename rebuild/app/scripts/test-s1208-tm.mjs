@@ -78,6 +78,21 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '>     [[Target]]',
     '>    [[Target]]',
     '',
+    '> Introduction',
+    '>',
+    '>\t  [[Target]]',
+    '>\t [[Target]]',
+    '',
+    '    [[Renamed]] ![[Renamed]] [md](Renamed.md)',
+    '',
+    '> MoveCheck',
+    '>',
+    '>\t  [[Renamed]]',
+    '',
+    '<div>',
+    '[[Renamed]]',
+    '</div>',
+    '',
     '<pre>',
     '[[Target]]',
     '</pre>',
@@ -109,11 +124,21 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
 
   const cardText = [
     '    [[Target]]',
+    '    [[Renamed]]',
     '- item',
     '',
     '      ![[Target]]',
+    '> Introduction',
+    '>',
+    '>\t  [[Target]]',
+    '>\t [[Target|q]]',
+    '',
+    '> MoveCheck',
+    '>',
+    '>\t  [[Renamed]]',
     '<div>',
     '[[Target#Part|a]]',
+    '[[Renamed]]',
     '</div>',
     '',
     '<!-- [[Target]] -->',
@@ -128,7 +153,23 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     edges: [],
   }, null, 2);
 
-  const drawText = '    [[Target]]\n<pre>\n![[Target]]\n</pre>\n[[Target|card]]';
+  const drawText = [
+    '    [[Target]]',
+    '    [[Renamed]]',
+    '> Introduction',
+    '>',
+    '>\t  [[Target]]',
+    '>\t [[Target|q]]',
+    '',
+    '> MoveCheck',
+    '>',
+    '>\t  [[Renamed]]',
+    '<pre>',
+    '![[Target]]',
+    '![[Renamed]]',
+    '</pre>',
+    '[[Target|card]]',
+  ].join('\n');
   const drawing = JSON.stringify({
     type: 'excalidraw', version: 2, source: 'grove',
     elements: [
@@ -209,13 +250,13 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
   await press('Enter');
 
   // Count:
-  // Notes.md: 1 (frontmatter) + 3 (See line) + 1 (Para 4sp) + 1 (list 5sp) + 1 (quote 4sp) + 1 (div blank) + 1 (Para2 span) + 1 (Inline span) = 10
-  // Board.canvas: 2 (live [[Target#Part|shown]] and ![[Target#^blk]])
-  // Sketch.excalidraw: 2 (text + originalText live [[Target|card]])
-  // Total = 14 links in 3 files.
+  // Notes.md: 1 (frontmatter) + 3 (See line) + 1 (Para 4sp) + 1 (list 5sp) + 1 (quote 4sp) + 1 (quote tab+1sp) + 1 (div blank) + 1 (Para2 span) + 1 (Inline span) = 11
+  // Board.canvas: 3 (quote tab+1sp + live [[Target#Part|shown]] and ![[Target#^blk]])
+  // Sketch.excalidraw: 4 (text + originalText: quote tab+1sp + live [[Target|card]])
+  // Total = 18 links in 3 files.
   const asked = await until(() => run(() => document.querySelector('.modal-content')?.textContent?.includes('Update ')));
   const question = await run(() => document.querySelector('.modal-content')?.textContent ?? '');
-  check(asked && question.includes('Update 14 links in 3 files'), `dialog counts only live links outside indented code and HTML blocks (${question})`);
+  check(asked && question.includes('Update 18 links in 3 files'), `dialog counts only live links outside indented code and HTML blocks (${question})`);
   await button('Update');
 
   const expectedNote = [
@@ -245,6 +286,21 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     '',
     '>     [[Target]]',
     '>    [[Renamed]]',
+    '',
+    '> Introduction',
+    '>',
+    '>\t  [[Target]]',
+    '>\t [[Renamed]]',
+    '',
+    '    [[Renamed]] ![[Renamed]] [md](Renamed.md)',
+    '',
+    '> MoveCheck',
+    '>',
+    '>\t  [[Renamed]]',
+    '',
+    '<div>',
+    '[[Renamed]]',
+    '</div>',
     '',
     '<pre>',
     '[[Target]]',
@@ -277,7 +333,9 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
 
   check(await until(async () => (await read('TM/Notes.md')) === expectedNote, 100), `Notes.md kept indented code and HTML blocks and updated real links (${await read('TM/Notes.md')})`);
 
-  const expectedCard = cardText.replace('live [[Target#Part|shown]] ![[Target#^blk]]', 'live [[Renamed#Part|shown]] ![[Renamed#^blk]]');
+  const expectedCard = cardText
+    .replace('>\t [[Target|q]]', '>\t [[Renamed|q]]')
+    .replace('live [[Target#Part|shown]] ![[Target#^blk]]', 'live [[Renamed#Part|shown]] ![[Renamed#^blk]]');
   check(await until(async () => {
     const raw = await read('TM/Board.canvas');
     if (!raw) return false;
@@ -285,7 +343,9 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
     return data.nodes.find((n) => n.id === 't').text === expectedCard && data.nodes.find((n) => n.id === 'f').file === 'TM/Renamed.md';
   }, 100), `Board.canvas kept indented code and HTML blocks and updated live links (${await read('TM/Board.canvas')})`);
 
-  const expectedDraw = drawText.replace('[[Target|card]]', '[[Renamed|card]]');
+  const expectedDraw = drawText
+    .replace('>\t [[Target|q]]', '>\t [[Renamed|q]]')
+    .replace('[[Target|card]]', '[[Renamed|card]]');
   check(await until(async () => {
     const raw = await read('TM/Sketch.excalidraw');
     if (!raw) return false;
@@ -294,6 +354,8 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
   }, 100), `Sketch.excalidraw kept indented code and HTML blocks and updated live links (${await read('TM/Sketch.excalidraw')})`);
 
   // 3. Drag TM/Renamed.md into TM/Archive (relative link format to force path rewrite on move).
+  // Protected references to Renamed exist in indented code, blockquote-tab continuations, and HTML
+  // blocks across Notes.md, Board.canvas, and Sketch.excalidraw and must remain untouched on move.
   await run(() => {
     settings.set('app.json', 'newLinkFormat', 'relative');
     settings.set('app.json', 'alwaysUpdateLinks', true);
@@ -318,9 +380,34 @@ await withBrowser(async ({ send, run, press, chord, click, move, check }) => {
   check(await until(async () => (await read('TM/Archive/Renamed.md')) !== null, 100), 'Renamed moved into TM/Archive via drag');
   check(await until(async () => {
     const text = await read('TM/Notes.md');
-    return text?.includes('See [[Archive/Renamed#Part|alias]]')
-      && text.includes('    [[Target]] ![[Target]] [md](Target.md)')
-      && text.includes('<div>\n[[Target]]\n</div>')
+    return text?.includes('See [[Archive/Renamed#Part|alias]] and ![[Archive/Renamed#^blk]] and [md](Archive/Renamed.md#Part)')
+      && text.includes('>\t  [[Target]]\n>\t [[Archive/Renamed]]')
+      && text.includes('    [[Renamed]] ![[Renamed]] [md](Renamed.md)')
+      && text.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && text.includes('<div>\n[[Renamed]]\n</div>')
       && text.includes('<div>\n\n[[Archive/Renamed]]\n\n</div>');
-  }, 100), `move updated relative links outside code/HTML and preserved indented code and HTML blocks (${await read('TM/Notes.md')})`);
+  }, 100), `move updated relative links in Notes.md and preserved protected Renamed links (${await read('TM/Notes.md')})`);
+  check(await until(async () => {
+    const raw = await read('TM/Board.canvas');
+    if (!raw) return false;
+    const data = JSON.parse(raw);
+    const text = data.nodes.find((n) => n.id === 't')?.text ?? '';
+    return data.nodes.find((n) => n.id === 'f')?.file === 'TM/Archive/Renamed.md'
+      && text.includes('    [[Renamed]]')
+      && text.includes('>\t  [[Target]]\n>\t [[Archive/Renamed|q]]')
+      && text.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && text.includes('<div>\n[[Target#Part|a]]\n[[Renamed]]\n</div>')
+      && text.includes('live [[Archive/Renamed#Part|shown]] ![[Archive/Renamed#^blk]]');
+  }, 100), `move updated live links in Board.canvas and preserved protected Renamed links (${await read('TM/Board.canvas')})`);
+  check(await until(async () => {
+    const raw = await read('TM/Sketch.excalidraw');
+    if (!raw) return false;
+    const el = JSON.parse(raw).elements[0];
+    const ok = (s) => s.includes('    [[Renamed]]')
+      && s.includes('>\t  [[Target]]\n>\t [[Archive/Renamed|q]]')
+      && s.includes('> MoveCheck\n>\n>\t  [[Renamed]]')
+      && s.includes('<pre>\n![[Target]]\n![[Renamed]]\n</pre>')
+      && s.includes('[[Archive/Renamed|card]]');
+    return ok(el.text) && ok(el.originalText);
+  }, 100), `move updated live links in Sketch.excalidraw and preserved protected Renamed links (${await read('TM/Sketch.excalidraw')})`);
 });
