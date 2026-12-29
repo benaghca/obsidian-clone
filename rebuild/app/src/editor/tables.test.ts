@@ -3,6 +3,7 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorState, Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { describe, expect, it } from "vitest";
+import { BLOCKS, insertBlock } from "./format";
 import { markdownSyntax } from "./syntax";
 import { cellBelow, cellTransaction, editTable, editTableSource, formatTable, nextCell, padChanges, parseTable, previousCell, splitRow, type TableOp, tableAt, tableOps, tableSource } from "./tables";
 
@@ -428,4 +429,56 @@ it("isolates table commands from adjacent typing in undo history", () => {
   expect(state.doc.toString()).toBe(afterType);
   expect(undo(target)).toBe(true);
   expect(state.doc.toString()).toBe(start);
+
+  // Tab adding a new row after the last cell stays separate from immediate typing.
+  state = EditorState.create({ doc: start, selection: { anchor: start.indexOf("2") + 1 }, extensions: [markdownSyntax, history()] });
+  ensureSyntaxTree(state, state.doc.length, 1000);
+  editTable(view, nextCell, true);
+  const afterNewRow = state.doc.toString();
+  type("row3");
+  expect(state.doc.toString()).toContain("row3");
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterNewRow);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(start);
+
+  // Insert table + type A + Tab (pure navigation, no new row) + type B takes 3 undos (B, A, table) and 3 redos.
+  state = EditorState.create({ doc: "", selection: { anchor: 0 }, extensions: [markdownSyntax, history()] });
+  ensureSyntaxTree(state, 0, 1000);
+  insertBlock(BLOCKS.table.text, BLOCKS.table.caret)(target);
+  ensureSyntaxTree(state, state.doc.length, 1000);
+  const emptyTable = state.doc.toString();
+  type("A");
+  const afterA = state.doc.toString();
+  editTable(view, nextCell, true);
+  type("B");
+  const afterB = state.doc.toString();
+  expect(afterB.startsWith("| A") && afterB.includes("B")).toBe(true);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterA);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(emptyTable);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe("");
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(emptyTable);
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterA);
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(afterB);
+
+  // Insert callout + immediate typing stays separate in undo and redo.
+  state = EditorState.create({ doc: "", selection: { anchor: 0 }, extensions: [markdownSyntax, history()] });
+  insertBlock(BLOCKS.callout.text, BLOCKS.callout.caret)(target);
+  const emptyCallout = state.doc.toString();
+  type("note body");
+  expect(state.doc.toString()).toBe(`${emptyCallout}note body`);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(emptyCallout);
+  expect(undo(target)).toBe(true);
+  expect(state.doc.toString()).toBe("");
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(emptyCallout);
+  expect(redo(target)).toBe(true);
+  expect(state.doc.toString()).toBe(`${emptyCallout}note body`);
 });

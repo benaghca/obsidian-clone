@@ -1318,7 +1318,7 @@ export function editTable(view: EditorView, op: TableOp, select = false, at = vi
     selection: EditorSelection.single(anchor, end),
     scrollIntoView: true,
     userEvent: "input.table",
-    annotations: isolateHistory.of("full"),
+    annotations: done.table !== found.table ? isolateHistory.of("full") : undefined,
   });
   return true;
 }
@@ -1449,34 +1449,33 @@ const cellInView = Prec.low(EditorView.scrollHandler.of((view, range, { y }) => 
   const cell = row && (row.cells[found.cell.col] ?? row.cells[row.cells.length - 1]);
   if (!cell) return false;
   const card = view.dom.closest<HTMLElement>(".canvas-node-content");
-  if (card) {
-    const scrollAxis = (box: HTMLElement, axis: "x" | "y") => {
-      const c = cell.getBoundingClientRect(), s = box.getBoundingClientRect();
-      if (axis === "y") {
-        const scale = box.offsetHeight ? s.height / box.offsetHeight : 1;
-        const top = s.top + box.clientTop * scale, bottom = top + box.clientHeight * scale;
-        if (c.bottom - c.top > (bottom - top) / 2) {
-          if (c.bottom <= top) box.scrollTop -= (top - c.top) / scale;
-          else if (c.top >= bottom) box.scrollTop += (c.top - top) / scale;
-          else if (c.bottom > bottom && c.top > top) box.scrollTop += Math.min(c.bottom - bottom, c.top - top) / scale;
-        } else if (c.top < top) box.scrollTop -= (top - c.top) / scale;
-        else if (c.bottom > bottom) box.scrollTop += (c.bottom - bottom) / scale;
-      } else {
-        const scale = box.offsetWidth ? s.width / box.offsetWidth : 1;
-        const left = s.left + box.clientLeft * scale, right = left + box.clientWidth * scale;
-        if (c.right - c.left > right - left) {
-          if (c.right <= left) box.scrollLeft -= (left - c.left) / scale;
-          else if (c.left >= right) box.scrollLeft += (c.left - left) / scale;
-        } else if (c.left < left) box.scrollLeft -= (left - c.left) / scale;
-        else if (c.right > right) box.scrollLeft += (c.right - right) / scale;
-      }
-    };
-    if (widget && widget.scrollWidth > widget.clientWidth) scrollAxis(widget, "x");
-    if (card.scrollWidth > card.clientWidth) scrollAxis(card, "x");
-    scrollAxis(card, "y");
-    return true;
-  }
-  cell.scrollIntoView({ block: y === "center" ? "center" : "nearest", inline: "nearest" });
+  const box = card ?? view.dom.closest<HTMLElement>(".view-content") ?? view.scrollDOM;
+  const scrollAxis = (scroller: HTMLElement, axis: "x" | "y", center = false) => {
+    const c = cell.getBoundingClientRect(), s = scroller.getBoundingClientRect();
+    if (axis === "y") {
+      const scale = scroller.offsetHeight ? s.height / scroller.offsetHeight : 1;
+      const top = s.top + scroller.clientTop * scale, bottom = top + scroller.clientHeight * scale;
+      if (center) {
+        scroller.scrollTop += ((c.top + c.bottom) / 2 - (top + bottom) / 2) / scale;
+      } else if (c.bottom - c.top > (bottom - top) / 2) {
+        if (c.bottom <= top) scroller.scrollTop -= (top - c.top) / scale;
+        else if (c.top >= bottom) scroller.scrollTop += (c.top - top) / scale;
+        else if (c.bottom > bottom && c.top > top) scroller.scrollTop += Math.min(c.bottom - bottom, c.top - top) / scale;
+      } else if (c.top < top) scroller.scrollTop -= (top - c.top) / scale;
+      else if (c.bottom > bottom) scroller.scrollTop += (c.bottom - bottom) / scale;
+    } else {
+      const scale = scroller.offsetWidth ? s.width / scroller.offsetWidth : 1;
+      const left = s.left + scroller.clientLeft * scale, right = left + scroller.clientWidth * scale;
+      if (c.right - c.left > right - left) {
+        if (c.right <= left) scroller.scrollLeft -= (left - c.left) / scale;
+        else if (c.left >= right) scroller.scrollLeft += (c.left - left) / scale;
+      } else if (c.left < left) scroller.scrollLeft -= (left - c.left) / scale;
+      else if (c.right > right) scroller.scrollLeft += (c.right - right) / scale;
+    }
+  };
+  if (widget && widget.scrollWidth > widget.clientWidth) scrollAxis(widget, "x");
+  if (box.scrollWidth > box.clientWidth) scrollAxis(box, "x");
+  scrollAxis(box, "y", !card && y === "center");
   return true;
 }));
 

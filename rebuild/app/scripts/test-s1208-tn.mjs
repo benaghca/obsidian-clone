@@ -46,18 +46,6 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
     const r = el.getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   }, selector, text);
-  const menuState = () => run(() => {
-    const m = document.querySelector('.menu');
-    if (!m) return { open: false, instant: false, items: [], enabled: [] };
-    const cs = getComputedStyle(m);
-    const items = [...m.querySelectorAll('.menu-item')];
-    return {
-      open: true,
-      instant: cs.animationName === 'none' && parseFloat(cs.animationDuration) === 0 && parseFloat(cs.transitionDuration) === 0,
-      items: items.map((e) => e.textContent?.trim() ?? ''),
-      enabled: items.filter((e) => !e.classList.contains('is-disabled')).map((e) => e.textContent?.trim() ?? ''),
-    };
-  });
   const rightClickInstant = async (target) => {
     if (!target) return { open: false, instant: false, items: [], enabled: [], ms: Infinity };
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...target });
@@ -215,6 +203,7 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
   await sleep(100);
 
   // Right-click the embedded task checkbox on the host task line: neither host task nor embedded task toggles, and contextmenu bubbles.
+  // (Standalone NoteEmbedWidget has no editor context menu of its own, unlike CalloutWidget below.)
   await run(() => {
     window.__tnEmbedCtx = false;
     const emb = document.querySelector('.cm-line .markdown-embed');
@@ -248,9 +237,13 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   });
   m = await rightClickInstant(calloutEmbedBox);
+  const subAfterCalloutRight = await run(async () => {
+    const { api } = await import('/src/api.ts');
+    return api.readNote('TN/SubTask.md');
+  });
   check(
-    m.open && m.instant && (await doc()).includes('- [ ] ![[TN/SubTask]]'),
-    `right-clicking embedded task checkbox in callout opens menu instantly without toggling (${JSON.stringify({ open: m.open, instant: m.instant })})`,
+    m.open && m.instant && (await doc()).includes('- [ ] ![[TN/SubTask]]') && subAfterCalloutRight.includes('- [ ] Embedded sub task'),
+    `right-clicking embedded task checkbox in callout opens menu instantly without toggling host or embedded task (${JSON.stringify({ open: m.open, instant: m.instant, sub: subAfterCalloutRight })})`,
   );
   await press('Escape');
   await sleep(80);
@@ -686,4 +679,90 @@ await withBrowser(async ({ run: ask, send, open, click: clickAt, double, press, 
     `Tab into off-screen column in wide canvas table scrolls horizontally at non-default zoom (${JSON.stringify(wideZoomed)})`,
   );
   await press('Escape');
+
+  // ---- 6. Fix r3: Tab into an oversized wide cell does not yank its start or neighboring column off-screen
+  // Reproduces the test-table-links.mjs:280 race deterministically: after Tab moves into a cell wider than
+  // .cm-table-widget (col D), scrolling col C into view before rAF must not be overwritten by cellInView
+  // scrolling col D to its right edge (which pushed col C off-screen left so clicking col C missed).
+  await open(
+    'TN/WideScroll.md',
+    `| A | B | C | D | E | F |\n| --- | --- | --- | --- | --- | --- |\n| ${'W'.repeat(150)} | x | [[]] | ${'V'.repeat(150)} | | |\n| y | z | [[]] | | | |\n| w | v | | | | |\n\nAfter.\n`,
+    300,
+  );
+  const wideCellSel = (r, c) => `.cm-content table tbody tr:nth-child(${r}) > :nth-child(${c})`;
+  await run((sel) => {
+    const w = document.querySelector('.cm-table-widget');
+    w.scrollLeft = 0;
+    w.scrollLeft += document.querySelector(sel).getBoundingClientRect().left - 450;
+  }, wideCellSel(2, 3));
+  await sleep(100);
+  await click(await point(wideCellSel(2, 3)));
+  await sleep(100);
+  // Press Tab into oversized col D, then in the same frame (microtask before rAF) position col C at x=450 and wait for rAF.
+  await run((sel) => {
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      queueMicrotask(() => {
+        const w = document.querySelector('.cm-table-widget');
+        w.scrollLeft = 0;
+        w.scrollLeft += document.querySelector(sel).getBoundingClientRect().left - 450;
+      });
+    }, { capture: true, once: true });
+  }, wideCellSel(3, 3));
+  await press('Tab');
+  await sleep(120);
+  const afterTabScroll = await run((sel) => {
+    const w = document.querySelector('.cm-table-widget');
+    const c3 = document.querySelector(sel).getBoundingClientRect();
+    const wr = w.getBoundingClientRect();
+    return {
+      c3Left: Math.round(c3.left),
+      c3Right: Math.round(c3.right),
+      wLeft: Math.round(wr.left),
+      wRight: Math.round(wr.right),
+      inView: c3.left >= wr.left - 2 && c3.right <= wr.right + 2,
+    };
+  }, wideCellSel(3, 3));
+  check(
+    afterTabScroll.inView,
+    `deferred cellInView after Tab into oversized col D does not yank col C off-screen (${JSON.stringify(afterTabScroll)})`,
+  );
+  const c3Right = await run((sel) => {
+    const r = document.querySelector(sel).getBoundingClientRect();
+    return { x: r.right - 3, y: r.top + r.height / 2 };
+  }, wideCellSel(3, 3));
+  await click(c3Right);
+  await sleep(100);
+  await typeKeys(' [[');
+  await sleep(100);
+  await run(() => { document.querySelector('.cm-table-widget').scrollLeft = 0; });
+  await sleep(150);
+  await press('Escape');
+  await sleep(120);
+  const row3ColC = (await doc()).split('\n')[4]?.split('|')[3]?.trim() ?? '';
+  check(
+    row3ColC === '[[]]',
+    `clicking col C after Tab into oversized col D writes and preserves [[]] on Escape (${JSON.stringify(row3ColC)})`,
+  );
+  // Tabbing into an off-screen oversized col D from scrollLeft=0 still brings its start into view.
+  await run((sel) => {
+    const w = document.querySelector('.cm-table-widget');
+    w.scrollLeft = 0;
+    w.scrollLeft += document.querySelector(sel).getBoundingClientRect().left - 450;
+  }, wideCellSel(3, 3));
+  await click(await point(wideCellSel(3, 3)));
+  await sleep(80);
+  await run(() => { document.querySelector('.cm-table-widget').scrollLeft = 0; });
+  await press('Tab');
+  await sleep(120);
+  const colDStart = await run((sel) => {
+    const w = document.querySelector('.cm-table-widget');
+    const wr = w.getBoundingClientRect();
+    const d3 = document.querySelector(sel).getBoundingClientRect();
+    return { dLeft: Math.round(d3.left), wLeft: Math.round(wr.left), wRight: Math.round(wr.right), scrollLeft: Math.round(w.scrollLeft) };
+  }, wideCellSel(3, 4));
+  check(
+    colDStart.scrollLeft > 0 && colDStart.dLeft >= colDStart.wLeft - 2 && colDStart.dLeft < colDStart.wRight - 20,
+    `Tab into off-screen oversized col D brings its start into view (${JSON.stringify(colDStart)})`,
+  );
 });
