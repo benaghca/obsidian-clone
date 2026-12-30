@@ -6,15 +6,15 @@ import { acceptCompletion, closeCompletion, completionStatus, currentCompletions
 import { defaultKeymap, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { Annotation, ChangeSet, Compartment, EditorSelection, EditorState, MapMode, Prec, StateEffect, StateField, Text, Transaction, type TransactionSpec } from "@codemirror/state";
-import { EditorView, keymap, runScopeHandlers, type ViewUpdate } from "@codemirror/view";
+import { EditorView, keymap, runScopeHandlers, type ViewUpdate, type WidgetType } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { h } from "../shell/dom";
 import { attachmentPaste, autoConvertHTML, clipboard } from "./clipboard";
 import { pairingExtensions } from "./config";
 import { editorHost } from "./host";
 import { cellLinkSuggest, cellMenuShown, inCellMenu, selectedOptionShown } from "./wikilinkComplete";
-import { footnotePaintOf, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
-import { BlockWidget, decorate, editAt, editButton, hostPos, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, release, sourceSpan, textPosAt } from "./render";
+import { type FootnotePaint, footnotePaintOf, footnotesIn, withFootnotePaint, withFootnoteSlice } from "./footnoteView";
+import { BlockWidget, decorate, editAt, editButton, embedChain, hasFileRef, hostPos, isLinkEvent, onDestroy, type Painted, paintRange, readingMode, sourceSpan, textPosAt } from "./render";
 
 export type Align = "left" | "center" | "right" | "";
 
@@ -235,7 +235,40 @@ export class TableWidget extends BlockWidget {
     const table = h("table");
     const dom = h("div", { class: "cm-table-widget" }, table, editButton());
     let widget: TableWidget = this;
-    let painted: Painted | null = null;
+    interface CellPaint {
+      /** Last rendered trimmed cell markdown; null when unmounted or opened in `inner`. */
+      text: string | null;
+      widgets: [WidgetType, HTMLElement][];
+      line: number;
+      from: number;
+      to: number;
+    }
+    const cellRecords = new WeakMap<HTMLTableCellElement, CellPaint>();
+    const cellRecord = (td: HTMLTableCellElement): CellPaint => {
+      let rec = cellRecords.get(td);
+      if (!rec) {
+        rec = { text: null, widgets: [], line: 0, from: 0, to: 0 };
+        cellRecords.set(td, rec);
+      }
+      return rec;
+    };
+    const releaseCell = (td: HTMLTableCellElement) => {
+      const rec = cellRecords.get(td);
+      if (!rec) return;
+      for (const [w, d] of rec.widgets) w.destroy(d);
+      rec.widgets.length = 0;
+    };
+    const releaseAll = () => {
+      for (let r = 0; r < table.rows.length; r++) {
+        const row = table.rows[r];
+        for (let c = 0; c < row.cells.length; c++) releaseCell(row.cells[c]);
+      }
+    };
+    let syncedText: string | null = null;
+    let syncedFiles = -1;
+    let syncedFnKey = "";
+    let syncedChain = "";
+    let syncedLength = 0;
     let inner: EditorView | null = null;
     let active: HTMLTableCellElement | null = null;
     let range: { from: number; to: number } | null = null;
@@ -245,6 +278,66 @@ export class TableWidget extends BlockWidget {
     let dismissedAt: number | null = null;
     let pending = false;
     let held: AbortController | null = null;
+    /** A non-collapsed selection touched this table before opening a cell: swap the cell element so WebKitGTK drops its stale RenderTableCell selection paint. */
+    let clearPaint = false;
+    const clearDomSelection = () => {
+      const domSel = window.getSelection();
+      if (domSel && !domSel.isCollapsed && domSel.containsNode(dom, true)) {
+        domSel.removeAllRanges();
+        clearPaint = true;
+      }
+    };
+    /** Offset adjusted for live typing in `active` before the table offsets are re-synced. */
+    const livePos = (pos: number) => active && pos >= Number(active.dataset.end) ? pos + widget.text.length - syncedLength : pos;
+    const paintCell = (td: HTMLTableCellElement, rec: CellPaint, source: Painted, from: number, to: number, cellText: string) => {
+      releaseCell(td);
+      td.replaceChildren();
+      const cellP: Painted = {
+        state: source.state,
+        decos: source.decos,
+        view: source.view,
+        widgets: rec.widgets,
+        onTask: source.onTask ? () => widget.tick(view, dom, rec.line) : undefined,
+        home: { dom, at: (pos) => livePos(rec.from + (pos - from)) },
+      };
+      paintRange(cellP, td, from, to);
+      rec.text = cellText;
+    };
+    const paintSingle = (td: HTMLTableCellElement, rec: CellPaint, cellText: string, origin: number, paint: FootnotePaint | null, matched: boolean) => {
+      if (!cellText) {
+        releaseCell(td);
+        td.replaceChildren();
+        rec.text = "";
+        return;
+      }
+      const mini = `| ${cellText} |\n| --- |`;
+      const draw = () => decorate(mini, view, widget.chain, () => widget.tick(view, dom, rec.line));
+      let p: Painted;
+      if (paint) {
+        const sub: FootnotePaint = {
+          ...paint,
+          toLocal: (pos) => {
+            const local = paint.toLocal(pos);
+            return local !== null && local >= rec.from && local <= rec.to ? 2 + (local - rec.from) : null;
+          },
+        };
+        p = withFootnotePaint(sub, draw);
+      } else if (matched && widget.fnKey) {
+        const sliceFrom = origin + rec.from;
+        const sliceTo = sliceFrom + cellText.length;
+        const sub: FootnotePaint = {
+          parent: footnotesIn(view.state),
+          navEmbed: view.state.facet(embedChain).length > 0,
+          spanFrom: sliceFrom,
+          spanTo: sliceTo,
+          toLocal: (pos) => (pos >= sliceFrom && pos <= sliceTo ? 2 + (pos - sliceFrom) : null),
+        };
+        p = withFootnotePaint(sub, draw);
+      } else {
+        p = draw();
+      }
+      paintCell(td, rec, p, 2, 2 + cellText.length, cellText);
+    };
     /** The table's text when the caret came into it; null while no cell is being edited. */
     let visit: string | null = null;
     /** Whether the cell editor has the keyboard (kept when its DOM is taken out of the page while focused). */
@@ -411,53 +504,91 @@ export class TableWidget extends BlockWidget {
       // table) stays the note's (review r1).
       const cellAt = (r: number) => { const cells = table.rows[r]?.cells; return cells?.[sel.empty ? Math.min(col, cells.length - 1) : col] ?? null; };
       const target = cellAt(row);
+      let leftCell: HTMLTableCellElement | null = null;
       if (active !== target || revoked) {
         revoked = false;
+        leftCell = active;
         dropCell(!!inner?.hasFocus);
+        if (leftCell) {
+          leftCell.style.minWidth = "";
+          cellRecord(leftCell).text = null;
+        }
         if (!target) visit = null;
         active = target;
         range = null;
         dirty = true;
       }
       if (dirty) {
-        if (painted) release(painted);
         const origin = start();
         const text = widget.text;
-        const draw = () => decorate(text, view, widget.chain, (line) => widget.tick(view, dom, line));
         const paint = footnotePaintOf(widget);
-        // A fragment (an embed, or a table inside a callout) keeps the note that owns it.
-        // The note on screen matches the widget text at its live position.
         const matched = !paint && view.state.sliceDoc(origin, origin + text.length) === text;
-        painted = paint ? withFootnotePaint(paint, draw) : matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
-        // Painted from its own text, offset for offset. Typing in the open cell draws no other cell again: what is
-        // after it has moved by what the table grew (review r3).
-        painted.home = { dom, at: (pos) => active && pos >= Number(active.dataset.end) ? pos + widget.text.length - text.length : pos };
-        const lines = widget.text.split("\n");
-        const align = alignments(lines[1] ?? "");
-        const columns = splitRow(lines[0]).length;
-        const rows = lines.filter((_, n) => n !== 1);
-        while (table.rows.length > rows.length) table.deleteRow(-1);
-        let offset = 0;
-        rows.forEach((line, r) => {
-          if (r === 1) offset += lines[1].length + 1;
-          const tr = table.rows[r] ?? (r === 0 ? table.createTHead() : table.tBodies[0] ?? table.createTBody()).insertRow();
-          while (tr.cells.length > columns) tr.deleteCell(-1);
-          const cells = splitRow(line);
-          for (let c = 0; c < columns; c++) {
-            const end = line.trimEnd().length;
-            const cell = cells[c] ?? { from: end, to: end };
-            const td = tr.cells[c] ?? tr.appendChild(h(r === 0 ? "th" : "td"));
-            const cellFrom = cells[c] && cell.from === cell.to ? Math.min(cell.from, line.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
-            td.dataset.offset = String(offset + cellFrom);
-            td.dataset.end = String(offset + (cell.from === cell.to ? cellFrom : cell.to));
-            td.style.textAlign = align[c];
-            if (td !== active || !inner) {
-              td.replaceChildren();
-              paintRange(painted!, td, offset + cell.from, offset + cell.to);
-            }
+        const chainKey = widget.chain.join("\n");
+        const filesChanged = syncedFiles !== widget.files;
+        const forceAll = syncedFnKey !== widget.fnKey || syncedChain !== chainKey;
+        const filesOnly = filesChanged && !forceAll && syncedText === text;
+        if (!filesChanged && !forceAll && syncedText === text) {
+          // Table markdown is unchanged (e.g. Tab/arrow/click moving between cells): repaint only the cell we just left.
+          if (leftCell && leftCell.isConnected && leftCell !== active) {
+            const rec = cellRecord(leftCell);
+            paintSingle(leftCell, rec, text.slice(rec.from, rec.to), origin, paint, matched);
           }
-          offset += line.length + 1;
-        });
+        } else {
+          const lines = text.split("\n");
+          const align = alignments(lines[1] ?? "");
+          const columns = splitRow(lines[0]).length;
+          const rows = lines.filter((_, n) => n !== 1);
+          while (table.rows.length > rows.length) {
+            const dead = table.rows[table.rows.length - 1];
+            for (let c = 0; c < dead.cells.length; c++) releaseCell(dead.cells[c]);
+            table.deleteRow(-1);
+          }
+          const stale: { td: HTMLTableCellElement; rec: CellPaint; cellText: string; from: number; to: number }[] = [];
+          let offset = 0;
+          rows.forEach((line, r) => {
+            if (r === 1) offset += lines[1].length + 1;
+            const tr = table.rows[r] ?? (r === 0 ? table.createTHead() : table.tBodies[0] ?? table.createTBody()).insertRow();
+            while (tr.cells.length > columns) {
+              releaseCell(tr.cells[tr.cells.length - 1]);
+              tr.deleteCell(-1);
+            }
+            const cells = splitRow(line);
+            const lineIdx = r === 0 ? 0 : r + 1;
+            for (let c = 0; c < columns; c++) {
+              const end = line.trimEnd().length;
+              const cell = cells[c] ?? { from: end, to: end };
+              const td = tr.cells[c] ?? tr.appendChild(h(r === 0 ? "th" : "td"));
+              const rec = cellRecord(td);
+              const cellFrom = cells[c] && cell.from === cell.to ? Math.min(cell.from, line.lastIndexOf("|", cell.from - 1) + 2) : cell.from;
+              const dsOffset = String(offset + cellFrom);
+              const dsEnd = String(offset + (cell.from === cell.to ? cellFrom : cell.to));
+              if (td.dataset.offset !== dsOffset) td.dataset.offset = dsOffset;
+              if (td.dataset.end !== dsEnd) td.dataset.end = dsEnd;
+              const al = align[c] ?? "";
+              if (td.style.textAlign !== al) td.style.textAlign = al;
+              rec.line = lineIdx;
+              rec.from = offset + cell.from;
+              rec.to = offset + cell.to;
+              const cellText = line.slice(cell.from, cell.to);
+              if ((td !== active || !inner) && (forceAll || (filesChanged && (!filesOnly || hasFileRef(cellText))) || rec.text !== cellText)) {
+                stale.push({ td, rec, cellText, from: rec.from, to: rec.to });
+              }
+            }
+            offset += line.length + 1;
+          });
+          syncedText = text;
+          syncedFiles = widget.files;
+          syncedFnKey = widget.fnKey;
+          syncedChain = chainKey;
+          syncedLength = text.length;
+          if (stale.length > 0 && stale.length <= 16) {
+            for (const item of stale) paintSingle(item.td, item.rec, item.cellText, origin, paint, matched);
+          } else if (stale.length > 16) {
+            const draw = () => decorate(text, view, widget.chain, (line) => widget.tick(view, dom, line));
+            const batch = paint ? withFootnotePaint(paint, draw) : matched ? withFootnoteSlice(origin, text.length, view.state, draw) : draw();
+            for (const item of stale) paintCell(item.td, item.rec, batch, item.from, item.to, item.cellText);
+          }
+        }
         dirty = false;
       }
       // A newly drawn table may already contain the note's caret (undo or arrow entry).
@@ -485,8 +616,23 @@ export class TableWidget extends BlockWidget {
       syncing = true;
       if (!inner) {
         visit ??= widget.text;
-        active.style.minWidth = `${active.getBoundingClientRect().width - 17}px`;
-        active.replaceChildren();
+        const width = active.getBoundingClientRect().width - 17;
+        releaseCell(active);
+        if (clearPaint) {
+          clearPaint = false;
+          const fresh = h(active.tagName === "TH" ? "th" : "td");
+          fresh.dataset.offset = active.dataset.offset;
+          fresh.dataset.end = active.dataset.end;
+          fresh.style.textAlign = active.style.textAlign;
+          const oldRec = cellRecords.get(active);
+          if (oldRec) cellRecords.set(fresh, { ...oldRec, text: null, widgets: [] });
+          active.replaceWith(fresh);
+          active = fresh;
+        } else {
+          cellRecord(active).text = null;
+          active.replaceChildren();
+        }
+        active.style.minWidth = `${width}px`;
         inner = new EditorView({
           parent: active,
           state: EditorState.create({ doc: text, selection, extensions: [
@@ -643,6 +789,7 @@ export class TableWidget extends BlockWidget {
     const schedule = (u?: ViewUpdate) => {
       if (u?.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) { dismissedAt = null; restored = true; }
       if (u?.transactions.some((tr) => tr.docChanged && !tr.annotation(cellEdit))) foreign = true;
+      if (u?.selectionSet && u.startState.selection.ranges.some((r) => !r.empty) && u.state.selection.main.empty && dom.isConnected && tableAt(u.state, u.state.selection.main.head)?.from === start()) clearPaint = true;
       if (range && u?.docChanged) {
         const old = range;
         let within = true;
@@ -722,10 +869,11 @@ export class TableWidget extends BlockWidget {
         // A cell the row is too short for (the caret went into the cell before it): the row gets it, in the quoted line.
         const end = quotedRow(row)?.to;
         if (end === undefined) { editAt(view, hostPos(view, dom)); return; }
-        view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table" });
+        view.dispatch({ changes: { from: end, insert: lacks.insert }, selection: { anchor: end + lacks.caret }, scrollIntoView: true, userEvent: "input.table", annotations: isolateHistory.of("full") });
         view.focus();
         return;
       }
+      clearDomSelection();
       if (!splitRow(widget.text.split("\n")[row === 0 ? 0 : row + 1])[col]) {
         editTable(view, (table) => ({ table, to: { row, col } }), true, start());
         view.focus();
@@ -744,6 +892,8 @@ export class TableWidget extends BlockWidget {
       window.addEventListener("mouseup", () => held?.abort(), { signal: held.signal, once: true });
     });
     dom.addEventListener("contextmenu", (e) => {
+      const menu = view.state.facet(editorHost)?.contextMenu;
+      if (!menu) return;
       e.preventDefault();
       e.stopPropagation();
       const pressedCell = hitCell(e.target);
@@ -767,7 +917,10 @@ export class TableWidget extends BlockWidget {
         // stays, for Cut and Copy (S1208 TH: the press put the caret at the cell's start).
         const hit = inner && td === active ? inner.posAtCoords(at) : null;
         const drawn = keyboard || !pressedCell ? null : textPosAt(view, at.x, at.y);
-        if (!inner || td !== active) {
+        const keep = !inner && view.state.selection.ranges.some((r) => !r.empty && r.from <= pos && r.to >= pos);
+        if (keep) {
+          lackedCell.delete(view.state.doc);
+        } else if (!inner || td !== active) {
           // Drawing the table again, for a long one, held its menu back: the note's caret goes there now, the cell opens
           // when the menu is on screen, or something in the menu needs it (review r2).
           dismissedAt = null;
@@ -778,9 +931,10 @@ export class TableWidget extends BlockWidget {
           if (missing) lackedCell.set(view.state.doc, { from: quoted ? quoted.from : view.state.doc.lineAt(pos).from, at: pos, cell: missing });
           else {
             lackedCell.delete(view.state.doc);
-            const end = td && base !== null ? painted?.home?.at(Number(td.dataset.end)) : null;
+            const end = td && base !== null ? livePos(Number(td.dataset.end)) : null;
             if (drawn !== null && end != null) pos = Math.max(pos, Math.min(drawn, base! + end));
           }
+          clearDomSelection();
           waiting = true;
           revoked = !!inner;
           opening.set(view, openCell);
@@ -795,7 +949,7 @@ export class TableWidget extends BlockWidget {
           if (caret) at = { x: caret.left, y: caret.bottom };
         }
       }
-      view.state.facet(editorHost)?.contextMenu?.(view, at, pos, keyboard);
+      menu(view, at, pos, keyboard);
     });
     const outside = (e: MouseEvent) => {
       // The cell's [[ menu is drawn under the note's editor, outside the table, but a press on it (an option, the
@@ -832,7 +986,7 @@ export class TableWidget extends BlockWidget {
       // Its DOM may be out of the page already, so the cell's own focus cannot be asked here: whether it
       // had the keyboard was kept as focus moved.
       dropCell(owned);
-      if (painted) release(painted);
+      releaseAll();
     });
     // posAtDOM is available after CodeMirror has attached the widget.
     schedule();
@@ -1164,6 +1318,7 @@ export function editTable(view: EditorView, op: TableOp, select = false, at = vi
     selection: EditorSelection.single(anchor, end),
     scrollIntoView: true,
     userEvent: "input.table",
+    annotations: done.table !== found.table ? isolateHistory.of("full") : undefined,
   });
   return true;
 }
@@ -1207,7 +1362,7 @@ function moveInSource(view: EditorView, found: { from: number; to: number; start
     return { text, at: line.from + skip, cells: splitRow(text) };
   };
   const cols = rowAt(first).cells.length, rows = last.number - first;
-  const send = (spec: TransactionSpec) => { view.dispatch({ ...spec, scrollIntoView: true, userEvent: spec.changes ? "input.table" : "select" }); return true; };
+  const send = (spec: TransactionSpec) => { view.dispatch({ ...spec, scrollIntoView: true, userEvent: spec.changes ? "input.table" : "select", ...(spec.changes ? { annotations: isolateHistory.of("full") } : {}) }); return true; };
   /** To the cell at `row` (0 the header) and `col`, adding what the note lacks for it. */
   const to = (row: number, col: number) => {
     if (row >= rows) {
@@ -1276,23 +1431,52 @@ const belowTable = EditorState.transactionFilter.of((tr) => {
   const table = row.text.trim() ? tableAt(state, row.to) : null;
   if (!table?.top || table.to !== row.to || state.field(tableSource, false) === table.from) return tr;
   const insert = row === last ? "\n\n" : "\n";
-  return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table" };
+  return { changes: { from: end, insert }, selection: { anchor: end + insert.length }, scrollIntoView: true, userEvent: "input.table", annotations: isolateHistory.of("full") };
 });
 
 /**
  * A caret in a drawn table scrolls to its cell. To CodeMirror the table is one block, and in one taller than the window
- * each click, Tab, arrow and undo took the note to the table's end (S1208 TH review r2). After find's own (findMarks.ts).
- * Not in a canvas card: a card a few lines tall needs the room under the cell, for its [[ menu.
+ * or its canvas card each click, Tab, arrow and undo took the view to the table's end (S1208 TH review r2, S1208 TN).
+ * After find's own (findMarks.ts). In a canvas card scroll only the card's own body so the board itself never shifts.
  */
 const cellInView = Prec.low(EditorView.scrollHandler.of((view, range, { y }) => {
   const found = tableAt(view.state, range.head);
-  if (!found?.top || view.state.field(tableSource, false) === found.from || view.dom.closest(".canvas-node")) return false;
-  const table = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-table-widget")].find((dom) => view.posAtDOM(dom) === found.from)?.querySelector("table");
+  if (!found?.top || view.state.field(tableSource, false) === found.from) return false;
+  const widget = [...view.contentDOM.querySelectorAll<HTMLElement>(".cm-table-widget")].find((dom) => view.posAtDOM(dom) === found.from);
+  const table = widget?.querySelector("table");
   // A row just added is not drawn yet: the last one is next to it.
   const row = table && (table.rows[found.cell.row] ?? table.rows[table.rows.length - 1]);
   const cell = row && (row.cells[found.cell.col] ?? row.cells[row.cells.length - 1]);
-  cell?.scrollIntoView({ block: y === "center" ? "center" : "nearest", inline: "nearest" });
-  return !!cell;
+  if (!cell) return false;
+  const card = view.dom.closest<HTMLElement>(".canvas-node-content");
+  const box = card ?? view.dom.closest<HTMLElement>(".view-content") ?? view.scrollDOM;
+  const scrollAxis = (scroller: HTMLElement, axis: "x" | "y", center = false) => {
+    const c = cell.getBoundingClientRect(), s = scroller.getBoundingClientRect();
+    if (axis === "y") {
+      const scale = scroller.offsetHeight ? s.height / scroller.offsetHeight : 1;
+      const top = s.top + scroller.clientTop * scale, bottom = top + scroller.clientHeight * scale;
+      if (center) {
+        scroller.scrollTop += ((c.top + c.bottom) / 2 - (top + bottom) / 2) / scale;
+      } else if (c.bottom - c.top > (bottom - top) / 2) {
+        if (c.bottom <= top) scroller.scrollTop -= (top - c.top) / scale;
+        else if (c.top >= bottom) scroller.scrollTop += (c.top - top) / scale;
+        else if (c.bottom > bottom && c.top > top) scroller.scrollTop += Math.min(c.bottom - bottom, c.top - top) / scale;
+      } else if (c.top < top) scroller.scrollTop -= (top - c.top) / scale;
+      else if (c.bottom > bottom) scroller.scrollTop += (c.bottom - bottom) / scale;
+    } else {
+      const scale = scroller.offsetWidth ? s.width / scroller.offsetWidth : 1;
+      const left = s.left + scroller.clientLeft * scale, right = left + scroller.clientWidth * scale;
+      if (c.right - c.left > right - left) {
+        if (c.right <= left) scroller.scrollLeft -= (left - c.left) / scale;
+        else if (c.left >= right) scroller.scrollLeft += (c.left - left) / scale;
+      } else if (c.left < left) scroller.scrollLeft -= (left - c.left) / scale;
+      else if (c.right > right) scroller.scrollLeft += (c.right - right) / scale;
+    }
+  };
+  if (widget && widget.scrollWidth > widget.clientWidth) scrollAxis(widget, "x");
+  if (box.scrollWidth > box.clientWidth) scrollAxis(box, "x");
+  scrollAxis(box, "y", !card && y === "center");
+  return true;
 }));
 
 /** The keys, ahead of list continuation and indenting, while the caret is in a table. */

@@ -15,7 +15,8 @@ import { h } from "../shell/dom";
 import { icon, type IconName } from "../shell/icons";
 import { fragmentOf, withCalloutFootnotes } from "./footnoteView";
 import { calloutParts } from "./calloutText";
-import { BlockWidget, decorate, onDestroy, type Painted, paintLines, paintRange, release, textPosAt } from "./render";
+import { editorHost } from "./host";
+import { BlockWidget, decorate, editAt, hostPos, onDestroy, type Painted, paintLines, paintRange, readingMode, release, textPosAt } from "./render";
 
 export { type CalloutHeader, calloutBody, calloutHeader } from "./calloutText";
 
@@ -91,23 +92,44 @@ export class CalloutWidget extends BlockWidget {
       box.classList.toggle("is-collapsed", (header.fold === "-") !== folds.has(key));
     }
     // The title folds and unfolds it (in Reading view too).
-    const dom = this.box(view, "cm-callout", box, (e, dom) => {
+    const posOf = (e: MouseEvent, dom: HTMLElement) => {
+      const target = e.target as Element;
       const at = textPosAt(view, e.clientX, e.clientY);
-      if (at !== null && !(e.target as Element).closest(".embed-actions")) return at;
-      const start = view.state.doc.lineAt(view.posAtDOM(dom));
-      const row = (e.target as Element).closest<HTMLElement>(".callout-content > .cm-line[data-line]");
-      if (!row) return start.from;
+      if (at !== null && !target.closest(".embed-actions")) return at;
+      if (target.closest("[data-math]")) return hostPos(view, target as HTMLElement);
+      const hit = target.closest<HTMLElement>(".cm-callout") ?? dom;
+      const start = view.state.doc.lineAt(hit === dom ? view.posAtDOM(dom) : hostPos(view, hit));
+      const row = target.closest<HTMLElement>(".callout-content > .cm-line[data-line]");
+      if (!row || !hit.contains(row)) return start.from;
       const line = view.state.doc.line(Math.min(view.state.doc.lines, start.number + Number(row.dataset.line)));
-      return (e.target as Element).closest(".markdown-embed")
+      return target.closest(".markdown-embed")
         ? line.from + Math.max(0, line.text.indexOf("![[")) + 3
         : line.from + (/^[ \t>]*(?:[-*+]|\d+[.)])[ \t]+/.exec(line.text)?.[0].length ?? 0);
-    }, (e) => {
+    };
+    const dom = this.box(view, "cm-callout", box, posOf, (e) => {
       if ((e.target as Element).closest(".markdown-embed-link")) return true;
       if (!fold || !title.contains(e.target as Node)) return false;
       box.classList.toggle("is-collapsed");
       if (!folds.delete(key)) folds.add(key);
       return true;
     });
+    if (own) {
+      let pressed = false;
+      dom.addEventListener("mousedown", (e) => { pressed = e.button === 2; }, true);
+      dom.addEventListener("contextmenu", (e) => {
+        if (e.defaultPrevented) return;
+        const menu = view.state.facet(editorHost)?.contextMenu;
+        if (!menu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const keyboard = !pressed;
+        pressed = false;
+        const pos = posOf(e, dom);
+        const keep = view.state.selection.ranges.some((r) => !r.empty && r.from <= pos && r.to >= pos);
+        if (!view.state.facet(readingMode) && !keep) editAt(view, pos);
+        menu(view, { x: e.clientX, y: e.clientY }, pos, keyboard);
+      });
+    }
     if (titleAt >= 0) titled.home = { dom, at: (pos) => titleAt + pos };
     if (painted) painted.home = { dom, at: bodyAt };
     onDestroy(dom, () => {

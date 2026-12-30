@@ -118,6 +118,9 @@ export function onDestroy(dom: Element, fn: () => void) {
   cleanups.set(dom, fn);
 }
 
+/** Whether markdown may contain an embed, wikilink, or inline link whose drawing depends on vault files. */
+export const hasFileRef = (text: string) => text.includes("![") || text.includes("[[") || text.includes("](");
+
 /** Clicks on links inside a widget go to Live Preview's link handling; anything else is the widget's. */
 export const isLinkEvent = (e: Event) => !!(e.target as Element).closest?.("[data-href]");
 
@@ -319,8 +322,9 @@ function widgetDom(p: Painted, widget: WidgetType, pos: number): HTMLElement {
     dom.addEventListener(
       "mousedown",
       (e) => {
-        e.preventDefault();
         e.stopImmediatePropagation();
+        if (e.button !== 0) return;
+        e.preventDefault();
         onTask(p.state.doc.lineAt(pos).number - 1);
       },
       true,
