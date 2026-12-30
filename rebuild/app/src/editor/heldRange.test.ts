@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { ChangeSet, type ChangeSpec, EditorSelection, EditorState } from "@codemirror/state";
+import { type Annotation, ChangeSet, type ChangeSpec, EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { expect, test } from "vitest";
 import { heldRanges, holdRange } from "./heldRange";
@@ -11,11 +11,15 @@ function editor(doc: string) {
   const view = { get state() { return state; } } as unknown as EditorView;
   return {
     view,
-    change(changes: ChangeSpec, userEvent?: string) {
+    change(changes: ChangeSpec, userEvent?: string, annotation?: Annotation<unknown>) {
       const startState = state;
-      state = state.update({ changes }).state;
+      const tr = state.update({ changes, ...(annotation ? { annotations: annotation } : {}) });
+      state = tr.state;
       const set = ChangeSet.of(changes, startState.doc.length);
-      const transactions = [{ isUserEvent: (event: string) => !!userEvent && (userEvent === event || userEvent.startsWith(`${event}.`)) }];
+      const transactions = [{
+        isUserEvent: (event: string) => !!userEvent && (userEvent === event || userEvent.startsWith(`${event}.`)),
+        annotation: tr.annotation.bind(tr),
+      }];
       for (const listen of state.facet(EditorView.updateListener)) listen({ view, startState, state, changes: set, docChanged: true, selectionSet: false, transactions } as unknown as ViewUpdate);
     },
     swap(other: string) { state = EditorState.create({ doc: other, selection: EditorSelection.single(0), extensions: heldRanges }); },
@@ -169,4 +173,63 @@ test("a held cell survives filling a short row and appending a row (review int3)
   const col = cells.findIndex((c) => line.from + c.from <= there.from && there.from <= line.from + c.to);
   expect(col).toBeGreaterThanOrEqual(0);
   expect(line.text.slice(cells[col].from, cells[col].to)).toBe("q");
+});
+
+// S1208 TS (from TJ): quick successive pastes held at the same place land in paste order,
+// whichever finishes saving first, and keep typing done after them behind all of them.
+test("quick successive held pastes land in paste order in every completion order", () => {
+  const perms: [number, number, number][] = [
+    [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+  ];
+  const labels = ["![[a.png]]", "![[b.png]]", "![[c.png]]"];
+  const settle = (e: ReturnType<typeof editor>, place: ReturnType<typeof holdRange>, insert: string) => {
+    const at = place.take()!;
+    const ann = (place as { annotation?: Annotation<unknown> }).annotation;
+    e.change({ from: at.from, to: at.to, insert }, "input.paste", ann);
+    return at;
+  };
+  for (const order of perms) {
+    // At a collapsed caret.
+    const e = editor("X");
+    const places = [holdRange(e.view, 0, 0), holdRange(e.view, 0, 0), holdRange(e.view, 0, 0)];
+    for (const i of order) settle(e, places[i], labels[i]);
+    expect(e.view.state.doc.toString()).toBe("![[a.png]]![[b.png]]![[c.png]]X");
+
+    // Over the same selection.
+    const sel = editor("keep old end");
+    const sPlaces = [holdRange(sel.view, 5, 8), holdRange(sel.view, 5, 8), holdRange(sel.view, 5, 8)];
+    for (const i of order) settle(sel, sPlaces[i], labels[i]);
+    expect(sel.view.state.doc.toString()).toBe("keep ![[a.png]]![[b.png]]![[c.png]] end");
+
+    // With typing after the pastes: typed text stays after all of them.
+    const typed = editor("X");
+    const tPlaces = [holdRange(typed.view, 0, 0), holdRange(typed.view, 0, 0), holdRange(typed.view, 0, 0)];
+    typed.change({ from: 0, insert: " typed" }, "input.type");
+    for (const i of order) {
+      const at = settle(typed, tPlaces[i], labels[i]);
+      expect(at.touched).toBe(true);
+    }
+    expect(typed.view.state.doc.toString()).toBe("![[a.png]]![[b.png]]![[c.png]] typedX");
+  }
+
+  // An earlier paste finishing first does not mark a later untouched paste as touched,
+  // while a later paste finishing first marks an earlier one touched so it won't pull the caret back.
+  const inOrder = editor("X");
+  const p1 = holdRange(inOrder.view, 0, 0), p2 = holdRange(inOrder.view, 0, 0);
+  expect(settle(inOrder, p1, "A").touched).toBe(false);
+  expect(settle(inOrder, p2, "B").touched).toBe(false);
+  expect(inOrder.view.state.doc.toString()).toBe("ABX");
+
+  const rev = editor("X");
+  const r1 = holdRange(rev.view, 0, 0), r2 = holdRange(rev.view, 0, 0);
+  expect(settle(rev, r2, "B").touched).toBe(false);
+  expect(settle(rev, r1, "A").touched).toBe(true);
+  expect(rev.view.state.doc.toString()).toBe("ABX");
+
+  // A selection whose end meets an earlier held paste does not swallow that paste's insertion.
+  const edge = editor("hello");
+  const atEnd = holdRange(edge.view, 5, 5);
+  const whole = holdRange(edge.view, 0, 5);
+  settle(edge, atEnd, "!");
+  expect(whole.take()).toEqual({ from: 0, to: 5, touched: false });
 });
