@@ -113,14 +113,12 @@ export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: (
       scheduleUnlinked(0);
     } else if (on) filterInput.focus();
   });
-  const toolbar = h("div", { class: "nav-buttons-container backlink-toolbar" }, collapseResultsButton(pane), contextBtn, sortBtn, filterBtn);
+  const toolbar = h("div", { class: "nav-buttons-container backlink-toolbar" }, collapseResultsButton(pane, () => { linkedList.finish(); unlinkedList.finish(); }), contextBtn, sortBtn, filterBtn);
   const el = h("div", { class: "backlink-view" }, h("div", { class: "nav-header" }, toolbar, filterInput), pane);
   pane.append(linked.el, unlinked.el);
   bindResultKeys(pane);
   bindRowMouse(pane, ws, menus);
   const linkedList = groupList(linked.body), unlinkedList = groupList(unlinked.body);
-  // The toolbar works on the groups that are there: draw the rest first.
-  toolbar.addEventListener("click", () => { linkedList.finish(); unlinkedList.finish(); }, true);
 
   let active = false;
   let unlinkedTimer = 0;
@@ -285,7 +283,9 @@ export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: (
     }
     let names: string[] = [];
     let notes: Awaited<ReturnType<ReturnType<typeof propertyIndex>["notes"]>> = new Map();
-    const found: { m: Mention; span: Span }[] = [];
+    let found: { m: Mention; span: Span }[] = [];
+    const mentions: Mention[] = [];
+    const inOrder = (a: Mention, b: Mention) => a.line - b.line;
     const seen = new Set<string>();
     const look = (hit: SearchHit) => {
       const at = `${hit.path}:${hit.line}`;
@@ -303,11 +303,24 @@ export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: (
     try {
       [names, notes] = await pageRead(() => Promise.all([namesOf(path), propertyIndex(ws).notes()]));
       // The search gives a line of every note before a second line of any, and most of a hub's are links to it
-      // already: ask for more until there are enough mentions or no more lines (S1208 TU).
-      for (let limit = SEARCH_LIMIT; found.length < SEARCH_LIMIT; limit *= 4) {
+      // already: ask for more until there are enough mentions or no more lines (S1208 TU). One more than is
+      // listed tells whether there are more, and only those that are text count.
+      for (let limit = SEARCH_LIMIT; mentions.length <= SEARCH_LIMIT; limit *= 4) {
         const answers = await pageRead(() => Promise.all(names.map((name) => api.search(name, limit))));
         if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
+        found = [];
         for (const hit of answers.flat()) look(hit);
+        // A note's lines in order, whichever name found them.
+        if (names.length > 1) found.sort((a, b) => inOrder(a.m, b.m));
+        for (let i = 0; i < found.length && mentions.length <= SEARCH_LIMIT; i += SEARCH_LIMIT + 1) {
+          const text = await inText(found.slice(i, i + SEARCH_LIMIT + 1), () => seq === unlinkedSeq).catch((err) => {
+            if (err instanceof VaultMoved) throw err;
+            console.error("Could not read unlinked mentions", err);
+            return null;
+          });
+          if (!text || seq !== unlinkedSeq || pathOf() !== path) return; // unread, or superseded
+          mentions.push(...text);
+        }
         if (answers.every((hits) => hits.length < limit)) break;
       }
     } catch (err) {
@@ -319,19 +332,9 @@ export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: (
       console.error("Could not search for unlinked mentions", err);
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
-    // A note's lines in order, whichever name found them.
-    if (names.length > 1) found.sort((a, b) => a.m.line - b.m.line);
-    const capped = found.length > SEARCH_LIMIT;
-    if (capped) found.length = SEARCH_LIMIT;
-    let mentions: Mention[];
-    try {
-      mentions = await inText(found, () => seq === unlinkedSeq);
-    } catch (err) {
-      if (err instanceof VaultMoved && seq === unlinkedSeq) refreshWhenOwned();
-      else if (!(err instanceof VaultMoved)) console.error("Could not read unlinked mentions", err);
-      return;
-    }
-    if (seq !== unlinkedSeq || pathOf() !== path) return;
+    if (names.length > 1) mentions.sort(inOrder);
+    const capped = mentions.length > SEARCH_LIMIT;
+    if (capped) mentions.length = SEARCH_LIMIT;
     const n = renderGroups(unlinkedList, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
     unlinked.count.textContent = n ? n.toLocaleString() + (capped ? "+" : "") : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());

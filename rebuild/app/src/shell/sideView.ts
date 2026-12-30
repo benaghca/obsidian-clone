@@ -191,8 +191,11 @@ export interface Group {
   rows: number;
   make(): HTMLElement;
 }
-/** Rows a frame draws: more than a panel shows at once, and a few ms of work with their layout. */
-const FRAME_ROWS = 60;
+/**
+ * Rows a frame draws: more than a panel shows at once, and under 10 ms of work with their layout. The notes a
+ * sync changes between two refreshes, about 25, fit in one, so each refresh still redraws the list once.
+ */
+const FRAME_ROWS = 120;
 
 /**
  * The groups in `into`, kept in step with the list last given to `draw`: only a group that is new or changed is
@@ -266,9 +269,10 @@ export function setGroupsCollapsed(root: ParentNode, collapsed: boolean) {
   }
 }
 
-/** Folds every result group under `root`, then opens them on the next press. */
-export function collapseResultsButton(root: ParentNode): HTMLElement {
+/** Folds every result group under `root`, then opens them on the next press; `finish` draws those still to come. */
+export function collapseResultsButton(root: ParentNode, finish: () => void): HTMLElement {
   const button = iconButton(icon("list", 16), "Collapse results", () => {
+    finish();
     const icons = [...root.querySelectorAll(".search-result-file-title .collapse-icon")];
     const collapse = icons.some((node) => !node.classList.contains("is-collapsed"));
     setGroupsCollapsed(root, collapse);

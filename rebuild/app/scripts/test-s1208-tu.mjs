@@ -85,6 +85,25 @@ await withBrowser(async ({ run, send, click, move, point, press, key, check }) =
   work = await drawn(true);
   check(work.added === 1 && work.removed === 1, `and only its group was drawn again (${JSON.stringify(work)})`);
 
+  // ----- thirty notes change between two refreshes, as in a sync: one redraw, not one a frame -----
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    for (let i = 101; i <= 130; i++) await api.writeNote(`TU/TU Note 0${i}.md`, `Work on [[TU Hub]], item ${i}.\n\nThe TU Hub came up again, see [[TU Hub]].\n`);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+  });
+  await until(async () => (await list()).count === String(N + 30));
+  await sleep(600);
+  work = await drawn(true);
+  check(work.added === 30 && work.most === 30, `thirty changed notes are drawn again together (${JSON.stringify(work)})`);
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    for (let i = 101; i <= 130; i++) await api.writeNote(`TU/TU Note 0${i}.md`, `Work on [[TU Hub]], item ${i}.\n\nThe TU Hub came up again.\n`);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+  });
+  await whole();
+
   // ----- unlinked mentions -----
   await run(() => { document.querySelector('.mod-right-split .backlink-view .backlink-pane').scrollTop = 0; });
   await click(`${section(1)} .backlink-header`); // fold the linked ones, to reach the other header
@@ -141,6 +160,40 @@ await withBrowser(async ({ run, send, click, move, point, press, key, check }) =
   await whole();
   const open = await run((sel) => [...document.querySelectorAll(`${sel} .search-result-file-matches`)].filter((e) => !e.hidden && e.offsetHeight).length, section(1));
   check(open === 0, `Collapse results folds every group (${open} left open)`);
+
+  // ----- Sort, right after a switch: its menu does not wait for the rest of the list -----
+  await run(() => ws.open('TU Alone.md'));
+  await until(async () => (await list()).empty === 'No backlinks found.');
+  const sort = await run(async () => {
+    await ws.open('TU Hub.md');
+    const count = () => document.querySelectorAll('.mod-right-split .backlink-view .backlink-section:first-child .search-result').length;
+    while (!count()) await new Promise((r) => setTimeout(r, 1));
+    const before = count();
+    document.querySelector('.mod-right-split .backlink-view [aria-label="Change sort order"]').click();
+    return { before, after: count(), menu: !!document.querySelector('.menu') };
+  });
+  check(sort.menu && sort.before < N && sort.after === sort.before, `the sort menu opens before the rest of the list is drawn (${JSON.stringify(sort)})`);
+  await press('Escape');
+  check(await whole(), 'and the rest of it still comes');
+
+  // ----- unlinked mentions behind hundreds that are only in code -----
+  await run(async () => {
+    const { api } = await import('/src/api.ts');
+    await api.createNote('TU Fenced.md', 'Named in many logs.\n');
+    for (let i = 1; i <= 620; i++) await api.createNote(`TU Logs/Log ${String(i).padStart(4, '0')}.md`, `Log ${i}\n\n\`\`\`\nrun TU Fenced ${i}\n\`\`\`\n`);
+    for (const i of [1, 2, 3]) await api.createNote(`TU Prose ${i}.md`, `A word on TU Fenced, part ${i}.\n`);
+    await ws.vault.refreshFiles();
+    await ws.vault.refreshLinks();
+    await ws.open('TU Fenced.md');
+  });
+  await until(async () => (await list()).empty === 'No backlinks found.');
+  await click(`${section(2)} .backlink-header`);
+  await until(async () => { const l = await list(2); return l.groups === 3 || l.empty; });
+  const prose = await list(2);
+  check(prose.groups === 3 && prose.count === '3', `Unlinked mentions finds the three in text behind 620 in code (${JSON.stringify(prose)})`);
+  await click(`${section(2)} .backlink-header`);
+  await run(() => ws.open('TU Hub.md'));
+  await whole();
 
   // ----- outgoing links and bookmarks: the same clicks, and a preview -----
   const preview = async (selector) => {
