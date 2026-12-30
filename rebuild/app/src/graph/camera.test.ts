@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { camera, easeZoom, fitAround, hitTest, MAX_SCALE, panBy, toScreen, toWorld, wheelZoom } from "./camera";
+import { camera, easeZoom, fitAll, fitAround, hitTest, MAX_SCALE, panBy, toScreen, toWorld, wheelZoom } from "./camera";
 
 const cam = (scale = 1) => ({ ...camera(scale), width: 400, height: 300 });
 
@@ -35,6 +35,19 @@ describe("graph camera", () => {
     expect(c.scale).toBeCloseTo(110 / 600, 6);
     expect(toScreen(c, 0, 0)).toEqual([200, 150]);
     fitAround(c, Float64Array.from([5]), Float64Array.from([5]), 1, 0, 1);
+    expect(c.scale).toBe(1);
+  });
+
+  it("fits the whole graph around its centre, never zooming in past the limit (S1208 TU)", () => {
+    const c = cam(1);
+    fitAll(c, Float64Array.from([-2000, 900]), Float64Array.from([0, 400]), 2, 1);
+    expect(c.scale).toBeCloseTo(160 / 2000, 6);
+    expect(toScreen(c, 0, 0)).toEqual([200, 150]);
+    for (const [x, y] of [[-2000, 0], [900, 400]]) {
+      const [sx, sy] = toScreen(c, x, y);
+      expect(sx > 0 && sx < 400 && sy > 0 && sy < 300).toBe(true);
+    }
+    fitAll(c, Float64Array.from([20]), Float64Array.from([-20]), 1, 1);
     expect(c.scale).toBe(1);
   });
 

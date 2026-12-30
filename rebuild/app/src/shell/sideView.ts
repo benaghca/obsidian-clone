@@ -8,6 +8,8 @@ import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon, type IconName } from "./icons";
 import { type Span, snippetParts } from "./mentions";
+import { showMenu } from "./menu";
+import type { Menus } from "./menus";
 
 export interface SideView {
   el: HTMLElement;
@@ -179,6 +181,82 @@ export function resultGroup(path: string, matches: HTMLElement, count: string | 
       h("div", { class: "search-result-file-name" }, noteName(path)),
       count === null ? null : h("span", { class: "search-result-count" }, count)),
     matches);
+}
+
+/** One group of a `groupList`: `key` is everything it draws, so a group with the same key is left as it is. */
+export interface Group {
+  path: string;
+  key: string;
+  /** Rows it draws, for sharing the work out over frames. */
+  rows: number;
+  make(): HTMLElement;
+}
+/** Rows a frame draws: more than a panel shows at once, and a few ms of work with their layout. */
+const FRAME_ROWS = 60;
+
+/**
+ * The groups in `into`, kept in step with the list last given to `draw`: only a group that is new or changed is
+ * made, in its place, and past the first screenful a frame's worth at a time. A note a thousand others link to
+ * otherwise held the page for 100 to 200 ms on every switch to it and every save (S1208 TU).
+ */
+export function groupList(into: HTMLElement) {
+  const drawn = new Map<string, { key: string; el: HTMLElement }>();
+  let step: ((all?: boolean) => void) | null = null;
+  return {
+    draw(groups: Group[], emptyText: string) {
+      const wanted = new Set(groups.map((g) => g.path)), keep = new Set<Node>();
+      for (const [path, { el }] of drawn) if (wanted.has(path)) keep.add(el); else drawn.delete(path);
+      if (keep.size) for (const node of [...into.childNodes]) { if (!keep.has(node)) node.remove(); }
+      else into.replaceChildren();
+      if (!groups.length) into.append(h("div", { class: "search-empty-state" }, emptyText));
+      let i = 0, at = into.firstChild;
+      const mine = (all = false) => {
+        if (step !== mine) return; // a later list took over
+        for (let rows = 0; i < groups.length; i++) {
+          const { path, key, make, rows: n } = groups[i], old = drawn.get(path);
+          const same = old?.key === key;
+          if (same && old.el === at) { at = at.nextSibling; continue; }
+          if (rows >= FRAME_ROWS && !all) return afterPaint(() => mine());
+          rows += n + 1;
+          const el = same ? old.el : make();
+          if (old?.el === at) {
+            at = at!.nextSibling;
+            old!.el.replaceWith(el);
+          } else {
+            if (!same) old?.el.remove();
+            into.insertBefore(el, at);
+          }
+          drawn.set(path, { key, el });
+        }
+        step = null;
+      };
+      step = mine;
+      mine();
+    },
+    /** Draw what is still to come now. */
+    finish: () => step?.(true),
+    clear() {
+      step = null;
+      drawn.clear();
+      into.replaceChildren();
+    },
+  };
+}
+
+/** A middle click on a row opens it in a new tab, as Ctrl+click does; a right-click on a file's row gives the file's menu, as in Search. */
+export function bindRowMouse(root: HTMLElement, ws: Workspace, menus: () => Menus) {
+  root.addEventListener("mousedown", (event) => { if (event.button === 1) event.preventDefault(); });
+  root.addEventListener("auxclick", (event) => {
+    const target = event.target as Element;
+    if (event.button !== 1 || !target.closest(".outgoing-link-item, [data-preview-path]") || target.closest("button, .clickable-icon, .collapse-icon")) return;
+    target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
+  });
+  root.addEventListener("contextmenu", (event) => {
+    const row = (event.target as Element).closest<HTMLElement>("[data-preview-path]"), path = row?.dataset.previewPath;
+    if (!row || !path || !ws.vault.entry(path)) return;
+    event.preventDefault();
+    showMenu(menus().link(path, !row.classList.contains("search-result-file-match")), { x: event.clientX, y: event.clientY }, { highlight: row });
+  });
 }
 
 /** Fold or open every result group under `root`. */

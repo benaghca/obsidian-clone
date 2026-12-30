@@ -16,7 +16,8 @@ import { icon } from "./icons";
 import { outgoingTargets } from "./linksTags";
 import { spansInSliced } from "./noteSpans";
 import { propertyIndex } from "./propertyIndex";
-import { afterPaint, highlighted, pagedRows, section, type SideView } from "./sideView";
+import type { Menus } from "./menus";
+import { afterPaint, bindRowMouse, highlighted, pagedRows, section, type SideView } from "./sideView";
 import { linkAt } from "./tableLink";
 import { scanUnlinked, type UnlinkedMention } from "./unlinked";
 
@@ -25,7 +26,7 @@ const SLICE_MS = 6;
 /** Mentions drawn before a "Show more" row. */
 const PAGE = 50;
 
-export function createOutgoingView(ws: Workspace): SideView {
+export function createOutgoingView(ws: Workspace, menus: () => Menus): SideView {
   let unlinkedOpen = false;
   const links = section("Links", true, () => {});
   const unlinked = section("Unlinked mentions", false, (open) => {
@@ -34,6 +35,7 @@ export function createOutgoingView(ws: Workspace): SideView {
     else clearTimeout(timer);
   });
   const el = h("div", { class: "backlink-pane outgoing-link-pane" }, links.el, unlinked.el);
+  bindRowMouse(links.body, ws, menus);
 
   let active = false;
   let shownLinks = "";
@@ -74,6 +76,7 @@ export function createOutgoingView(ws: Workspace): SideView {
           {
             class: `tree-item-self outgoing-link-item${c.path ? "" : " is-unresolved"}`,
             title: c.path ?? `${c.name} (not created yet)`,
+            "data-preview-path": c.path ?? undefined,
             onclick: (e: MouseEvent) => {
               const where = whereFromEvent(e);
               if (c.path) void ws.open(c.path, { where });

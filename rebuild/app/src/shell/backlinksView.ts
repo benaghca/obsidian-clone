@@ -16,15 +16,17 @@ import { kept } from "../memo";
 import { noteBacklinks, VaultMoved } from "../links/backlinks";
 import { compareFiles, explorerName, isNoteFile, noteName, SORT_ORDERS, type SortOrder } from "../paths";
 import { onPageRegainsDisk, pageOwnsDisk, pageRead, pageVault, rootGeneration } from "../vaultRoot";
+import { whereFromEvent } from "../tabs";
 import type { Workspace } from "../workspace";
 import { h, iconButton } from "./dom";
 import { icon } from "./icons";
 import { linkSpans, nameSpans, type Span } from "./mentions";
 import { showMenu } from "./menu";
+import type { Menus } from "./menus";
 import { spansIn, spansInSliced, type NoteSpans } from "./noteSpans";
 import { propertyIndex } from "./propertyIndex";
 import { linkAt } from "./tableLink";
-import { afterPaint, bindResultKeys, collapseResultsButton, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup, section, type SideView } from "./sideView";
+import { afterPaint, bindResultKeys, bindRowMouse, collapseResultsButton, groupList, hitColumns, highlighted, linesAround, noteText, pagedRows, resultGroup, section, type SideView } from "./sideView";
 
 interface Mention {
   from: string;
@@ -32,6 +34,8 @@ interface Mention {
   text: string;
   /** Mentions on this line (one row shows them all). */
   count: number;
+  /** Its columns, when it is one of several rows for a line (an unlinked mention). */
+  at?: Span;
   /** Highlighted columns, worked out only when the row is drawn. */
   spans: () => Span[];
 }
@@ -43,6 +47,7 @@ const UNLINKED_DELAY = 300;
  * every refresh rebuilds the list: a burst is shown a few times a second instead.
  */
 const INDEX_REFRESH_GAP = 400;
+/** Lines asked of the search first, and the most unlinked mentions listed. */
 const SEARCH_LIMIT = 500;
 /** Matches shown per note before a "show more" row; keeps the DOM small for heavily linked notes. */
 const PAGE = 25;
@@ -55,7 +60,7 @@ const FILE_VIEWS = new Set(["canvas", "base", "drawing", "image", "audio", "vide
  * active pane's note, or the canvas, base, drawing, image, media or PDF it shows;
  * a pane's own note when shown under it ("Backlinks in document").
  */
-export function createBacklinksView(ws: Workspace, pathOf: () => string | null = () => ws.active.path ?? (FILE_VIEWS.has(ws.active.type ?? "") ? ws.active.viewFile ?? null : null)): SideView {
+export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: () => string | null = () => ws.active.path ?? (FILE_VIEWS.has(ws.active.type ?? "") ? ws.active.viewFile ?? null : null)): SideView {
   const collapsedFiles = new Set<string>();
   /** A row opened from its chevron, and a row folded while Show more context is on. */
   const opened = new Set<string>();
@@ -63,6 +68,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   let noteCache = new Map<string, string>();
   /** What the notes of `noteCache` are where, once asked. */
   let spansCache = new Map<string, NoteSpans>();
+  /** Files came or went: a link may resolve elsewhere now, so every row is made again. */
+  let structure = 0;
   let unlinkedOpen = false;
   let moreContext = false;
   let sort: SortOrder = "alphabetical";
@@ -80,7 +87,6 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     moreContext = !moreContext;
     closed.clear();
     contextBtn.classList.toggle("is-active", moreContext);
-    shownLinked = "";
     renderLinked();
     scheduleUnlinked(0);
   });
@@ -91,7 +97,6 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       action: () => {
         sort = order;
         sortBtn.classList.toggle("is-active", order !== "alphabetical");
-        shownLinked = "";
         renderLinked();
         scheduleUnlinked(0);
       },
@@ -104,7 +109,6 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (!on && filterText) {
       filterText = "";
       filterInput.value = "";
-      shownLinked = "";
       renderLinked();
       scheduleUnlinked(0);
     } else if (on) filterInput.focus();
@@ -113,9 +117,12 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   const el = h("div", { class: "backlink-view" }, h("div", { class: "nav-header" }, toolbar, filterInput), pane);
   pane.append(linked.el, unlinked.el);
   bindResultKeys(pane);
+  bindRowMouse(pane, ws, menus);
+  const linkedList = groupList(linked.body), unlinkedList = groupList(unlinked.body);
+  // The toolbar works on the groups that are there: draw the rest first.
+  toolbar.addEventListener("click", () => { linkedList.finish(); unlinkedList.finish(); }, true);
 
   let active = false;
-  let shownLinked = "";
   let unlinkedTimer = 0;
   let unlinkedSeq = 0;
   let linkedSeq = 0;
@@ -139,7 +146,6 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
 
   filterInput.addEventListener("input", () => {
     filterText = filterInput.value;
-    shownLinked = "";
     renderLinked();
     scheduleUnlinked(0);
   });
@@ -150,7 +156,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   }
 
   /** Rows grouped per note; returns the number of mentions shown (Obsidian's count). */
-  function renderGroups(into: HTMLElement, mentions: Mention[], emptyText: string, row: (m: Mention) => HTMLElement) {
+  function renderGroups(into: typeof linkedList, mentions: Mention[], emptyText: string, row: (m: Mention) => HTMLElement) {
     const byFile = new Map<string, Mention[]>();
     for (const m of mentions) if (passes(m)) kept(byFile, m.from, () => []).push(m);
     const entries = new Map(ws.vault.files.map((f) => [f.path, f]));
@@ -159,19 +165,29 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       entries.get(a) ?? { name: noteName(a), mtime_ms: 0, ctime_ms: 0 },
       entries.get(b) ?? { name: noteName(b), mtime_ms: 0, ctime_ms: 0 },
     ));
-    into.replaceChildren(
-      ...files.map((path) => {
-        const all = byFile.get(path)!;
-        const matches = h("div", { class: "search-result-file-matches" });
-        pagedRows(matches, all, row, PAGE);
-        return resultGroup(path, matches, total(all).toLocaleString(), collapsedFiles, () => void ws.open(path));
-      }),
-    );
-    if (!files.length) into.append(h("div", { class: "search-empty-state" }, emptyText));
+    into.draw(files.map((path) => {
+      const all = byFile.get(path)!;
+      return {
+        path,
+        key: `${structure}\n${pathOf()}\n${all.map(rowDraws).join("\n")}`,
+        rows: Math.min(all.length, PAGE),
+        make: () => {
+          const matches = h("div", { class: "search-result-file-matches" });
+          pagedRows(matches, all, row, PAGE);
+          return resultGroup(path, matches, total(all).toLocaleString(), collapsedFiles, (event) => void ws.open(path, { where: whereFromEvent(event) }));
+        },
+      };
+    }), emptyText);
     return total(mentions.filter(passes));
   }
 
   const total = (mentions: Mention[]) => mentions.reduce((n, m) => n + m.count, 0);
+
+  /** Everything a mention's row draws, but for what its links resolve to (`structure`). */
+  const rowDraws = (m: Mention) => {
+    const around = contextOf(m);
+    return `${m.line}:${m.count}:${m.at ? `${m.at.from}-${m.at.to}` : ""}:${wantsContext(m) ? 1 : 0}:${m.text}${around ? `\n${around.before}\n${around.after}` : ""}`;
+  };
 
   function contextOf(m: Mention): { before: string; after: string } | null {
     if (!wantsContext(m)) return null;
@@ -212,7 +228,6 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
           closed.delete(key);
           opened.add(key);
         }
-        shownLinked = "";
         renderLinked();
         if (unlinkedOpen) void renderUnlinked();
       },
@@ -222,7 +237,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   function mentionRow(m: Mention, button: HTMLElement | null) {
     const spans = m.spans();
     const ctx = contextOf(m);
-    const open = (event: MouseEvent) => void ws.open(m.from, { line: m.line, ch: hitColumns(event, spans) });
+    const open = (event: MouseEvent) => void ws.open(m.from, { where: whereFromEvent(event), line: m.line, ch: hitColumns(event, spans) });
     const chevron = contextChevron(m);
     const cls = `search-result-file-match${wantsContext(m) ? " is-expanded" : ""}`;
     if (!ctx && !button) {
@@ -236,13 +251,9 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       chevron);
   }
 
-  function renderLinked(force = false) {
+  function renderLinked() {
     const path = pathOf();
     const entries = path === linkedPath ? linkedEntries : [];
-    // Skip the DOM work (and keep scroll and collapsed groups) when nothing changed.
-    const key = `${path}\n${sort}\n${filterText}\n${moreContext ? 1 : 0}\n${[...opened].sort()}\n${[...closed].sort()}\n${entries.map((b) => `${b.from}:${b.line}:${b.text}`).join("\n")}`;
-    if (!force && key === shownLinked) return;
-    shownLinked = key;
     const resolved = new Map<string, boolean>();
     // Link targets resolve from the note they are in.
     const isHere = (target: string, from: string) => kept(resolved, `${from}\n${target}`, () => ws.resolve(target, from) === path);
@@ -254,9 +265,9 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       else byLine.set(`${b.from}:${b.line}`, { ...b, count: 1, spans: () => linkSpans(b.text, (t) => isHere(t, b.from)) });
     }
     const mentions = [...byLine.values()];
-    const n = renderGroups(linked.body, mentions, path ? "No backlinks found." : "No file is open.", (m) => mentionRow(m, null));
+    const n = renderGroups(linkedList, mentions, path ? "No backlinks found." : "No file is open.", (m) => mentionRow(m, null));
     linked.count.textContent = n ? n.toLocaleString() : "";
-    queueContext(mentions, () => shownLinked === key && renderLinked(true));
+    queueContext(mentions, renderLinked);
   }
 
   function scheduleUnlinked(ms: number) {
@@ -268,16 +279,37 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     const path = pathOf();
     const seq = ++unlinkedSeq;
     if (!path) {
-      renderGroups(unlinked.body, [], "No file is open.", (m) => mentionRow(m, null));
+      renderGroups(unlinkedList, [], "No file is open.", (m) => mentionRow(m, null));
       unlinked.count.textContent = "";
       return;
     }
     let names: string[] = [];
-    let hits: SearchHit[] = [];
     let notes: Awaited<ReturnType<ReturnType<typeof propertyIndex>["notes"]>> = new Map();
+    const found: { m: Mention; span: Span }[] = [];
+    const seen = new Set<string>();
+    const look = (hit: SearchHit) => {
+      const at = `${hit.path}:${hit.line}`;
+      if (seen.has(at)) return; // from the shorter answer, or found by another of its names
+      seen.add(at);
+      // Properties are values, not text: a link put there could break their YAML.
+      const props = notes.get(hit.path);
+      if (props && hit.line <= props.lines.length + 2) return;
+      if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) return;
+      // One row per mention, so Link wraps that occurrence and leaves the others.
+      for (const span of nameSpans(hit.text, names)) {
+        found.push({ m: { from: hit.path, line: hit.line, text: hit.text, count: 1, at: span, spans: () => [span] }, span });
+      }
+    };
     try {
       [names, notes] = await pageRead(() => Promise.all([namesOf(path), propertyIndex(ws).notes()]));
-      hits = (await pageRead(() => Promise.all(names.map((name) => api.search(name, SEARCH_LIMIT))))).flat();
+      // The search gives a line of every note before a second line of any, and most of a hub's are links to it
+      // already: ask for more until there are enough mentions or no more lines (S1208 TU).
+      for (let limit = SEARCH_LIMIT; found.length < SEARCH_LIMIT; limit *= 4) {
+        const answers = await pageRead(() => Promise.all(names.map((name) => api.search(name, limit))));
+        if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
+        for (const hit of answers.flat()) look(hit);
+        if (answers.every((hits) => hits.length < limit)) break;
+      }
     } catch (err) {
       // A vault switch held the page or moved the backend: show nothing it answered.
       if (err instanceof VaultMoved) {
@@ -287,23 +319,10 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       console.error("Could not search for unlinked mentions", err);
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded
-    const found: { m: Mention; span: Span }[] = [];
-    const seen = new Set<string>();
     // A note's lines in order, whichever name found them.
-    if (names.length > 1) hits.sort((a, b) => a.line - b.line);
-    for (const hit of hits) {
-      const at = `${hit.path}:${hit.line}`;
-      if (seen.has(at)) continue; // found by another of its names
-      seen.add(at);
-      // Properties are values, not text: a link put there could break their YAML.
-      const props = notes.get(hit.path);
-      if (props && hit.line <= props.lines.length + 2) continue;
-      if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) continue;
-      // One row per mention, so Link wraps that occurrence and leaves the others.
-      for (const span of nameSpans(hit.text, names)) {
-        found.push({ m: { from: hit.path, line: hit.line, text: hit.text, count: 1, spans: () => [span] }, span });
-      }
-    }
+    if (names.length > 1) found.sort((a, b) => a.m.line - b.m.line);
+    const capped = found.length > SEARCH_LIMIT;
+    if (capped) found.length = SEARCH_LIMIT;
     let mentions: Mention[];
     try {
       mentions = await inText(found, () => seq === unlinkedSeq);
@@ -313,8 +332,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       return;
     }
     if (seq !== unlinkedSeq || pathOf() !== path) return;
-    const n = renderGroups(unlinked.body, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
-    unlinked.count.textContent = n ? n.toLocaleString() : "";
+    const n = renderGroups(unlinkedList, mentions, "No unlinked mentions found.", (m) => unlinkedRow(m, path));
+    unlinked.count.textContent = n ? n.toLocaleString() + (capped ? "+" : "") : "";
     queueContext(mentions, () => seq === unlinkedSeq && void renderUnlinked());
   }
 
@@ -326,12 +345,20 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       const got = await pageRead(() => Promise.all(missing.map(async (p) => [p, await noteText(ws, p)] as const)));
       for (const [p, text] of got) texts.set(p, text);
     }
+    let until = performance.now() + 6;
     const starts = new Map<string, number[]>();
     const out: Mention[] = [];
     for (const { m, span } of found) {
       const text = texts.get(m.from)!;
       let spans = read.get(m.from);
-      if (!spans) read.set(m.from, (spans = await spansInSliced(text)));
+      if (!spans) {
+        // Many short notes are as long a task as one long one.
+        if (performance.now() > until) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          until = performance.now() + 6;
+        }
+        read.set(m.from, (spans = await spansInSliced(text)));
+      }
       if (!wanted()) return [];
       const at = kept(starts, m.from, () => {
         const lines = [0];
@@ -467,11 +494,14 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
     if (path !== linkedPath) {
       linkedPath = path;
       linkedEntries = [];
-      shownLinked = "";
-      renderLinked();
+      // Empty until the read is in, not "No backlinks found." over a note that has some.
+      if (path) {
+        linkedList.clear();
+        linked.count.textContent = "";
+      } else renderLinked();
       // The unlinked rows found for the last file go too, and their search's reply is dropped.
       ++unlinkedSeq;
-      unlinked.body.replaceChildren();
+      unlinkedList.clear();
       unlinked.count.textContent = "";
     }
     scheduleUnlinked(UNLINKED_DELAY);
@@ -481,7 +511,7 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
       const entries = await noteBacklinks(ws)(path);
       if (!active || mine !== linkedSeq || pathOf() !== path) return;
       linkedEntries = entries;
-      renderLinked(true);
+      renderLinked();
     } catch (err) {
       // Dropped for a vault switch: refresh once the page owns the backend again.
       if (err instanceof VaultMoved) {
@@ -499,6 +529,8 @@ export function createBacklinksView(ws: Workspace, pathOf: () => string | null =
   }
 
   ws.on((change) => {
+    // No pieces: a later read of the list that changed only times.
+    if (change === "files" && ws.vault.fileTouch()?.length !== 0) structure++;
     if (!active) return;
     if (change === "show" || change === "pane") afterPaint(refresh);
     else if (change === "links" || change === "files") indexChanged();

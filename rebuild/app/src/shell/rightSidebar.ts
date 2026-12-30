@@ -9,6 +9,7 @@ import { createBacklinksView } from "./backlinksView";
 import { createCalendarView } from "./calendarView";
 import { h } from "./dom";
 import { createOutgoingView } from "./outgoingView";
+import type { Menus } from "./menus";
 import { createOutlineView } from "./outlineView";
 import { createFilePropertiesView, createPropertiesView } from "./propertiesView";
 import { type SideView, viewTabs } from "./sideView";
@@ -28,10 +29,11 @@ export function createRightSidebar(
   isOpen: () => boolean,
   searchFor: (query: string) => void,
   graphMenu: (path: string, at: { x: number; y: number }) => void,
+  menus: () => Menus,
 ) {
   const views: Record<RightView, SideView | null> = {
-    backlinks: createBacklinksView(ws),
-    outgoing: createOutgoingView(ws),
+    backlinks: createBacklinksView(ws, menus),
+    outgoing: createOutgoingView(ws, menus),
     tags: createTagsView(ws, searchFor),
     properties: createPropertiesView(ws, searchFor),
     outline: createOutlineView(ws),

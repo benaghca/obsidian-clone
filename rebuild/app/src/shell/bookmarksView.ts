@@ -286,6 +286,7 @@ export function createBookmarksView(ws: Workspace, bookmarks: Bookmarks, menus: 
           class: `tree-item-self bookmark${node.children ? " mod-collapsible" : ""}`,
           "data-path": node.path,
           "data-kind": node.kind,
+          "data-preview-path": node.kind === "file" ? node.path : undefined, // Ctrl+hover: its page preview
           onclick: (e: MouseEvent) => { if (!(e.target as HTMLElement).isContentEditable) open(node, whereFromEvent(e)); },
           onauxclick: (e: MouseEvent) => { if (e.button === 1 && !node.children) open(node, "tab"); },
           onpointerdown: (e: PointerEvent) => {

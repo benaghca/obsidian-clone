@@ -87,6 +87,19 @@ export function fitAround(cam: Camera, x: Float64Array, y: Float64Array, count: 
   cam.offY = -y[f] * cam.scale;
 }
 
+/** The whole graph in view, the layout's own centre in the middle, zoomed out (never in past `maxScale`) as far as that takes. */
+export function fitAll(cam: Camera, x: Float64Array, y: Float64Array, count: number, maxScale: number) {
+  let across = 0, down = 0;
+  for (let i = 0; i < count; i++) {
+    across = Math.max(across, Math.abs(x[i]));
+    down = Math.max(down, Math.abs(y[i]));
+  }
+  const room = (size: number, reach: number) => (reach ? Math.max(40, size / 2 - 40) / reach : maxScale);
+  cam.scale = cam.target = Math.max(MIN_SCALE, Math.min(maxScale, room(cam.width, across), room(cam.height, down)));
+  cam.zoomAt = null;
+  cam.offX = cam.offY = 0;
+}
+
 /**
  * The node under a screen point, or -1: the nearest whose circle (drawn
  * `radius[i] × sizeMult × √scale` pixels wide, with 2px to spare) holds it.
