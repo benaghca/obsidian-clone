@@ -24,7 +24,7 @@ None seen.
 
 **Cause:** every read of the index rebuilt all 1,006 groups in one go (27 to 42 ms of script, 60 to 92 ms of layout), and a switch did that twice.
 
-**Now:** typing has no hitch. A switch has hitches of 51 to 96 ms, and none with the section folded. Only new or changed notes are drawn, about 60 rows a frame.
+**Now:** typing has no hitch. A switch has hitches of 51 to 96 ms, and none with the section folded. Only new or changed notes are drawn, about 120 rows a frame. The sort menu opens at once, even while the rest of the list is still being drawn.
 
 ### 2. Unlinked mentions says "none" on a hub that has hundreds (fixed)
 
@@ -52,9 +52,17 @@ This is the intermittent failure of `src/editor/config.test.ts`, "Enter with sev
 
 **Now:** the limit is a count of copies, not a time. A parse that one pause cut short is allowed to finish, for up to 100 ms.
 
+### 5. Unlinked mentions says "none" when hundreds of others are in code (fixed, from the review)
+
+**Steps:** a note named inside code blocks in 620 notes and in plain text in three; open Unlinked mentions on it.
+
+**Was:** "No unlinked mentions found." The first 500 found were all in code, and the list was cut before they were taken out.
+
+**Now:** the three are listed. Only mentions in a note's text count towards the 500.
+
 ## Rough spot
 
-### 5. The graph of a large vault opened on an empty hole (fixed)
+### 6. The graph of a large vault opened on an empty hole (fixed)
 
 **Steps:** press Ctrl+G in a vault whose graph was never zoomed.
 
