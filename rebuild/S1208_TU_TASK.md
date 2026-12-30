@@ -1,0 +1,22 @@
+# S1208 TU: Backlinks, tags, graph and navigation in a large vault, plus a real-app day on main 434a098a
+
+Work exclusively in /mnt/build/grove-s1208-tu on branch rebuild/s1208-tu.
+Read the shared rules first: /home/chris/workspaces/remote/bc-share/grove-1208/briefs/_common.md
+
+Worktree: /mnt/build/grove-s1208-tu, branch rebuild/s1208-tu from local main 434a098a. rebuild/app/node_modules is linked to the shared install; do not install anything. Cargo target dir: CARGO_TARGET_DIR=/mnt/build/cargo/grove-s1208-tu.
+
+## Why
+Grove should feel immediate even in a large vault. Backlinks, outgoing links, tags and the graph are core ways to move between notes. Earlier rounds also recorded an intermittent timing failure in src/editor/config.test.ts (Enter with several carets keeps a nonbreaking space at every one of them).
+
+## Direction (yours to design)
+1. Live a working day in the real Tauri app built from this branch on a test vault under /tmp/grove-s1208-tu-*, using an isolated HOME and private Wayland runtime directory under /tmp, only inside a private headless sway per _common.md (never Chris's display), with real hover, clicks, right-clicks, drags and real typing. Weight it on backlinks, outgoing links, tags, the graph and local graph, hover previews, bookmarks, and switching between notes in a generated large test vault (a few thousand notes). Rank what you find by crashes, data loss, broken daily flows and rough spots, and fix the most important problems.
+2. Measure responsiveness before and after any change. Also investigate the intermittent src/editor/config.test.ts failure; if it reveals a real product problem, fix that first, and never weaken or disable the test to hide a failure. If you find a higher-priority crash or data-loss problem during the day, fix that first. Choose the smallest coherent set of fixes; the design is yours.
+3. Add a regression for each fix that fails on 434a098a before the fix.
+4. Write rebuild/S1208_TU_FINDINGS.md (ranked, with steps and outcomes) and rebuild/NOTES_S1208_TU.md (what changed, before/after measurements, tests, net line change, known gaps).
+5. Keep menus, prompts and popovers opening instantly, and keep files in Obsidian formats. No new crates or packages (KaTeX, bc-audio and libc are already allowed). No Obsidian or Excalidraw code or assets. All build and test runs go strictly one at a time through /home/chris/workspaces/remote/bc-share/grove-1208/gheavy (shared with other projects). Start no heavy work when load is high or free RAM is under about 6 GB. Check disk space before heavy builds and stop and report if /mnt/build has less than 60 GB free.
+6. The virtual input helper rebuild/app/scripts/ra-day/vinput.py takes sleep and delay values as integer milliseconds (for example 'sleep 250'). Use timeouts on input commands. Stop your private app and compositor when done.
+7. Parallel finished rounds awaiting review: TN changes tables and callouts; TO changes Bases, search, outline, Quick Switcher and Find/Replace; TP changes canvas and pane focus and multi-window sync; TQ changes templates, web-page embeds and mixed line endings; TR changes file-explorer undo and File Recovery; TS changes clipboard pastes and blockquote code fences. Parallel new round TT covers saving, quitting and restoring work across vaults. Avoid those areas unless necessary. Do not build S2 (overlap-edit merge view) and do not port Cinder features. Do not edit other worktrees.
+8. Before committing finally: git diff --check, tsc --noEmit, full npm test through gheavy (including a new scripts/test-s1208-tu.mjs), npm run audit:offline, and cargo test --offline if Rust changed. Known pre-existing failures, addressed by parallel round TP: scripts/test-canvas-navigation.mjs ("Shift+1 fits the focused canvas") and scripts/test-ra-day.mjs ("a canvas opened in the active pane takes the keyboard"). Do not weaken tests. Restore tracked screenshots and fixtures rewritten by tests.
+9. Commit to rebuild/s1208-tu only, at each step. Never push, never merge into main, and use no external network. Never touch ~/Documents, /tmp/grove-playground or ~/grove-compare-vault. Do not touch Herdr, delete other work or binaries, open GUI windows on the user's display, make system changes, reboot, enter passwords, trust Codex hooks, buy credits, or launch other agents. End your final response with DONE_COMMITTED and the commit SHA.
+
+Build this round only, then stop.

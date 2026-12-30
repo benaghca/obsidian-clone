@@ -167,6 +167,7 @@ const rightSidebar = createRightSidebar(
   () => !docks.isCollapsed("right"),
   searchVault,
   (path, at) => showMenu(isNoteFile(path) ? menus.graphNode(path) : menus.link(path, true), at),
+  () => menus,
 );
 
 // ----- ribbon -----

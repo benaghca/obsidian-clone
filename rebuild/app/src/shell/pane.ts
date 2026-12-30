@@ -864,7 +864,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
         return;
       }
       if (!linksTab) {
-        linksTab = createBacklinksView(ws, () => linksFile);
+        linksTab = createBacklinksView(ws, menus, () => linksFile);
         linksBox = h("div", { class: "view-content backlinks-tab" }, linksTab.el);
         leaf.append(linksBox);
       }
@@ -887,7 +887,7 @@ export function createPanes(ws: Workspace, menus: () => Menus, extras: PaneExtra
       const tab = group.active;
       const want = backlinksAllowed && !!tab.path && tab.backlinks;
       if (want && !backlinks) {
-        backlinks = createBacklinksView(ws, () => group.active.path);
+        backlinks = createBacklinksView(ws, menus, () => group.active.path);
         backlinksBox = h("div", { class: "embedded-backlinks" }, backlinks.el);
         sizer.append(backlinksBox);
       }

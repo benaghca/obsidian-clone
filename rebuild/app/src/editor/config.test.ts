@@ -254,7 +254,7 @@ test("Enter keeps a nonbreaking space when Grove's parsers or CodeMirror's defau
 
 // A note's own state; "|" marks carets, "[" a selection's anchor and "]" its head. Presses Enter
 // (or Shift+Enter) through the note's keymap; returns the result and the note after one undo.
-const pressMarked = (marked: string, main = -1, shift = false) => {
+const pressMarked = (marked: string, main = -1, shift = false, ready = () => {}) => {
   const doc = marked.replace(/[|[\]]/g, ""), ranges: SelectionRange[] = [];
   let anchor = -1, head = -1, gone = 0;
   for (const m of marked.matchAll(/[|[\]]/g)) {
@@ -268,6 +268,7 @@ const pressMarked = (marked: string, main = -1, shift = false) => {
   ensureSyntaxTree(state, state.doc.length, 5000);
   const view = { get state() { return state; }, dispatch(...specs: TransactionSpec[]) { state = state.update(...specs).state; } } as unknown as EditorView;
   const bindings = state.facet(keymap).flat();
+  ready();
   expect(bindings.some((b) => shift ? (b.key === "Shift-Enter" && !!b.run?.(view)) || (b.key === "Enter" && !!b.shift?.(view)) : b.key === "Enter" && !!b.run?.(view))).toBe(true);
   let out = state.doc.toString();
   for (const r of [...state.selection.ranges].reverse()) out = out.slice(0, r.head) + "|" + out.slice(r.head);
@@ -291,32 +292,37 @@ test("Each caret's Enter is its own: a rejected copy, a selection, overlapping b
   // More carets than copies: the last reads the note as it is, where CodeMirror would clear its
   // "- " U+00A0 as an empty item. Then the markup command steps aside and the default Enter keeps
   // every one; with as many carets as copies the list goes on.
-  // The clock stands still here (r7), so only the count of copies decides.
   const items = (n: number) => Array.from({ length: n }, () => "- \u00a0|").join("\n");
   const continued = (n: number) => Array.from({ length: n }, () => "- \u00a0\n- |").join("\n");
-  const still = vi.spyOn(performance, "now").mockReturnValue(1000);
-  try {
-    const nine = press(items(9)).doc;
-    expect(nine.split("\n").filter((l) => l === "- \u00a0").length).toBe(9);
-    expect(nine.split("\n").length).toBe(18);
-    expect(nine).not.toContain("- \u00a0\n- |");
-    expect(press(items(8)).doc).toBe(continued(8));
-    expect(press(items(2)).doc).toBe(continued(2));
-  } finally {
-    still.mockRestore();
-  }
-  // Past the time for copies (r7: each reading of the clock here is 3 ms on), the second caret reads
-  // the note as it is, and the default Enter keeps both items, as with too many carets.
+  const nine = press(items(9)).doc;
+  expect(nine.split("\n").filter((l) => l === "- \u00a0").length).toBe(9);
+  expect(nine.split("\n").length).toBe(18);
+  expect(nine).not.toContain("- \u00a0\n- |");
+  expect(press(items(8)).doc).toBe(continued(8));
+  expect(press(items(2)).doc).toBe(continued(2));
+  // How long Enter takes never decides what it writes (S1208 TU): a busy machine used to pass a 5 ms
+  // limit between two carets, and both lost their marker. Here each reading of the clock is 1 s on.
   let t = 1000;
-  const late = vi.spyOn(performance, "now").mockImplementation(() => (t += 3));
+  const late = vi.spyOn(performance, "now").mockImplementation(() => (t += 1000));
   try {
-    const two = press(items(2)).doc;
-    expect(two.split("\n").filter((l) => l === "- \u00a0").length).toBe(2);
-    expect(two.split("\n").length).toBe(4);
-    expect(two).not.toContain("- \u00a0\n- |");
+    expect(press(items(2)).doc).toBe(continued(2));
+    expect(press(items(8)).doc).toBe(continued(8));
+    expect(press("> a\n> \u00a0|\n\n> b|").doc).toBe("> a\n> \u00a0\n> |\n\n> b\n> |");
   } finally {
     late.mockRestore();
   }
+  // Nor does one long pause, wherever in Enter it comes: CodeMirror ends a parse after 20 ms by Date.now().
+  const real = Date.now, wrong: number[] = [];
+  for (let at = 1; at <= 40; at++) {
+    let reads = 0, late = 0;
+    const paused = vi.spyOn(Date, "now").mockImplementation(() => { if (++reads === at) late = 60; return real() + late; });
+    try {
+      if (pressMarked(items(2), -1, false, () => { reads = 0; late = 0; }).doc !== continued(2)) wrong.push(at);
+    } finally {
+      paused.mockRestore();
+    }
+  }
+  expect(wrong).toEqual([]);
   // A selected U+00A0 is replaced, in either direction.
   expect(press("x[\u00a0]y")).toEqual({ doc: "x\n|y", main: 0 });
   expect(press("x]\u00a0[y")).toEqual({ doc: "x\n|y", main: 0 });
@@ -368,7 +374,7 @@ test("Carets on one line each continue the list or quote, when their edits only 
 test("A copy that rewrites only the line above needs the caret's own line parsed (S1208 SE r6)", () => {
   const doc = Array.from({ length: 400 }, (_, i) => `Paragraph ${i}.`).join("\n\n") + "\n\n> \u00a0\n> x";
   let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.single(doc.length) });
-  const line = state.doc.lineAt(doc.length), read = () => readForMarkup(state, state.selection.main, { copies: 8, until: Infinity });
+  const line = state.doc.lineAt(doc.length), read = () => readForMarkup(state, state.selection.main, { copies: 8 });
   // Parsed, and handed to the state, up to the start of the caret's line only: that is all the
   // coverage CodeMirror reports (Lezer's Markdown parser happens to finish the line it stops in).
   ensureSyntaxTree(state, line.from, 5000);
@@ -388,7 +394,7 @@ test("The copy CodeMirror reads leaves frontmatter alone and needs a parsed tree
     let state = createNoteState({ doc, host: {} as EditorHost, selection: EditorSelection.single(pos) });
     if (parse !== "no") ensureSyntaxTree(state, state.doc.length, 5000);
     if (parse === "publish") state = state.update({}).state;
-    return { state, read: readForMarkup(state, state.selection.main, { copies: 8, until: Infinity }) };
+    return { state, read: readForMarkup(state, state.selection.main, { copies: 8 }) };
   };
   // "---" U+00A0 closes the frontmatter: it is never rewritten, so the copy keeps the same frontmatter.
   const fm = at("---\na: b\n---\u00a0\n- \u00a0");

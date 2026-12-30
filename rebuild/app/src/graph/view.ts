@@ -32,7 +32,7 @@ import { duration } from "../motion";
 import { h } from "../shell/dom";
 import type { OpenWhere } from "../tabs";
 import type { Workspace } from "../workspace";
-import { camera, easeZoom, fitAround, hitTest, panBy, toWorld, wheelZoom } from "./camera";
+import { camera, easeZoom, fitAll, fitAround, hitTest, panBy, toWorld, wheelZoom } from "./camera";
 import { drawOrder, type GraphModel, type GraphNode, localLinksMatter, neighbourSteps, nodeColor, nodeRadius, sameShape } from "./data";
 import { type Colors, drawGraph, readGraphColors } from "./draw";
 import { graphInput } from "./input";
@@ -202,6 +202,11 @@ export function createGraphView(host: GraphHost) {
   let frameCount = 0;
   /** The local graph keeps its note in the middle until the view is panned or zoomed by hand. */
   let follow = local;
+  /**
+   * The global graph shows all of itself until it is panned, zoomed or a node is dragged, if no zoom is saved. At 1 a
+   * large vault's opened on whatever lies in the middle of its layout, which can be a hole in it (S1208 TU).
+   */
+  let whole = !local && cfg.scale === 1;
 
   // Hover: the node, its neighbours (highlighted) and the fade (0 none, 1 full).
   let hovered = -1;
@@ -525,6 +530,7 @@ export function createGraphView(host: GraphHost) {
     }
     if (hoverFade === 0 && hovered < 0) shownHover = -1;
     if (follow) followFocus();
+    if (whole && cam.width && cam.height) fitAll(cam, sim.x, sim.y, model.nodes.length, cfg.scale);
     // Nodes may have moved under a still pointer. Hover indices have to match
     // the model the next paint will draw; a click still uses the picture on screen.
     const { pointer } = input;
@@ -822,6 +828,7 @@ export function createGraphView(host: GraphHost) {
         input.cancel();
         return;
       }
+      whole = false;
       const [wx, wy] = toWorld(cam, x, y);
       if (first) sim.pin(i, wx, wy);
       else sim.move(i, wx, wy);
@@ -839,7 +846,7 @@ export function createGraphView(host: GraphHost) {
       openNode(model.nodes[i], where);
     },
     panStart() {
-      follow = false;
+      follow = whole = false;
       el.classList.add("is-panning");
     },
     panBy(dx, dy) {
@@ -851,7 +858,7 @@ export function createGraphView(host: GraphHost) {
       invalidate(); // the last frame at full resolution
     },
     wheel(x, y, e) {
-      follow = false;
+      follow = whole = false;
       wheelZoom(cam, x, y, e);
       saveScale();
       invalidate();
