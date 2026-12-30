@@ -40,7 +40,7 @@ Review: `/mnt/build/grove-s1208-tu-review/REVIEW_TU_r1.md`. Local main `ebed5a65
 
 - **Unlinked mentions behind code (fixed).** The list was cut at 500 before mentions in code were taken out, so 620 notes naming a file only in code hid three real mentions. Mentions are now checked first and counted after.
 - **The sort menu drew the whole list (fixed).** Every toolbar click finished the drawing first. Now only Collapse results does.
-- **`test-backlinks-burst.mjs` failed in the full run (fixed, test untouched).** It was a fault of this round, not of the test. At 60 rows a frame, the 25 or so notes a sync changes between two refreshes (three rows each) took two frames, so one refresh redrew the list twice. At 120 they fit in one.
+- **`test-backlinks-burst.mjs` failed in the full run (fixed, test untouched).** It was a fault of this round, not of the test. At 60 rows a frame, the 25 or so notes a sync changes between two refreshes (three rows each) took two frames, so one refresh often redrew the list twice (20 groups, then 7): 8 or 9 redraws in the burst, where the test allows 8. At 120 they fit in one, and the burst takes 5.
 - **A saved graph zoom of exactly 1 (not changed).** See Known gaps.
 
 Checked again in the real app with the same vault plus 624 notes: switching, typing, Sort and Collapse right after a switch, the code case (3 listed, no hitch), the hub's `500+`, and Enter in a list, a quote and a table cell. It quit normally.
@@ -54,13 +54,30 @@ Review: `/mnt/build/grove-s1208-tu-review/REVIEW_TU_r2.md`. Local main `a8e5e49f
 - **The findings said every saved zoom is kept (corrected).** One of exactly 1 is not.
 - **Collapse results during drawing (not changed).** See Known gaps.
 
+Checked again in the real app on the hub: the filter "zebra" lists its one unlinked mention from past the first 500, "plain" still shows `500+`, and typing in the filter or the note had no hitch. Copy and paste of a note with a table, list and quote gave the same text back.
+
 ## Tests
 
-@@RESULTS@@
+All through the gate, on commit `574b98f7` (local main `a8e5e49f` merged).
+
+- `npx tsc --noEmit`: passes.
+- All 166 commands of `npm test` and `posttest`, run in order and past failures: 164 pass, among them Vitest (178 files, 3,366 tests) and the TN, TS and TU scripts. Two fail, both named in the brief as known on main and with the known messages: `test-canvas-navigation.mjs` ("Shift+1 fits the focused canvas") and `test-ra-day.mjs` ("a canvas opened in the active pane takes the keyboard").
+- Because of those two, a plain `npm test` stops at the first of them.
+- `npm run audit:offline`: passes. `cargo test` was not run, since no Rust changed.
+
+`scripts/test-s1208-tu.mjs` is new and covers each fix but Enter, which `src/editor/config.test.ts` covers. Each regression was seen to fail on the code before its fix:
+
+| Old code | What fails |
+|---|---|
+| `434a098a` | 13 checks of the TU script as it was then, and the Enter test (markers missing) |
+| `f3b8726d` (before fix r2) | thirty changed notes drawn together, the sort menu, mentions behind code |
+| `25e5948a` (before fix r3) | the filter past the first 500 |
+
+`test-backlinks-burst.mjs` failed on `f3b8726d` in some runs and passed in others. It has passed in all 6 runs since fix r2.
 
 ## Size
 
-@@SIZE@@
+Against local main `a8e5e49f`, without the brief, findings and notes: product code +241 −85 (net +156 lines), tests +288 −23 (net +265). `package.json` has one more test command.
 
 ## Known gaps
 
