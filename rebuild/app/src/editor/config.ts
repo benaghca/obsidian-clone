@@ -6,7 +6,7 @@
 // state up to date" is an identity check.
 
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { forceParsing, indentUnit, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { ensureSyntaxTree, forceParsing, indentUnit, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
 import { insertNewlineContinueMarkupCommand } from "@codemirror/lang-markdown";
 import { type ChangeSpec, ChangeSet, Compartment, EditorSelection, EditorState, type Extension, type Line, Prec, type SelectionRange, type StateCommand, type StateEffect, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
@@ -96,9 +96,12 @@ const leaveQuote = (view: EditorView) => {
 const ODD_SPACE = /[^\S \t\r\n]/;
 const ODD_SPACES = /[^\S \t\r\n]/g;
 const MARKS_ONLY = /^(?:\s|>|[-+*]|\d+[.)])*$/;
-/** Copies one Enter may parse (two per caret at most), and the time it may spend starting them: past that, carets read the note as it is. */
-const MAX_COPIES = 8, COPY_MS = 5;
-type Budget = { copies: number; until: number };
+/**
+ * Copies one Enter may parse (two per caret at most): past that, carets read the note as it is. A count and not
+ * a time: a time limit let a busy machine decide whether Enter goes on with a list or a quote (S1208 TU).
+ */
+const MAX_COPIES = 8;
+type Budget = { copies: number };
 const shape = (state: EditorState, pos: number, side: -1 | 1) => {
   const out: (string | number)[] = [];
   for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, side); n; n = n.parent) out.push(n.name, n.from, n.to);
@@ -110,12 +113,21 @@ const only = (state: EditorState, range: SelectionRange) =>
 /** Whether the tree CodeMirror reads (`syntaxTree`, not only the parse behind it) is parsed to `upto`. */
 const parsed = (state: EditorState, upto: number) => syntaxTreeAvailable(state, upto) && syntaxTree(state).length >= upto;
 /** The note with odd spaces on these adjacent lines read as "a", if both trees are parsed and the same there; else null. */
-const readAs = (state: EditorState, range: SelectionRange, lines: Line[]) => {
+const readAs = (state: EditorState, range: SelectionRange, lines: Line[], budget: Budget) => {
   const from = lines[0].from, to = lines[lines.length - 1].to, { doc } = state;
   const upto = Math.min(doc.length, Math.max(to, doc.lineAt(range.head).to) + 1); // the rewritten lines and the caret's
   if (!parsed(state, upto)) return null;
-  const copy = state.update({ changes: { from, to, insert: doc.sliceString(from, to).replace(ODD_SPACES, "a") }, selection: EditorSelection.create([range]), filter: false }).state;
-  if (!parsed(copy, upto)) return null;
+  budget.copies--;
+  let copy = state.update({ changes: { from, to, insert: doc.sliceString(from, to).replace(ODD_SPACES, "a") }, selection: EditorSelection.create([range]), filter: false }).state;
+  if (!parsed(copy, upto)) {
+    // CodeMirror stops a parse after 20 ms, which one pause of a busy machine takes: let it finish, in the time `parseMarkup` has.
+    if (!ensureSyntaxTree(copy, upto, 100)) {
+      budget.copies = 0; // the next would take as long
+      return null;
+    }
+    copy = copy.update({}).state; // hands it the tree
+    if (!parsed(copy, upto)) return null;
+  }
   const points: [number, -1 | 1][] = [[range.head, -1], [range.head, 1], ...lines.flatMap((l): [number, -1 | 1][] => [[l.from, 1], [l.to, -1]])];
   return points.every(([pos, side]) => shape(copy, pos, side) === shape(state, pos, side)) ? copy : null;
 };
@@ -126,9 +138,8 @@ export const readForMarkup = (state: EditorState, range: SelectionRange, budget:
   const own = rewrite(line) ? [line] : [];
   const above = line.number > 1 && rewrite(doc.line(line.number - 1)) ? [doc.line(line.number - 1)] : [];
   for (const lines of above.length && own.length ? [[...above, ...own], own] : [[...above, ...own]]) {
-    if (!lines.length || budget.copies <= 0 || performance.now() > budget.until) break;
-    budget.copies--;
-    const copy = readAs(state, range, lines);
+    if (!lines.length || budget.copies <= 0) break;
+    const copy = readAs(state, range, lines, budget);
     if (copy) return copy;
   }
   return only(state, range);
@@ -216,7 +227,7 @@ const crosses = (state: EditorState, edits: Edit[]) => {
 export const keepingOddSpaces = (command: StateCommand, read: (state: EditorState, range: SelectionRange, budget: Budget) => EditorState = only, markup = false) => (view: EditorView) => {
   const { state } = view, { ranges } = state.selection;
   if (!(markup && ranges.length > 1) && !nearOddSpace(state)) return command(view);
-  const budget = { copies: MAX_COPIES, until: performance.now() + COPY_MS }, edits: Edit[] = [];
+  const budget = { copies: MAX_COPIES }, edits: Edit[] = [];
   for (const range of ranges) {
     let made: Transaction | null = null;
     if (!command({ state: read(state, range, budget), dispatch: (tr) => { made = tr; } }) || !made) return false; // as CodeMirror: one caret declines, all do
