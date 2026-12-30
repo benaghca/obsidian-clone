@@ -1,9 +1,14 @@
-import type { EditorView } from "@codemirror/view";
+import { ensureSyntaxTree } from "@codemirror/language";
+import { EditorState } from "@codemirror/state";
+import { type DecorationSet, EditorView } from "@codemirror/view";
 import { expect, test, vi } from "vitest";
-import { calloutBody, calloutHeader, calloutKind } from "./callouts";
+import { blocks } from "./blocks";
+import { CalloutWidget, calloutBody, calloutHeader, calloutKind } from "./callouts";
 import { embedPart, embedSection, embedSize, embedStopped, resetSize, resizedSize, splitSubpath } from "./embeds";
+import { filesChanged } from "./livePreview";
 import { editAt, toggledTask } from "./render";
-import { alignments, splitRow } from "./tables";
+import { markdownSyntax } from "./syntax";
+import { alignments, splitRow, TableWidget } from "./tables";
 
 test("margin clicks use the pointer's line, while clicks below the document reach its end", () => {
   const view = {
@@ -190,4 +195,44 @@ test("Reset size drops an image's size as Obsidian does", () => {
   expect(reset("![[pic.png|100x50]]", 11, "100x50")).toBe("![[pic.png]]");
   expect(reset("![[pic.png]]", 10, null)).toBeNull();
   expect(reset("![alt](pic.png)", 2, "alt")).toBeNull();
+});
+
+test("filesChanged bumps the file version on tables and callouts with wikilinks or markdown links", () => {
+  const doc = [
+    "| Plain | Text |",
+    "| ----- | ---- |",
+    "| a     | b    |",
+    "",
+    "| Wiki | Link |",
+    "| ---- | ---- |",
+    "| [[Missing]] | [Missing](Missing.md) |",
+    "",
+    "> [!note] Links",
+    "> See [[Missing]] and [Missing](Missing.md).",
+    "",
+  ].join("\n");
+  let state = EditorState.create({ doc, extensions: [markdownSyntax, blocks] });
+  ensureSyntaxTree(state, doc.length, 1000);
+  const widgets = (s: EditorState) => {
+    const out: (TableWidget | CalloutWidget)[] = [];
+    for (const source of s.facet(EditorView.decorations)) {
+      if (typeof source === "function") continue;
+      (source as DecorationSet).between(0, s.doc.length, (_from, _to, deco) => {
+        const w = deco.spec.widget;
+        if (w instanceof TableWidget || w instanceof CalloutWidget) out.push(w);
+      });
+    }
+    return out;
+  };
+  const before = widgets(state);
+  expect(before).toHaveLength(3);
+  state = state.update({ effects: filesChanged.of(null) }).state;
+  const after = widgets(state);
+  expect(after).toHaveLength(3);
+  // Plain table with no links/embeds stays at version 0 (unchanged widget).
+  expect(after[0]).toBe(before[0]);
+  expect(after[0].files).toBe(0);
+  // Link-bearing table and callout bump their file version so cached link styling refreshes.
+  expect(after[1].files).toBeGreaterThan(before[1].files);
+  expect(after[2].files).toBeGreaterThan(before[2].files);
 });

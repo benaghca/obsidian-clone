@@ -668,7 +668,7 @@ export const insertBlock =
     const apart = /^(?:\||>|---)/.test(text);
     const before = (empty ? "" : state.lineBreak) + (apart && !blankAt(empty ? line.number - 1 : line.number) ? state.lineBreak : "");
     const after = apart && !text.endsWith("\n") && !blankAt(line.number + 1) ? state.lineBreak : "";
-    update({ state, dispatch }, { changes: { from, to: empty ? line.to : from, insert: before + text + after }, selection: { anchor: from + before.length + caret } });
+    update({ state, dispatch }, { changes: { from, to: empty ? line.to : from, insert: before + text + after }, selection: { anchor: from + before.length + caret }, annotations: isolateHistory.of("full") });
     return true;
   };
 

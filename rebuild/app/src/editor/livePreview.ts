@@ -79,13 +79,19 @@ class CheckboxWidget extends DrawnWidget {
   constructor(readonly checked: boolean) {
     super();
   }
+  ignoreEvent(e: Event) {
+    return e.type !== "contextmenu" && super.ignoreEvent(e);
+  }
   toDOM(view: EditorView) {
     const box = h("input", { class: "cm-task-checkbox", type: "checkbox" });
     box.checked = this.checked;
     box.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       tickLine(view, view.state.doc.lineAt(view.posAtDOM(box)).number);
     });
+    box.addEventListener("click", (e) => e.preventDefault());
+    box.addEventListener("change", () => { box.checked = this.checked; });
     return box;
   }
 }
