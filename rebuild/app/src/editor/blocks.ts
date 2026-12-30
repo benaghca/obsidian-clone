@@ -25,7 +25,7 @@ import { duringFragmentPaint, footnoteBlockKey, footnotePaintFor, footnotesField
 import { finding } from "./findMarks";
 import { frontmatterField } from "./frontmatter";
 import { filesChanged } from "./livePreview";
-import { embedChain, paintWith, readingMode } from "./render";
+import { embedChain, hasFileRef, paintWith, readingMode } from "./render";
 import { splitRow, tableSource, TableWidget } from "./tables";
 
 interface Block {
@@ -37,7 +37,7 @@ interface Block {
 }
 
 const hiddenBlock = Decoration.replace({ block: true });
-/** Counts the vault's file changes: a block drawn with embeds in it is drawn again after one (its targets may have come or gone). */
+/** Counts the vault's file changes: a block drawn with embeds or links in it is drawn again after one (its targets may have come or gone). */
 let files = 0;
 
 /** The blocks among the top-level nodes overlapping `from`–`to`, and the formulas in their lists. */
@@ -63,7 +63,7 @@ function scan(state: EditorState, from: number, to: number): Block[] {
       const end = doc.lineAt(n.to).to;
       const text = doc.sliceString(start, end);
       let widget: WidgetType | null = null;
-      const version = text.includes("![") ? files : 0;
+      const version = hasFileRef(text) ? files : 0;
       const base = n.name === "FencedCode" ? baseBlockYaml(text) : null;
       const query = base === null && n.name === "FencedCode" ? queryBlockSource(text) : null;
       const key = n.name === "Table" || (n.name === "Blockquote" && calloutHeader(doc.lineAt(n.from).text)) ? footnoteBlockKey(state, start, end) : "";
@@ -200,7 +200,7 @@ const blocksField = StateField.define<Blocks>({
     }
     if (tr.effects.some((e) => e.is(filesChanged))) {
       files++;
-      list = list.flatMap((b) => (b.widget && tr.state.sliceDoc(b.from, b.to).includes("![") ? scan(tr.state, b.from, b.to) : [b]));
+      list = list.flatMap((b) => (b.widget && hasFileRef(tr.state.sliceDoc(b.from, b.to)) ? scan(tr.state, b.from, b.to) : [b]));
     }
     if (length > scanned) {
       list = [...list.filter((b) => b.to < scanned), ...scan(tr.state, scanned, length)].sort((a, b) => a.from - b.from);
