@@ -7,10 +7,10 @@ Branch `rebuild/s1208-tu`, from local main `434a098a`. The ranked findings, with
 | What | Files | Details |
 |---|---|---|
 | Backlinks draws only what changed | `src/shell/sideView.ts` (`groupList`), `src/shell/backlinksView.ts` | Each note's group is kept with a key of everything it draws. An unchanged group is left in place, a changed one is replaced, and a long list is drawn about 120 rows a frame. Collapse results draws the rest first, so it takes in every group. The other buttons do not wait for it. |
-| Unlinked mentions on a hub | `src/shell/backlinksView.ts` | The search is asked for 500 lines, then 2,000, 8,000 and so on, until there are more than 500 mentions or no more lines. Only mentions in a note's text count, not those in code, maths or links. A list cut at 500 is counted as `500+`. |
+| Unlinked mentions on a hub | `src/shell/backlinksView.ts` | The search is asked for 500 lines, then 2,000, 8,000 and so on, until there are more than 500 mentions or no more lines. Only mentions in a note's text that pass the filter count, not those in code, maths or links. A list cut at 500 is counted as `500+`. |
 | Clicks, menu and preview on side panel rows | `src/shell/sideView.ts` (`bindRowMouse`), `backlinksView.ts`, `outgoingView.ts`, `bookmarksView.ts`; `menus` passed in from `main.ts`, `pane.ts`, `rightSidebar.ts` | Ctrl+click and middle click open a new tab, a right-click gives the file's menu, Ctrl+hover previews outgoing links and bookmarked files. |
 | Enter with nonbreaking spaces | `src/editor/config.ts` | The 5 ms time limit is gone. The limit of 8 copies stays. A parse CodeMirror cut short may finish, for up to 100 ms. |
-| The graph's first view | `src/graph/camera.ts` (`fitAll`), `src/graph/view.ts` | With no saved zoom, the whole graph stays in view until it is panned, zoomed or a node is dragged. |
+| The graph's first view | `src/graph/camera.ts` (`fitAll`), `src/graph/view.ts` | With no saved zoom (or one of exactly 1), the whole graph stays in view until it is panned, zoomed or a node is dragged. |
 
 No Rust changed. No new crates or packages. No file format changed.
 
@@ -45,4 +45,31 @@ Review: `/mnt/build/grove-s1208-tu-review/REVIEW_TU_r1.md`. Local main `ebed5a65
 
 Checked again in the real app with the same vault plus 624 notes: switching, typing, Sort and Collapse right after a switch, the code case (3 listed, no hitch), the hub's `500+`, and Enter in a list, a quote and a table cell. It quit normally.
 
+## Fix r3 (independent review)
+
+Review: `/mnt/build/grove-s1208-tu-review/REVIEW_TU_r2.md`. Local main `a8e5e49f` (TS) was merged first, with all rounds' tests kept.
+
+- **The filter missed unlinked mentions past the first 500 (fixed).** The list was cut before the filter was applied. The filter now comes first, and before any note is read.
+- **Two waits in `scripts/test-s1208-tu.mjs` had no end (fixed).** They stop after 5 s, and a check says that the list was still being drawn.
+- **The findings said every saved zoom is kept (corrected).** One of exactly 1 is not.
+- **Collapse results during drawing (not changed).** See Known gaps.
+
 ## Tests
+
+@@RESULTS@@
+
+## Size
+
+@@SIZE@@
+
+## Known gaps
+
+- Switching to a hub of 1,000 backlinks still has gaps of about 50 to 100 ms.
+- Collapse results, pressed in the first fraction of a second after such a switch, draws the rest of the list in one frame (71 ms measured).
+- Arrow keys in that first fraction of a second reach only the groups already drawn.
+- Unlinked mentions lists at most 500 (`500+`). The filter finds the others.
+- A saved graph zoom of exactly 1 opens fitted: `graph.json` has `scale: 1` for a graph never zoomed as well.
+- After a turn of the wheel the graph's zoom is saved as before. The graph then opens at that zoom, on the middle of the layout.
+- The first opening of the sidebar's local graph takes 120 to 130 ms, as before.
+- Middle click was tested in headless Chromium only, since the input driver has no middle button. On bookmarks it was not tested.
+- Obsidian was not run beside Grove.

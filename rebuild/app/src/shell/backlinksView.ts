@@ -297,14 +297,15 @@ export function createBacklinksView(ws: Workspace, menus: () => Menus, pathOf: (
       if (hit.line === 0 || hit.path === path || !isNoteFile(hit.path) || ws.vault.isExcluded(hit.path)) return;
       // One row per mention, so Link wraps that occurrence and leaves the others.
       for (const span of nameSpans(hit.text, names)) {
-        found.push({ m: { from: hit.path, line: hit.line, text: hit.text, count: 1, at: span, spans: () => [span] }, span });
+        const m: Mention = { from: hit.path, line: hit.line, text: hit.text, count: 1, at: span, spans: () => [span] };
+        if (passes(m)) found.push({ m, span });
       }
     };
     try {
       [names, notes] = await pageRead(() => Promise.all([namesOf(path), propertyIndex(ws).notes()]));
       // The search gives a line of every note before a second line of any, and most of a hub's are links to it
       // already: ask for more until there are enough mentions or no more lines (S1208 TU). One more than is
-      // listed tells whether there are more, and only those that are text count.
+      // listed tells whether there are more, and only those that are text and pass the filter count.
       for (let limit = SEARCH_LIMIT; mentions.length <= SEARCH_LIMIT; limit *= 4) {
         const answers = await pageRead(() => Promise.all(names.map((name) => api.search(name, limit))));
         if (seq !== unlinkedSeq || pathOf() !== path) return; // superseded

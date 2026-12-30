@@ -60,6 +60,8 @@ This is the intermittent failure of `src/editor/config.test.ts`, "Enter with sev
 
 **Now:** the three are listed. Only mentions in a note's text count towards the 500.
 
+The filter had the same fault: on a hub with more than 500 mentions, filtering for a note past the first 500 also said "No unlinked mentions found." It now looks at every mention, and only those that pass it count.
+
 ## Rough spot
 
 ### 6. The graph of a large vault opened on an empty hole (fixed)
@@ -68,7 +70,7 @@ This is the intermittent failure of `src/editor/config.test.ts`, "Enter with sev
 
 **Was:** the graph opened at zoom 1 on the middle of the layout, which here was a gap: an almost empty view until you zoomed out.
 
-**Now:** it opens showing all 4,609 nodes, and stays fitted until you pan, zoom or drag a node. A saved zoom is still used as it is.
+**Now:** it opens showing all 4,609 nodes, and stays fitted until you pan, zoom or drag a node. A saved zoom is still used as it is, except a saved zoom of exactly 1: Obsidian's `graph.json` writes `scale: 1` for a graph that was never zoomed too, so that one opens fitted.
 
 ## Checked, no problem found
 

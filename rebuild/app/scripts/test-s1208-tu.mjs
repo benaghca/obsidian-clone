@@ -112,6 +112,18 @@ await withBrowser(async ({ run, send, click, move, point, press, key, check }) =
   await until(async () => (await list(2)).groups === 500, 3000);
   const unlinked = await list(2);
   check(unlinked.groups === 500 && unlinked.count === '500+', `Unlinked mentions finds the plain-text mentions behind ${N} links, and says there are more than it lists (${JSON.stringify(unlinked)})`);
+  // The filter looks at every mention, not at the 500 that were listed.
+  const filter = '.mod-right-split .backlink-view [aria-label="Show search filter"]';
+  await click(filter);
+  await send('Input.insertText', { text: 'Note 0690' });
+  await until(async () => { const l = await list(2); return l.groups === 1 || l.empty; });
+  const one = await list(2);
+  check(one.groups === 1 && one.count === '1', `the filter finds a mention past the first 500 (${JSON.stringify(one)})`);
+  await press('Backspace'); await press('Backspace'); await press('Backspace'); await press('Backspace');
+  await until(async () => (await list(2)).groups === 500);
+  check((await list(2)).count === '500+', `and one that more than 500 pass still says there are more (${JSON.stringify(await list(2))})`);
+  await click(filter); // off, and its text cleared
+  await until(async () => (await list(2)).count === '500+');
   await click(`${section(2)} .backlink-header`);
   await click(`${section(1)} .backlink-header`);
 
@@ -148,31 +160,27 @@ await withBrowser(async ({ run, send, click, move, point, press, key, check }) =
   check((await tabs()).n === start.n, 'in the same tab');
   await back();
 
-  // ----- Collapse results, right after a switch, takes in the groups still to come -----
-  await run(() => ws.open('TU Alone.md'));
-  check(await until(async () => (await list()).empty === 'No backlinks found.'), 'a note nothing links to says so');
-  await run(async () => {
-    await ws.open('TU Hub.md');
-    const sel = '.mod-right-split .backlink-view .backlink-section:first-child .search-result';
-    while (!document.querySelector(sel)) await new Promise((r) => setTimeout(r, 1));
-    document.querySelector('.mod-right-split .backlink-view [aria-label="Collapse results"]').click();
-  });
+  // ----- the toolbar, right after a switch, with only the first groups drawn -----
+  const early = async (label) => {
+    await run(() => ws.open('TU Alone.md'));
+    check(await until(async () => (await list()).empty === 'No backlinks found.'), 'a note nothing links to says so');
+    const did = await run(async (label) => {
+      await ws.open('TU Hub.md');
+      const count = () => document.querySelectorAll('.mod-right-split .backlink-view .backlink-section:first-child .search-result').length;
+      for (const end = performance.now() + 5000; !count() && performance.now() < end;) await new Promise((r) => setTimeout(r, 1));
+      const before = count();
+      document.querySelector(`.mod-right-split .backlink-view [aria-label="${label}"]`).click();
+      return { before, after: count(), menu: !!document.querySelector('.menu') };
+    }, label);
+    check(did.before > 0 && did.before < N, `${label} is pressed while the list is being drawn (${JSON.stringify(did)})`);
+    return did;
+  };
+  await early('Collapse results');
   await whole();
   const open = await run((sel) => [...document.querySelectorAll(`${sel} .search-result-file-matches`)].filter((e) => !e.hidden && e.offsetHeight).length, section(1));
-  check(open === 0, `Collapse results folds every group (${open} left open)`);
-
-  // ----- Sort, right after a switch: its menu does not wait for the rest of the list -----
-  await run(() => ws.open('TU Alone.md'));
-  await until(async () => (await list()).empty === 'No backlinks found.');
-  const sort = await run(async () => {
-    await ws.open('TU Hub.md');
-    const count = () => document.querySelectorAll('.mod-right-split .backlink-view .backlink-section:first-child .search-result').length;
-    while (!count()) await new Promise((r) => setTimeout(r, 1));
-    const before = count();
-    document.querySelector('.mod-right-split .backlink-view [aria-label="Change sort order"]').click();
-    return { before, after: count(), menu: !!document.querySelector('.menu') };
-  });
-  check(sort.menu && sort.before < N && sort.after === sort.before, `the sort menu opens before the rest of the list is drawn (${JSON.stringify(sort)})`);
+  check(open === 0, `Collapse results takes in the groups still to come (${open} left open)`);
+  const sort = await early('Change sort order');
+  check(sort.menu && sort.after === sort.before, `the sort menu opens before the rest of the list is drawn (${JSON.stringify(sort)})`);
   await press('Escape');
   check(await whole(), 'and the rest of it still comes');
 
